@@ -1,0 +1,1631 @@
+#include "sv_types.h"
+#include "sv_agent_ipc.h"
+#include "sv_backup.h"
+#include "sv_cloud.h"
+#include "sv_config.h"
+#include "sv_gamedb.h"
+#include "sv_launcher.h"
+#include "sv_log.h"
+#include "sv_poster.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        printf("[FAIL] %s (line %d)\n", (msg), __LINE__); \
+        ++g_fail; \
+    } else { \
+        ++g_pass; \
+    } \
+} while (0)
+
+static void make_temp_root(char *out, size_t cap) {
+    char tmp[SV_MAX_PATH] = "";
+    GetTempPathA(SV_MAX_PATH, tmp);
+    snprintf(out, cap, "%sSaveVaultTest_%lu", tmp, (unsigned long)GetTickCount());
+    sv_remove_tree(out);
+    sv_ensure_dir(out);
+}
+
+static void test_util_and_dpapi(void) {
+    printf("--- test_util_and_dpapi ---\n");
+    const char *secret = "SuperSecret_WebDAV_Pass_123!@#";
+    char *enc = sv_dpapi_protect_str(secret);
+    CHECK(enc != nullptr && strlen(enc) > 0, "DPAPI encrypt non-empty");
+    CHECK(strstr(enc, "SuperSecret") == nullptr, "DPAPI ciphertext hides plaintext");
+    char *dec = sv_dpapi_unprotect_str(enc);
+    CHECK(dec != nullptr && strcmp(dec, secret) == 0, "DPAPI decrypt roundtrip");
+    free(enc);
+    free(dec);
+
+    uint8_t h[32];
+    char hex[65];
+    sv_sha256_bytes("abc", 3, h);
+    sv_bytes_to_hex(h, 32, hex);
+    CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0, "SHA-256 known vector");
+
+    CHECK(sv_glob_match_ci("save_*.dat", "SAVE_01.DAT"), "Glob wildcard *");
+    CHECK(sv_glob_match_ci("slot?.sav", "slot3.sav"), "Glob wildcard ?");
+    CHECK(!sv_glob_match_ci("slot?.sav", "slot10.sav"), "Glob ? rejects 2 chars");
+
+    char gd_sec[128] = "", od_sec[128] = "";
+    bool gd_rev = sv_obscure_reveal("eX8GpZTVx3vxMWVkuuBdDWmAUE6rGhTwVrvG9GhllYccSdj2-mvHVg", gd_sec, sizeof(gd_sec));
+    bool od_rev = sv_obscure_reveal("_JUdzh3LnKNqSPcf4Wu5fgMFIQOI8glZu_akYgR8yf6egowNBg-R", od_sec, sizeof(od_sec));
+    CHECK(gd_rev && strlen(gd_sec) >= 16, "Builtin Google Drive Desktop OAuth secret reveals cleanly");
+    CHECK(od_rev && strlen(od_sec) >= 16, "Builtin OneDrive Desktop OAuth secret reveals cleanly");
+    SecureZeroMemory(gd_sec, sizeof(gd_sec));
+    SecureZeroMemory(od_sec, sizeof(od_sec));
+}
+
+static void test_game_sorting(const char *root) {
+    SvDetectedGame a = {.entry = {.zh_cn = "阿尔法"}, .latest_mtime_ms = 1,
+                        .latest_backup_str = "2026-11-02_09-00-00", .save_size = UINT64_MAX};
+    SvDetectedGame b = {.entry = {.zh_cn = "北京"}, .latest_mtime_ms = 2,
+                        .latest_backup_str = "2026-11-01_09-00-00", .save_size = 1};
+    static const struct { SvSortMode mode; int sign; } cases[] = {
+        {SV_SORT_NAME_ASC, -1}, {SV_SORT_NAME_DESC, 1},
+        {SV_SORT_SAVE_TIME, 1}, {SV_SORT_SAVE_TIME_ASC, -1},
+        {SV_SORT_BACKUP_TIME, -1}, {SV_SORT_BACKUP_TIME_ASC, 1},
+        {SV_SORT_SIZE_DESC, -1}, {SV_SORT_SIZE_ASC, 1},
+    };
+    bool order_ok = true, settings_ok = true;
+    char path[SV_MAX_PATH];
+    sv_path_join(path, sizeof(path), root, "sort.json");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        SvSortMode mode = cases[i].mode;
+        int cmp = sv_compare_detected_games(&a, &b, mode);
+        int rev = sv_compare_detected_games(&b, &a, mode);
+        order_ok &= ((cmp > 0) - (cmp < 0) == cases[i].sign) &&
+                    ((rev > 0) - (rev < 0) == -cases[i].sign);
+        SvConfig cfg;
+        sv_config_defaults(&cfg);
+        cfg.sort_mode = mode;
+        settings_ok &= sv_config_save(&cfg, path) && sv_config_load(&cfg, path) && cfg.sort_mode == mode;
+    }
+    CHECK(order_ok, "Eight sort orders with Chinese Pinyin, timestamps and 64-bit size");
+    CHECK(settings_ok, "Every sort choice persists through config reload");
+    a.latest_backup_str[0] = '\0';
+    CHECK(sv_compare_detected_games(&a, &b, SV_SORT_BACKUP_TIME) > 0 &&
+          sv_compare_detected_games(&a, &b, SV_SORT_BACKUP_TIME_ASC) > 0, "Unbacked games follow dated backups");
+}
+
+static void test_config_roundtrip(const char *root) {
+    printf("--- test_config_roundtrip ---\n");
+    char cfg_path[SV_MAX_PATH], exp_path[SV_MAX_PATH];
+    sv_path_join(cfg_path, sizeof(cfg_path), root, "cfg.json");
+    sv_path_join(exp_path, sizeof(exp_path), root, "cfg_export.json");
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    cfg.max_backups = 128;
+    cfg.sync_mode = SV_SYNC_INCREMENTAL;
+    cfg.view_mode = SV_VIEW_LIST;
+    cfg.sort_mode = SV_SORT_BACKUP_TIME;
+    cfg.webdav.enabled = true;
+    sv_strlcpy(cfg.webdav.url, "https://dav.example.com/SaveVault", sizeof(cfg.webdav.url));
+    sv_strlcpy(cfg.webdav.username, "tester", sizeof(cfg.webdav.username));
+    sv_strlcpy(cfg.webdav.password, "wd_secret_xyz", sizeof(cfg.webdav.password));
+    sv_strlcpy(cfg.gdrive.refresh_token, "gd_rt_secret_999", sizeof(cfg.gdrive.refresh_token));
+    cfg.onedrive.use_local_sync = true;
+    sv_strlcpy(cfg.onedrive.local_sync_dir, "C:\\FakeOneDrive", sizeof(cfg.onedrive.local_sync_dir));
+
+    CHECK(sv_config_save(&cfg, cfg_path), "Config save");
+    char *raw = nullptr;
+    CHECK(sv_read_entire_file(cfg_path, &raw, nullptr), "Read saved config");
+    CHECK(strstr(raw, "wd_secret_xyz") == nullptr, "Saved config does NOT store plaintext password");
+    CHECK(strstr(raw, "gd_rt_secret_999") == nullptr, "Saved config does NOT store plaintext refresh token");
+    free(raw);
+
+    SvConfig loaded;
+    CHECK(sv_config_load(&loaded, cfg_path), "Config load");
+    CHECK(loaded.max_backups == 128, "max_backups=128 preserved");
+    CHECK(loaded.sync_mode == SV_SYNC_INCREMENTAL, "sync_mode preserved");
+    CHECK(loaded.view_mode == SV_VIEW_LIST, "view_mode preserved");
+    CHECK(loaded.sort_mode == SV_SORT_BACKUP_TIME, "sort_mode preserved");
+    CHECK(loaded.onedrive.use_local_sync && strcmp(loaded.onedrive.local_sync_dir, "C:\\FakeOneDrive") == 0,
+          "use_local_sync & local_sync_dir preserved");
+    CHECK(strcmp(loaded.webdav.password, "wd_secret_xyz") == 0, "WebDAV password decrypted");
+    CHECK(strcmp(loaded.gdrive.refresh_token, "gd_rt_secret_999") == 0, "GDrive token decrypted");
+
+    char disp_time[32] = "";
+    sv_format_version_display("2026-12-01_18-30-05", disp_time, sizeof(disp_time));
+    CHECK(strcmp(disp_time, "2026-12-01 18:30:05") == 0, "Backup version timestamp formats cleanly");
+
+    // Google OAuth JSON import test
+    char oauth_json[SV_MAX_PATH];
+    sv_path_join(oauth_json, sizeof(oauth_json), root, "client_secret.json");
+    const char *gj = "{\"installed\":{\"client_id\":\"cid-123.apps.googleusercontent.com\",\"client_secret\":\"sec-456\"}}";
+    sv_write_entire_file(oauth_json, gj, strlen(gj));
+    SvOAuthCloudConfig gd_cfg = {0};
+    char gerr[128] = "";
+    CHECK(sv_gdrive_import_oauth_json(oauth_json, &gd_cfg, gerr, sizeof(gerr)) &&
+          strcmp(gd_cfg.client_id, "cid-123.apps.googleusercontent.com") == 0 &&
+          strcmp(gd_cfg.client_secret, "sec-456") == 0,
+          "Google OAuth JSON import extracts client_id and client_secret");
+
+    CHECK(sv_config_export(&loaded, exp_path, false), "Config export without secrets");
+    CHECK(sv_read_entire_file(exp_path, &raw, nullptr), "Read exported config");
+    CHECK(strstr(raw, "wd_secret_xyz") == nullptr, "Exported sanitized config hides secrets");
+    free(raw);
+
+    // Verify new defaults & concurrency clamping + /game_saver normalization
+    SvConfig def_cfg;
+    sv_config_defaults(&def_cfg);
+    CHECK(!def_cfg.redundant_cloud_backup, "redundant_cloud_backup defaults to false");
+    CHECK(def_cfg.local_backup_concurrency == 2 &&
+          def_cfg.cloud_upload_concurrency == 2 &&
+          def_cfg.cloud_download_concurrency == 2,
+          "Concurrency defaults are 2");
+    CHECK(strcmp(def_cfg.onedrive.remote_folder, "game_saver") == 0 &&
+          strcmp(def_cfg.gdrive.remote_folder, "game_saver") == 0,
+          "Default remote_folder is game_saver");
+
+    char clamp_path[SV_MAX_PATH];
+    sv_path_join(clamp_path, sizeof(clamp_path), root, "clamp_cfg.json");
+    const char *raw_clamp =
+        "{\"redundant_cloud_backup\":true,"
+        "\"local_backup_concurrency\":0,"
+        "\"cloud_upload_concurrency\":99,"
+        "\"cloud_download_concurrency\":6,"
+        "\"onedrive\":{\"enabled\":false,\"remote_folder\":\"SaveVault\"},"
+        "\"gdrive\":{\"enabled\":true,\"remote_folder\":\"/custom_saves/\"}}";
+    sv_write_entire_file(clamp_path, raw_clamp, strlen(raw_clamp));
+    SvConfig clamped;
+    CHECK(sv_config_load(&clamped, clamp_path), "Load clamping test config");
+    CHECK(clamped.redundant_cloud_backup == true, "redundant_cloud_backup=true loaded");
+    CHECK(clamped.local_backup_concurrency == 1, "local_backup_concurrency clamped min to 1");
+    CHECK(clamped.cloud_upload_concurrency == 16, "cloud_upload_concurrency clamped max to 16");
+    CHECK(clamped.cloud_download_concurrency == 6, "cloud_download_concurrency=6 preserved");
+    CHECK(strcmp(clamped.onedrive.remote_folder, "game_saver") == 0, "Legacy unconfigured SaveVault normalized to game_saver");
+    CHECK(strcmp(clamped.gdrive.remote_folder, "custom_saves") == 0, "Configured custom remote_folder slashes trimmed");
+}
+
+static void test_placeholders_glob_and_reg(const char *root) {
+    printf("--- test_placeholders_glob_and_reg ---\n");
+    char game_dir[SV_MAX_PATH], save_dir[SV_MAX_PATH], f1[SV_MAX_PATH], f2[SV_MAX_PATH];
+    sv_path_join(game_dir, sizeof(game_dir), root, "FakeGame");
+    sv_path_join(save_dir, sizeof(save_dir), game_dir, "Saves\\slot1");
+    sv_ensure_dir(save_dir);
+    sv_path_join(f1, sizeof(f1), save_dir, "profile_01.sav");
+    sv_path_join(f2, sizeof(f2), save_dir, "other.tmp");
+    sv_write_entire_file(f1, "SAVE_DATA_V1", 12);
+    sv_write_entire_file(f2, "TMP", 3);
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    sv_strlcpy(li.steam_account_id, "12345678", sizeof(li.steam_account_id));
+
+    SvResolvedPath *paths = nullptr;
+    size_t cnt = 0;
+    sv_resolve_template_paths("{{p|game}}\\Saves\\**\\profile_*.sav", false, game_dir, &li, false, &paths, &cnt);
+    CHECK(cnt == 1, "Glob ** and * resolved exactly 1 file");
+    if (cnt == 1) {
+        CHECK(paths[0].type == SV_PATH_FILE, "Resolved type is FILE");
+        CHECK(paths[0].size_bytes == 12, "Resolved size is 12 bytes");
+        CHECK(sv_strcasestr(paths[0].final_template, "{{p|game}}\\Saves\\slot1\\profile_01.sav") != nullptr,
+              "Final template reconstructs {{p|game}} without wildcards");
+    }
+    free(paths);
+
+    // Registry create, detect, backup size
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\SaveVaultUnitTest", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        const wchar_t *val = L"HelloRegSave";
+        RegSetValueExW(hk, L"SlotName", 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+        RegCloseKey(hk);
+    }
+    sv_resolve_template_paths("{{p|hkcu}}\\Software\\SaveVaultUnitTest", true, "", &li, false, &paths, &cnt);
+    CHECK(cnt == 1 && paths[0].type == SV_PATH_REG && paths[0].size_bytes > 0, "Registry save detected & sized");
+    free(paths);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\SaveVaultUnitTest");
+    sv_launcher_free(&li);
+}
+
+static void test_backup_restore_pin_export(const char *root) {
+    printf("--- test_backup_restore_pin_export ---\n");
+    char game_dir[SV_MAX_PATH], save_dir[SV_MAX_PATH], save_file[SV_MAX_PATH];
+    sv_path_join(game_dir, sizeof(game_dir), root, "GameInst");
+    sv_path_join(save_dir, sizeof(save_dir), game_dir, "SaveData");
+    sv_ensure_dir(save_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "hero.sav");
+    sv_write_entire_file(save_file, "LEVEL_10_GOLD_500", 17);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "Backups");
+    cfg.max_backups = 2;
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    sv_strlist_push(&li.install_roots, root);
+
+    SvDetectedGame dg = {0};
+    sv_strlcpy(dg.entry.id, "custom_hero_1", sizeof(dg.entry.id));
+    sv_strlcpy(dg.entry.title, "Hero Test", sizeof(dg.entry.title));
+    sv_strlcpy(dg.entry.install_folder, "GameInst", sizeof(dg.entry.install_folder));
+    sv_strlcpy(dg.entry.install_path, game_dir, sizeof(dg.entry.install_path));
+    dg.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+    dg.path_count = 1;
+    sv_strlcpy(dg.paths[0].template_str, "{{p|game}}\\SaveData", sizeof(dg.paths[0].template_str));
+    sv_strlcpy(dg.paths[0].final_template, "{{p|game}}\\SaveData", sizeof(dg.paths[0].final_template));
+    sv_strlcpy(dg.paths[0].resolved, save_dir, sizeof(dg.paths[0].resolved));
+    dg.paths[0].type = SV_PATH_DIR;
+
+    char v1[32] = "", v2[32] = "", v3[32] = "", err[256] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v1, sizeof(v1), err, sizeof(err)) == SV_OK, "Backup v1");
+    Sleep(50);
+    sv_write_entire_file(save_file, "LEVEL_20", 8);
+    CHECK(sv_backup_game(&cfg, &dg, v2, sizeof(v2), err, sizeof(err)) == SV_OK, "Backup v2");
+
+    SvBackupGameGroup *groups = nullptr;
+    size_t gcnt = 0;
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 2, "Listed 2 backup versions");
+    // Pin v1 (which is versions[1] since newest-first)
+    for (size_t j = 0; j < groups[0].version_count; ++j) {
+        if (strcmp(groups[0].versions[j].version_id, v1) == 0) {
+            CHECK(sv_set_backup_pin(&groups[0].versions[j], true), "Pin v1");
+        }
+    }
+    sv_backup_groups_free(groups, gcnt);
+
+    // Backup v3 & v4 -> max_backups=2 non-permanent, plus 1 pinned -> total 3 versions must remain, v1 MUST survive!
+    Sleep(50);
+    CHECK(sv_backup_game(&cfg, &dg, v3, sizeof(v3), err, sizeof(err)) == SV_OK, "Backup v3");
+    Sleep(50);
+    char v4[32] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v4, sizeof(v4), err, sizeof(err)) == SV_OK, "Backup v4");
+
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 3,
+          "Rolling prune keeps 2 unpinned + 1 pinned = 3 versions");
+    bool v1_survived = false;
+    const SvBackupVersion *v1_ptr = nullptr;
+    for (size_t j = 0; j < groups[0].version_count; ++j) {
+        if (strcmp(groups[0].versions[j].version_id, v1) == 0) {
+            v1_survived = true;
+            v1_ptr = &groups[0].versions[j];
+        }
+    }
+    CHECK(v1_survived, "Pinned backup v1 survived rolling rotation");
+
+    // Test sv_restore_check_conflict & restore v1
+    sv_write_entire_file(save_file, "NEWER_LOCAL_SAVE", 16);
+    Sleep(50);
+    // Force local save mtime into future (> 60s) to verify conflict detection
+    wchar_t *wsf = sv_utf8_to_wide(save_file);
+    if (wsf) {
+        HANDLE hsf = CreateFileW(wsf, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hsf != INVALID_HANDLE_VALUE) {
+            FILETIME ft;
+            GetSystemTimeAsFileTime(&ft);
+            ULARGE_INTEGER uli = { .LowPart = ft.dwLowDateTime, .HighPart = ft.dwHighDateTime };
+            uli.QuadPart += 120ULL * 10000000ULL;
+            ft.dwLowDateTime = uli.LowPart;
+            ft.dwHighDateTime = uli.HighPart;
+            SetFileTime(hsf, nullptr, nullptr, &ft);
+            CloseHandle(hsf);
+        }
+        free(wsf);
+    }
+    CHECK(sv_restore_check_conflict(&cfg, &li, v1_ptr), "Conflict detected when local save is newer");
+
+    // Delete local save and restore v1
+    sv_remove_tree(save_dir);
+    CHECK(!sv_restore_check_conflict(&cfg, &li, v1_ptr), "No conflict when local save missing");
+    bool conflict = false;
+    CHECK(sv_restore_game(&cfg, &li, v1_ptr, false, &conflict, err, sizeof(err)) == SV_OK, "Restore v1 succeeded");
+    char *restored = nullptr;
+    size_t rlen = 0;
+    CHECK(sv_read_entire_file(save_file, &restored, &rlen) && rlen == 17 && memcmp(restored, "LEVEL_10_GOLD_500", 17) == 0,
+          "Restored file content matches v1 byte-for-byte");
+    free(restored);
+
+    // Export .svb archive, wipe backups, import .svb
+    char svb_path[SV_MAX_PATH];
+    sv_path_join(svb_path, sizeof(svb_path), root, "export.svb");
+    CHECK(sv_export_archive(&cfg, nullptr, 0, 2, true, false, svb_path, err, sizeof(err)) == SV_OK, "Export .svb archive");
+    sv_backup_groups_free(groups, gcnt);
+    sv_remove_tree(cfg.backup_dir);
+    int imp_vers = 0;
+    CHECK(sv_import_archive(&cfg, svb_path, false, &imp_vers, err, sizeof(err)) == SV_OK && imp_vers == 3,
+          "Import .svb archive restored all 3 versions");
+
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 3,
+          "Imported backups listed accurately");
+
+    // Standalone .zip export with Chinese UTF-8 filename (both version & live game)
+    char ver_zip[SV_MAX_PATH], live_zip[SV_MAX_PATH];
+    sv_path_join(ver_zip, sizeof(ver_zip), root, "版本导出_测试.zip");
+    sv_path_join(live_zip, sizeof(live_zip), root, "实时存档_测试.zip");
+    CHECK(sv_export_version_zip(&groups[0].versions[0], ver_zip, err, sizeof(err)) == SV_OK && sv_file_exists(ver_zip),
+          "sv_export_version_zip creates UTF-8 .zip archive");
+    CHECK(sv_export_live_game_zip(&cfg, &dg, live_zip, err, sizeof(err)) == SV_OK && sv_file_exists(live_zip),
+          "sv_export_live_game_zip creates UTF-8 .zip archive");
+
+    sv_backup_groups_free(groups, gcnt);
+    sv_remove_tree(cfg.backup_dir);
+    imp_vers = 0;
+    CHECK(sv_import_archive(&cfg, live_zip, false, &imp_vers, err, sizeof(err)) == SV_OK && imp_vers == 1,
+          "Live game .zip archive re-imports cleanly");
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 1,
+          "Re-imported live .zip version is listable");
+    sv_backup_groups_free(groups, gcnt);
+    free(dg.paths);
+    sv_launcher_free(&li);
+}
+
+static void test_manifest_yaml_parser(const char *root) {
+    printf("--- test_manifest_yaml_parser ---\n");
+    const char *sample_yaml =
+        "---\n"
+        "\"Test Quest RPG\":\n"
+        "  files:\n"
+        "    \"<winAppData>/TestQuest/Saves\":\n"
+        "      tags:\n"
+        "        - save\n"
+        "      when:\n"
+        "        - os: windows\n"
+        "    \"<xdgData>/TestQuest\":\n"
+        "      when:\n"
+        "        - os: linux\n"
+        "  installDir:\n"
+        "    TestQuest: {}\n"
+        "  launch:\n"
+        "    \"<base>/TestQuest.exe\":\n"
+        "      - when:\n"
+        "          - os: windows\n"
+        "  registry:\n"
+        "    HKEY_CURRENT_USER/SOFTWARE/TestQuest:\n"
+        "      tags:\n"
+        "        - save\n"
+        "  steam:\n"
+        "    id: 999999\n";
+
+    char ypath[SV_MAX_PATH], dbpath[SV_MAX_PATH];
+    sv_path_join(ypath, sizeof(ypath), root, "sample.yaml");
+    sv_path_join(dbpath, sizeof(dbpath), root, "test.svdb");
+    sv_write_entire_file(ypath, sample_yaml, strlen(sample_yaml));
+
+    SvGameDb db;
+    sv_gamedb_init(&db);
+    CHECK(sv_gamedb_import_manifest_yaml(&db, ypath, dbpath), "YAML manifest parsed & saved SVDB");
+    CHECK(db.count == 1, "Parsed 1 game");
+    if (db.count == 1) {
+        CHECK(strcmp(db.entries[0].steam_id, "999999") == 0, "Steam ID parsed");
+        CHECK(strcmp(db.entries[0].install_folder, "TestQuest") == 0, "installDir parsed");
+        CHECK(db.entries[0].win_templates.count == 1 &&
+              sv_strcasestr(db.entries[0].win_templates.items[0], "{{p|appdata}}\\TestQuest\\Saves") != nullptr,
+              "Windows template converted & Linux skipped");
+        CHECK(db.entries[0].exe_names.count == 1 && sv_strcasecmp(db.entries[0].exe_names.items[0], "TestQuest.exe") == 0,
+              "Launch executable extracted");
+        CHECK(db.entries[0].reg_templates.count == 1, "Registry template parsed");
+    }
+    sv_gamedb_free(&db);
+
+    sv_gamedb_init(&db);
+    CHECK(sv_gamedb_load(&db, dbpath) && db.count == 1, "Reloaded SVDB binary cache");
+    sv_gamedb_free(&db);
+}
+
+// Minimal local WebDAV mock server for live HTTP sync verification
+typedef struct MockDav {
+    SOCKET srv;
+    int port;
+    char root_dir[SV_MAX_PATH];
+    volatile LONG stop;
+} MockDav;
+
+static DWORD WINAPI mock_dav_thread(LPVOID param) {
+    MockDav *md = (MockDav *)param;
+    while (!InterlockedCompareExchange(&md->stop, 0, 0)) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(md->srv, &fds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET cli = accept(md->srv, nullptr, nullptr);
+        if (cli == INVALID_SOCKET) continue;
+
+        char *buf = (char *)malloc(262144);
+        int total = 0;
+        if (buf) {
+            int r = recv(cli, buf, 262143, 0);
+            if (r > 0) {
+                total = r;
+                buf[total] = '\0';
+                char *hdr_end = strstr(buf, "\r\n\r\n");
+                int content_len = 0;
+                char *cl = (char *)sv_strcasestr(buf, "Content-Length:");
+                if (cl && hdr_end && cl < hdr_end) content_len = atoi(cl + 15);
+                while (hdr_end && (total - (int)(hdr_end + 4 - buf)) < content_len && total < 262140) {
+                    int r2 = recv(cli, buf + total, 262143 - total, 0);
+                    if (r2 <= 0) break;
+                    total += r2;
+                    buf[total] = '\0';
+                }
+
+                char method[32] = "", req_path[512] = "";
+                sscanf(buf, "%31s %511s", method, req_path);
+                char disk_path[SV_MAX_PATH];
+                sv_path_join(disk_path, sizeof(disk_path), md->root_dir, req_path[0] == '/' ? req_path + 1 : req_path);
+
+                if (strcmp(method, "MKCOL") == 0) {
+                    sv_ensure_dir(disk_path);
+                    const char *res = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    send(cli, res, (int)strlen(res), 0);
+                } else if (strcmp(method, "PUT") == 0 && hdr_end) {
+                    int body_off = (int)(hdr_end + 4 - buf);
+                    sv_write_entire_file(disk_path, buf + body_off, (size_t)(total - body_off));
+                    const char *res = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    send(cli, res, (int)strlen(res), 0);
+                } else if (strcmp(method, "GET") == 0) {
+                    char *fdata = nullptr;
+                    size_t flen = 0;
+                    if (sv_read_entire_file(disk_path, &fdata, &flen)) {
+                        char hdr[256];
+                        snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", flen);
+                        send(cli, hdr, (int)strlen(hdr), 0);
+                        send(cli, fdata, (int)flen, 0);
+                        free(fdata);
+                    } else {
+                        const char *res = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                    }
+                } else if (strcmp(method, "DELETE") == 0) {
+                    if (sv_path_exists(disk_path)) {
+                        sv_remove_tree(disk_path);
+                        const char *res = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                    } else {
+                        const char *res = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                    }
+                } else if (strcmp(method, "PROPFIND") == 0) {
+                    if (!sv_dir_exists(disk_path)) {
+                        const char *res = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                    } else {
+                        char xml[8192] = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">";
+                        char pat[SV_MAX_PATH];
+                        sv_path_join(pat, sizeof(pat), disk_path, "*");
+                        wchar_t *wp = sv_utf8_to_wide(pat);
+                        WIN32_FIND_DATAW fd;
+                        HANDLE h = wp ? FindFirstFileW(wp, &fd) : INVALID_HANDLE_VALUE;
+                        free(wp);
+                        if (h != INVALID_HANDLE_VALUE) {
+                            do {
+                                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                                char nm[SV_MAX_NAME];
+                                sv_wide_to_utf8_buf(fd.cFileName, nm, sizeof(nm));
+                                char item[512];
+                                snprintf(item, sizeof(item), "<D:response><D:href>%s/%s</D:href></D:response>", req_path, nm);
+                                strncat(xml, item, sizeof(xml) - strlen(xml) - 64);
+                            } while (FindNextFileW(h, &fd));
+                            FindClose(h);
+                        }
+                        strncat(xml, "</D:multistatus>", sizeof(xml) - strlen(xml) - 1);
+                        char hdr[256];
+                        snprintf(hdr, sizeof(hdr), "HTTP/1.1 207 Multi-Status\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(xml));
+                        send(cli, hdr, (int)strlen(hdr), 0);
+                        send(cli, xml, (int)strlen(xml), 0);
+                    }
+                }
+            }
+            free(buf);
+        }
+        closesocket(cli);
+    }
+    return 0;
+}
+
+static void test_webdav_sync_roundtrip(const char *root) {
+    printf("--- test_webdav_sync_roundtrip ---\n");
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    MockDav md = {0};
+    sv_path_join(md.root_dir, sizeof(md.root_dir), root, "WebDavServer");
+    sv_ensure_dir(md.root_dir);
+    md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+    bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
+    listen(md.srv, 32);
+    int alen = sizeof(addr);
+    getsockname(md.srv, (struct sockaddr *)&addr, &alen);
+    md.port = ntohs(addr.sin_port);
+
+    HANDLE ht = CreateThread(nullptr, 0, mock_dav_thread, &md, 0, nullptr);
+
+    // Create a local backup and sync to WebDAV, wipe local, sync down!
+    char game_dir[SV_MAX_PATH], save_file[SV_MAX_PATH];
+    sv_path_join(game_dir, sizeof(game_dir), root, "DavGame");
+    sv_ensure_dir(game_dir);
+    sv_path_join(save_file, sizeof(save_file), game_dir, "cloud.sav");
+    sv_write_entire_file(save_file, "CLOUD_SYNC_OK", 13);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "DavBackups");
+    cfg.webdav.enabled = true;
+    snprintf(cfg.webdav.url, sizeof(cfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+    sv_strlcpy(cfg.webdav.username, "u", sizeof(cfg.webdav.username));
+    sv_strlcpy(cfg.webdav.password, "p", sizeof(cfg.webdav.password));
+
+    char msg[256] = "";
+    sv_ensure_dir(md.root_dir);
+    char srv_sv[SV_MAX_PATH];
+    sv_path_join(srv_sv, sizeof(srv_sv), md.root_dir, "GameSaver");
+    sv_ensure_dir(srv_sv);
+    CHECK(sv_webdav_test(&cfg.webdav, msg, sizeof(msg)) == SV_OK, "WebDAV PROPFIND test OK");
+
+    SvDetectedGame dg = {0};
+    sv_strlcpy(dg.entry.id, "custom_dav_1", sizeof(dg.entry.id));
+    sv_strlcpy(dg.entry.title, "DavGame", sizeof(dg.entry.title));
+    dg.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+    dg.path_count = 1;
+    sv_strlcpy(dg.paths[0].template_str, save_file, sizeof(dg.paths[0].template_str));
+    sv_strlcpy(dg.paths[0].final_template, save_file, sizeof(dg.paths[0].final_template));
+    sv_strlcpy(dg.paths[0].resolved, save_file, sizeof(dg.paths[0].resolved));
+    dg.paths[0].type = SV_PATH_FILE;
+
+    char ver[32] = "";
+    CHECK(sv_backup_game(&cfg, &dg, ver, sizeof(ver), msg, sizeof(msg)) == SV_OK, "Backup before cloud upload");
+    free(dg.paths);
+
+    int up = 0, down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_WEBDAV, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 1 && down == 0,
+          "WebDAV incremental sync uploaded 1 version");
+
+    // Second incremental sync uploads 0 (already present remotely)
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_WEBDAV, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 0 && down == 0,
+          "WebDAV incremental sync skips already-uploaded version");
+
+    // Wipe local backups: incremental sync must NOT download remote versions; bidirectional MUST discover & download!
+    sv_remove_tree(cfg.backup_dir);
+    sv_ensure_dir(cfg.backup_dir);
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_WEBDAV, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && down == 0,
+          "WebDAV incremental sync does not pull remote backups");
+
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_WEBDAV, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof(msg)) == SV_OK && down == 1,
+          "WebDAV bidirectional sync discovered and downloaded 1 remote game version");
+
+    SvBackupGameGroup *groups = nullptr;
+    size_t gcnt = 0;
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 1,
+          "Downloaded version unpacked and readable");
+
+    // Local OneDrive/DriveFS 1-click folder-bind & sync test (both incremental and bidirectional)
+    char local_cloud[SV_MAX_PATH], local_gd[SV_MAX_PATH];
+    sv_path_join(local_cloud, sizeof(local_cloud), root, "LocalOneDriveSim");
+    sv_path_join(local_gd, sizeof(local_gd), root, "LocalGDriveSim");
+    sv_ensure_dir(local_cloud);
+    sv_ensure_dir(local_gd);
+    cfg.webdav.enabled = false;
+    CHECK(sv_onedrive_bind_local_dir(&cfg.onedrive, local_cloud, msg, sizeof(msg)) == SV_OK && cfg.onedrive.enabled && cfg.onedrive.use_local_sync,
+          "sv_onedrive_bind_local_dir enables local 1-click sync");
+    CHECK(sv_gdrive_bind_local_dir(&cfg.gdrive, local_gd, msg, sizeof(msg)) == SV_OK && cfg.gdrive.enabled && cfg.gdrive.use_local_sync,
+          "sv_gdrive_bind_local_dir enables local 1-click sync");
+    cfg.gdrive.enabled = false;
+
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_ONEDRIVE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 1 && down == 0,
+          "Local OneDrive 1-click mode incremental upload succeeded");
+
+    // Verify sv_cloud_sync_game sanitizes ':' in game_id (e.g. "custom:dav_1" -> "custom_dav_1")
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_game(&cfg, SV_CLOUD_ONEDRIVE, SV_SYNC_INCREMENTAL, "custom:dav_1", &up, &down, msg, sizeof(msg)) == SV_OK && up == 0,
+          "sv_cloud_sync_game sanitizes colon in game_id cleanly");
+
+    sv_remove_tree(cfg.backup_dir);
+    sv_ensure_dir(cfg.backup_dir);
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_ONEDRIVE, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof(msg)) == SV_OK && down == 1,
+          "Local OneDrive 1-click mode bidirectional restore succeeded");
+    sv_backup_groups_free(groups, gcnt);
+
+    // Verify /game_saver folder was created in LocalOneDriveSim
+    char od_gs_dir[SV_MAX_PATH];
+    sv_path_join(od_gs_dir, sizeof(od_gs_dir), local_cloud, "game_saver\\custom_dav_1");
+    CHECK(sv_dir_exists(od_gs_dir), "Local OneDrive sync uses /game_saver remote_folder");
+
+    // Multi-cloud redundant backup & concurrency pool test (WebDAV + OneDrive + GDrive)
+    char gd_gs_dir[SV_MAX_PATH];
+    sv_path_join(gd_gs_dir, sizeof(gd_gs_dir), local_gd, "game_saver\\custom_dav_1");
+    sv_remove_tree(od_gs_dir);
+    sv_remove_tree(gd_gs_dir);
+    sv_remove_tree(srv_sv);
+    sv_ensure_dir(srv_sv);
+
+    // Add 2 more local versions for custom_dav_1 (total 3 versions)
+    char dg2_ver2[32] = "", dg2_ver3[32] = "";
+    SvDetectedGame dg2 = {0};
+    sv_strlcpy(dg2.entry.id, "custom_dav_1", sizeof(dg2.entry.id));
+    sv_strlcpy(dg2.entry.title, "DavGame", sizeof(dg2.entry.title));
+    dg2.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+    dg2.path_count = 1;
+    sv_strlcpy(dg2.paths[0].template_str, save_file, sizeof(dg2.paths[0].template_str));
+    sv_strlcpy(dg2.paths[0].final_template, save_file, sizeof(dg2.paths[0].final_template));
+    sv_strlcpy(dg2.paths[0].resolved, save_file, sizeof(dg2.paths[0].resolved));
+    dg2.paths[0].type = SV_PATH_FILE;
+    Sleep(50);
+    sv_write_entire_file(save_file, "CLOUD_SYNC_V2", 13);
+    CHECK(sv_backup_game(&cfg, &dg2, dg2_ver2, sizeof(dg2_ver2), msg, sizeof(msg)) == SV_OK, "Create v2 for multi-cloud test");
+    Sleep(50);
+    sv_write_entire_file(save_file, "CLOUD_SYNC_V3", 13);
+    CHECK(sv_backup_game(&cfg, &dg2, dg2_ver3, sizeof(dg2_ver3), msg, sizeof(msg)) == SV_OK, "Create v3 for multi-cloud test");
+    free(dg2.paths);
+
+    // 1) redundant_cloud_backup == false -> only active_cloud (OneDrive) receives uploads (3 versions), WebDAV & GDrive stay empty
+    cfg.webdav.enabled = true;
+    cfg.onedrive.enabled = true;
+    cfg.gdrive.enabled = true;
+    cfg.active_cloud = SV_CLOUD_ONEDRIVE;
+    cfg.redundant_cloud_backup = false;
+    cfg.cloud_upload_concurrency = 4;
+    cfg.cloud_download_concurrency = 4;
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 3 && down == 0,
+          "Single-cloud mode (redundant=false) uploads only to active_cloud");
+    CHECK(sv_dir_exists(od_gs_dir) && !sv_dir_exists(gd_gs_dir),
+          "Single-cloud mode leaves non-active GDrive untouched");
+
+    // 2) redundant_cloud_backup == true -> WebDAV (3) + GDrive (3) receive uploads concurrently; OneDrive skips already-present 3 => up == 6
+    cfg.redundant_cloud_backup = true;
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 6 && down == 0,
+          "Redundant multi-cloud mode uploads copies to all enabled clouds concurrently");
+    CHECK(sv_dir_exists(gd_gs_dir), "GDrive /game_saver populated in redundant mode");
+
+    // 3) Wipe local backups and run bidirectional sync with 4 download threads across all 3 clouds -> unpack lock prevents double-counting (down == 3)
+    sv_remove_tree(cfg.backup_dir);
+    sv_ensure_dir(cfg.backup_dir);
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof(msg)) == SV_OK && down == 3,
+          "Concurrent multi-cloud bidirectional sync restores each version once without overwrite");
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 3,
+          "All 3 versions restored intact after multi-cloud bidirectional sync");
+    sv_backup_groups_free(groups, gcnt);
+
+    char damaged[SV_MAX_PATH], partial[SV_MAX_PATH];
+    sv_path_join(damaged, sizeof(damaged), gd_gs_dir, "damaged.zip");
+    sv_write_entire_file(damaged, "incomplete archive", 18);
+    sv_path_join(partial, sizeof(partial), cfg.backup_dir, "custom_dav_1\\damaged");
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof(msg)) != SV_OK &&
+          down == 0 && strstr(msg, "Google Drive") && strstr(msg, "2/3"),
+          "Damaged cloud backup reports the failed provider and preserves other providers' success");
+    CHECK(!sv_dir_exists(partial), "Failed download does not publish a partial backup");
+
+    InterlockedExchange(&md.stop, 1);
+    WaitForSingleObject(ht, 2000);
+    CloseHandle(ht);
+    closesocket(md.srv);
+    WSACleanup();
+}
+
+static void test_agent_ipc_lifecycle(void) {
+    printf("--- test_agent_ipc_lifecycle ---\n");
+    // Quit any pre-existing agent so our test starts clean
+    sv_agent_send_cmd("QUIT", nullptr, 0);
+    Sleep(200);
+
+    if (!sv_agent_launch_if_needed()) {
+        printf("[SKIP] gamesaver_agent.exe not beside test binary\n");
+        return;
+    }
+    SvAgentStatus st = {0};
+    for (int i = 0; i < 40; ++i) {
+        if (sv_agent_query_status(&st) && st.connected && st.ready) break;
+        Sleep(100);
+    }
+    CHECK(st.connected && st.pid != 0, "Agent IPC connected and reported PID");
+    CHECK(st.working_set_kb > 0 && st.working_set_kb < 12288, "Agent memory working set is ultra-light (<12MB)");
+    printf("   Agent PID=%u, Memory=%.2f MB, WatchedGames=%d\n",
+           st.pid, (double)st.working_set_kb / 1024.0, st.watched_games);
+    CHECK(sv_agent_send_cmd("QUIT", nullptr, 0), "Agent QUIT command accepted");
+    Sleep(250);
+}
+
+static void test_poster_resolution(const char *root) {
+    printf("--- test_poster_resolution ---\n");
+    char steam_root[SV_MAX_PATH], lib_dir[SV_MAX_PATH], nested_dir[SV_MAX_PATH];
+    sv_path_join(steam_root, sizeof(steam_root), root, "SteamFake");
+    sv_path_join(lib_dir, sizeof(lib_dir), steam_root, "appcache\\librarycache");
+    sv_path_join(nested_dir, sizeof(nested_dir), lib_dir, "2358720\\abcd1234");
+    sv_ensure_dir(nested_dir);
+
+    char p1[SV_MAX_PATH], p2[SV_MAX_PATH], custom_img[SV_MAX_PATH];
+    sv_path_join(p1, sizeof(p1), lib_dir, "1245620_library_600x900.jpg");
+    sv_path_join(p2, sizeof(p2), nested_dir, "library_600x900_schinese.jpg");
+    sv_path_join(custom_img, sizeof(custom_img), root, "custom_cover.png");
+    sv_write_entire_file(p1, "FAKEJPG1", 8);
+    sv_write_entire_file(p2, "FAKEJPG2", 8);
+    sv_write_entire_file(custom_img, "FAKEPNG", 7);
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    sv_strlcpy(li.steam_path, steam_root, sizeof(li.steam_path));
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "PosterBackups");
+
+    char out[SV_MAX_PATH] = "";
+    SvGameEntry e1 = {0};
+    sv_strlcpy(e1.id, "test_er", sizeof(e1.id));
+    sv_strlcpy(e1.steam_id, "1245620", sizeof(e1.steam_id));
+    CHECK(sv_poster_find_local(&e1, &li, &cfg, out, sizeof(out)) && sv_strcasestr(out, "1245620_library_600x900.jpg"),
+          "Resolves classic Steam library_600x900.jpg");
+
+    SvGameEntry e2 = {0};
+    sv_strlcpy(e2.id, "test_bmw", sizeof(e2.id));
+    sv_strlcpy(e2.steam_id, "2358720", sizeof(e2.steam_id));
+    CHECK(sv_poster_find_local(&e2, &li, &cfg, out, sizeof(out)) && sv_strcasestr(out, "library_600x900_schinese.jpg"),
+          "Resolves modern hashed Steam librarycache poster");
+
+    char bf_dir[SV_MAX_PATH], bf_blur[SV_MAX_PATH], bf_cap[SV_MAX_PATH];
+    sv_path_join(bf_dir, sizeof(bf_dir), lib_dir, "2807960\\hash9999");
+    sv_ensure_dir(bf_dir);
+    sv_path_join(bf_blur, sizeof(bf_blur), lib_dir, "2807960\\library_hero_blur.jpg");
+    sv_path_join(bf_cap, sizeof(bf_cap), bf_dir, "library_capsule_schinese.jpg");
+    sv_write_entire_file(bf_blur, "FAKEBLUR", 8);
+    sv_write_entire_file(bf_cap, "FAKECAPS", 8);
+    SvGameEntry e_bf = {0};
+    sv_strlcpy(e_bf.id, "steam_2807960", sizeof(e_bf.id));
+    sv_strlcpy(e_bf.steam_id, "2807960", sizeof(e_bf.steam_id));
+    CHECK(sv_poster_find_local(&e_bf, &li, &cfg, out, sizeof(out)) && sv_strcasestr(out, "library_capsule_schinese.jpg"),
+          "Resolves hashed Steam library_capsule_schinese.jpg over blur");
+
+    char hero_dir[SV_MAX_PATH], hero_img[SV_MAX_PATH], hdr_sub[SV_MAX_PATH], hdr_img[SV_MAX_PATH];
+    sv_path_join(hero_dir, sizeof(hero_dir), lib_dir, "9999990");
+    sv_path_join(hdr_sub, sizeof(hdr_sub), hero_dir, "hashabc");
+    sv_ensure_dir(hdr_sub);
+    sv_path_join(hero_img, sizeof(hero_img), hero_dir, "library_hero.jpg");
+    sv_path_join(hdr_img, sizeof(hdr_img), hdr_sub, "library_header.jpg");
+    // Size > 4096 bytes so allow_any_img would pick library_hero.jpg if evaluated too early
+    uint8_t big_jpg[4200] = { 0xFF, 0xD8, 0xFF, 0xE0 };
+    sv_write_entire_file(hero_img, big_jpg, sizeof(big_jpg));
+    sv_write_entire_file(hdr_img, "FAKEHDR", 7);
+    SvGameEntry e_hdr = {0};
+    sv_strlcpy(e_hdr.id, "steam_9999990", sizeof(e_hdr.id));
+    sv_strlcpy(e_hdr.steam_id, "9999990", sizeof(e_hdr.steam_id));
+    CHECK(sv_poster_find_local(&e_hdr, &li, &cfg, out, sizeof(out)) && sv_strcasestr(out, "library_header.jpg"),
+          "Prefers hashed library_header.jpg over parent library_hero.jpg");
+
+    SvGameEntry e3 = {0};
+    sv_strlcpy(e3.id, "test_custom", sizeof(e3.id));
+    sv_strlcpy(e3.poster_path, custom_img, sizeof(e3.poster_path));
+    CHECK(sv_poster_find_local(&e3, &li, &cfg, out, sizeof(out)) && strcmp(out, custom_img) == 0,
+          "Resolves explicit custom poster_path");
+
+    // Verify tiny (<5KB) placeholder cached in posters/ is purged instead of returning blank gray box
+    char pcache[SV_MAX_PATH], tiny_cache[SV_MAX_PATH];
+    sv_poster_cache_dir(pcache, sizeof(pcache));
+    sv_path_join(tiny_cache, sizeof(tiny_cache), pcache, "steam_99999991.jpg");
+    uint8_t tiny_jpg[1655] = { 0xFF, 0xD8, 0xFF, 0xE0 };
+    sv_write_entire_file(tiny_cache, tiny_jpg, sizeof(tiny_jpg));
+    SvGameEntry e4 = {0};
+    sv_strlcpy(e4.id, "steam_99999991", sizeof(e4.id));
+    sv_strlcpy(e4.steam_id, "99999991", sizeof(e4.steam_id));
+    CHECK(!sv_poster_find_local(&e4, &li, &cfg, out, sizeof(out)) && !sv_file_exists(tiny_cache),
+          "Purges <5KB solid-gray placeholder in poster cache");
+
+    sv_launcher_free(&li);
+}
+
+static void test_agent_e2e_game_exit_backup(const char *root) {
+    printf("--- test_agent_e2e_game_exit_backup ---\n");
+    // Isolate test AppData completely via SAVEVAULT_APPDATA_DIR so real user config is never touched!
+    char isolated_appdata[SV_MAX_PATH];
+    sv_path_join(isolated_appdata, sizeof(isolated_appdata), root, "IsolatedAppData");
+    sv_ensure_dir(isolated_appdata);
+    SetEnvironmentVariableA("SAVEVAULT_APPDATA_DIR", isolated_appdata);
+
+    // Start local mock WebDAV server to verify post-exit auto-sync too
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    MockDav md = {0};
+    sv_path_join(md.root_dir, sizeof(md.root_dir), root, "E2EWebDav");
+    char srv_sv[SV_MAX_PATH];
+    sv_path_join(srv_sv, sizeof(srv_sv), md.root_dir, "GameSaver");
+    sv_ensure_dir(srv_sv);
+    md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+    bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
+    listen(md.srv, 8);
+    int alen = sizeof(addr);
+    getsockname(md.srv, (struct sockaddr *)&addr, &alen);
+    md.port = ntohs(addr.sin_port);
+    HANDLE h_dav = CreateThread(nullptr, 0, mock_dav_thread, &md, 0, nullptr);
+
+    // Setup temporary config + custom game watching a self-copied dummy exe
+    char save_dir[SV_MAX_PATH], save_file[SV_MAX_PATH], dummy_exe[SV_MAX_PATH];
+    sv_path_join(save_dir, sizeof(save_dir), root, "E2EGameSaves");
+    sv_ensure_dir(save_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "autosave.bin");
+    sv_write_entire_file(save_file, "E2E_BEFORE_EXIT", 15);
+
+    char self_exe[SV_MAX_PATH] = "";
+    GetModuleFileNameA(nullptr, self_exe, sizeof(self_exe));
+    sv_path_join(dummy_exe, sizeof(dummy_exe), root, "sv_dummy_game_test.exe");
+    CHECK(sv_copy_file(self_exe, dummy_exe), "Prepared self-contained dummy game exe");
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "E2EBackups");
+    cfg.monitor_poll_ms = 500;
+    cfg.monitor_settle_ms = 300;
+    cfg.monitor_notify = false;
+    cfg.auto_sync_after_backup = true;
+    cfg.webdav.enabled = true;
+    snprintf(cfg.webdav.url, sizeof(cfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+    sv_strlcpy(cfg.webdav.username, "u", sizeof(cfg.webdav.username));
+    sv_strlcpy(cfg.webdav.password, "p", sizeof(cfg.webdav.password));
+    sv_config_save(&cfg, nullptr);
+
+    SvGameEntry cg = {0};
+    sv_strlcpy(cg.id, "custom_e2e_dummy", sizeof(cg.id));
+    sv_strlcpy(cg.title, "E2E Dummy Game", sizeof(cg.title));
+    sv_strlcpy(cg.platform, "Custom", sizeof(cg.platform));
+    cg.is_custom = true;
+    cg.auto_monitor = true;
+    sv_strlist_init(&cg.win_templates);
+    sv_strlist_init(&cg.reg_templates);
+    sv_strlist_init(&cg.exe_names);
+    sv_strlist_push(&cg.win_templates, save_dir);
+    sv_strlist_push(&cg.exe_names, "sv_dummy_game_test.exe");
+    sv_custom_games_save(nullptr, &cg, 1);
+    sv_game_entry_free(&cg);
+
+    sv_agent_send_cmd("QUIT", nullptr, 0);
+    Sleep(250);
+    CHECK(sv_agent_launch_if_needed(), "Launched agent for E2E monitor test");
+    SvAgentStatus st = {0};
+    for (int i = 0; i < 40; ++i) {
+        if (sv_agent_query_status(&st) && st.connected && st.ready) break;
+        Sleep(100);
+    }
+    CHECK(st.connected && st.ready && st.watched_games >= 1, "Agent ready with watched game for E2E");
+
+    // Launch dummy game for ~1.4 seconds so agent detects launch, then exits
+    wchar_t *wexe = sv_utf8_to_wide(dummy_exe);
+    wchar_t cmd[SV_MAX_PATH + 64];
+    _snwprintf(cmd, SV_MAX_PATH + 64, L"\"%ls\" --dummy-game 1400", wexe);
+    free(wexe);
+    STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE };
+    PROCESS_INFORMATION pi = {0};
+    BOOL spawned = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CHECK(spawned != FALSE, "Spawned dummy game process");
+    if (spawned) {
+        WaitForSingleObject(pi.hProcess, 8000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    // Wait up to 4s for agent settle + auto backup + cloud upload
+    SvBackupGameGroup *groups = nullptr;
+    size_t gcnt = 0;
+    for (int i = 0; i < 40; ++i) {
+        sv_list_backups(&cfg, &groups, &gcnt);
+        if (gcnt > 0) break;
+        sv_backup_groups_free(groups, gcnt);
+        groups = nullptr;
+        gcnt = 0;
+        Sleep(100);
+    }
+    CHECK(gcnt == 1 && groups[0].version_count == 1 && strcmp(groups[0].game_id, "custom_e2e_dummy") == 0,
+          "Agent detected game exit and performed immediate auto-backup");
+
+    // Wait briefly for post-backup WebDAV upload file to land
+    char dav_game_dir[SV_MAX_PATH];
+    sv_path_join(dav_game_dir, sizeof(dav_game_dir), srv_sv, "custom_e2e_dummy");
+    bool cloud_uploaded = false;
+    for (int i = 0; i < 30; ++i) {
+        uint64_t fcnt = 0;
+        sv_walk_stats(dav_game_dir, false, nullptr, nullptr, &fcnt);
+        if (fcnt >= 1) { cloud_uploaded = true; break; }
+        Sleep(100);
+    }
+    CHECK(cloud_uploaded, "Agent immediately synced backup to WebDAV after game exit");
+    sv_backup_groups_free(groups, gcnt);
+
+    sv_agent_send_cmd("QUIT", nullptr, 0);
+    Sleep(250);
+    InterlockedExchange(&md.stop, 1);
+    WaitForSingleObject(h_dav, 2000);
+    CloseHandle(h_dav);
+    closesocket(md.srv);
+    WSACleanup();
+    SetEnvironmentVariableA("SAVEVAULT_APPDATA_DIR", nullptr);
+}
+
+static void test_logging_and_multiplatform(const char *root) {
+    printf("--- test_logging_and_multiplatform ---\n");
+    CHECK(sv_log_clear(), "sv_log_clear succeeds");
+    SV_LOG_INFO("测试", "普通信息日志 line1\nline2");
+    SV_LOG_WARN("测试", "警告日志 %d", 42);
+    SV_LOG_ERR("测试", "错误日志 %s", "boom");
+
+    char log_path[SV_MAX_PATH] = "";
+    sv_log_get_path(log_path, sizeof(log_path));
+    CHECK(sv_file_exists(log_path), "Log file created at gamesaver.log");
+
+    char *tail = sv_log_read_tail(4096);
+    CHECK(tail != nullptr &&
+          strstr(tail, "[INFO] [测试] 普通信息日志 line1 line2") != nullptr &&
+          strstr(tail, "[WARN] [测试] 警告日志 42") != nullptr &&
+          strstr(tail, "[ERROR] [测试] 错误日志 boom") != nullptr,
+          "sv_log_read_tail contains sanitized INFO/WARN/ERROR entries");
+    free(tail);
+
+    CHECK(sv_log_clear(), "sv_log_clear truncates log");
+    tail = sv_log_read_tail(4096);
+    CHECK(tail != nullptr && tail[0] == '\0', "Cleared log reads empty");
+    free(tail);
+
+    // Multi-platform classification checks
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    char epic_dir[SV_MAX_PATH], egstore[SV_MAX_PATH], ubi_dir[SV_MAX_PATH], ubi_state[SV_MAX_PATH];
+    sv_path_join(epic_dir, sizeof(epic_dir), root, "EpicGameInst");
+    sv_path_join(egstore, sizeof(egstore), epic_dir, ".egstore");
+    sv_ensure_dir(egstore);
+    sv_path_join(ubi_dir, sizeof(ubi_dir), root, "UbiGameInst");
+    sv_ensure_dir(ubi_dir);
+    sv_path_join(ubi_state, sizeof(ubi_state), ubi_dir, "uplay_install.state");
+    sv_write_entire_file(ubi_state, "1", 1);
+
+    SvResolvedPath xbox_rp = {0};
+    sv_strlcpy(xbox_rp.resolved, "C:\\Users\\test\\AppData\\Local\\Packages\\Game_8wekyb\\SystemAppData\\wgs\\123", sizeof(xbox_rp.resolved));
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "", &xbox_rp, 1, "PC"), "Xbox") == 0,
+          "Detects Xbox from SystemAppData\\wgs save path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "D:\\XboxGames\\Starfield\\Content", nullptr, 0, "PC"), "Xbox") == 0,
+          "Detects Xbox from XboxGames install path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, epic_dir, nullptr, 0, "PC"), "Epic") == 0,
+          "Detects Epic from .egstore signature");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "D:\\EA Games\\Mass Effect", nullptr, 0, "PC"), "EA") == 0,
+          "Detects EA from EA Games install path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, ubi_dir, nullptr, 0, "PC"), "Ubisoft") == 0,
+          "Detects Ubisoft from uplay_install.state signature");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "D:\\Rockstar Games\\Red Dead Redemption 2", nullptr, 0, "PC"), "Rockstar") == 0,
+          "Detects Rockstar from Rockstar Games install path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "D:\\GOG Galaxy\\Games\\Cyberpunk", nullptr, 0, "PC"), "GOG") == 0,
+          "Detects GOG from GOG Galaxy install path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, "D:\\SteamLibrary\\steamapps\\common\\EldenRing", nullptr, 0, "PC"), "Steam") == 0,
+          "Detects Steam from steamapps\\common install path");
+    CHECK(strcmp(sv_launcher_detect_platform(&li, epic_dir, nullptr, 0, "Custom"), "Custom") == 0,
+          "Preserves Custom platform");
+    sv_launcher_free(&li);
+}
+
+typedef struct TestProgRec {
+    CRITICAL_SECTION cs;
+    bool cs_init;
+    int calls;
+    bool saw_local;
+    bool saw_cloud_scan;
+    bool saw_cloud_up;
+    bool saw_cloud_down;
+    int max_local_games_done;
+    bool local_went_backwards;
+    SvProgressInfo last;
+} TestProgRec;
+
+static void test_progress_cb(void *ctx, const SvProgressInfo *info) {
+    TestProgRec *r = (TestProgRec *)ctx;
+    if (!r || !info) return;
+    if (r->cs_init) EnterCriticalSection(&r->cs);
+    r->calls++;
+    if (info->phase == SV_PROG_LOCAL_BACKUP) {
+        r->saw_local = true;
+        if (info->overall_games_done < r->max_local_games_done) r->local_went_backwards = true;
+        if (info->overall_games_done > r->max_local_games_done) r->max_local_games_done = info->overall_games_done;
+    } else if (info->phase == SV_PROG_CLOUD_SCAN) r->saw_cloud_scan = true;
+    else if (info->phase == SV_PROG_CLOUD_UPLOAD) r->saw_cloud_up = true;
+    else if (info->phase == SV_PROG_CLOUD_DOWNLOAD) r->saw_cloud_down = true;
+    r->last = *info;
+    if (r->cs_init) LeaveCriticalSection(&r->cs);
+}
+
+static void test_scheduled_sync_and_progress(const char *root) {
+    printf("--- test_scheduled_sync_and_progress ---\n");
+
+    // 1. Config persistence & clamping for scheduled sync/upload fields
+    SvConfig def_cfg;
+    sv_config_defaults(&def_cfg);
+    CHECK(!def_cfg.scheduled_sync_enabled && def_cfg.scheduled_type == SV_SCHED_TYPE_INTERVAL &&
+          def_cfg.scheduled_interval_min == 60 && def_cfg.scheduled_hour == 22 &&
+          def_cfg.scheduled_minute == 0 && def_cfg.scheduled_action == SV_SCHED_BACKUP_AND_UPLOAD &&
+          def_cfg.scheduled_anchor_unix == 0 && def_cfg.last_scheduled_run_unix == 0,
+          "Scheduled sync defaults: disabled, interval 60 min, 22:00, BACKUP_AND_UPLOAD, anchor=0, last_run=0");
+
+    char scfg_path[SV_MAX_PATH];
+    sv_path_join(scfg_path, sizeof(scfg_path), root, "sched_cfg.json");
+    def_cfg.scheduled_sync_enabled = true;
+    def_cfg.scheduled_type = SV_SCHED_TYPE_DAILY_AT;
+    def_cfg.scheduled_interval_min = 30;
+    def_cfg.scheduled_hour = 21;
+    def_cfg.scheduled_minute = 45;
+    def_cfg.scheduled_action = SV_SCHED_CLOUD_SYNC_BIDIR;
+    def_cfg.scheduled_anchor_unix = 1796149000ULL;
+    def_cfg.last_scheduled_run_unix = 1796150000ULL;
+    CHECK(sv_config_save(&def_cfg, scfg_path), "Save scheduled config");
+    SvConfig loaded = {0};
+    CHECK(sv_config_load(&loaded, scfg_path) &&
+          loaded.scheduled_sync_enabled == true &&
+          loaded.scheduled_type == SV_SCHED_TYPE_DAILY_AT &&
+          loaded.scheduled_interval_min == 30 &&
+          loaded.scheduled_hour == 21 &&
+          loaded.scheduled_minute == 45 &&
+          loaded.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR &&
+          loaded.scheduled_anchor_unix == 1796149000ULL &&
+          loaded.last_scheduled_run_unix == 1796150000ULL,
+          "Load scheduled config preserves enabled, type, interval, HH:MM, action, anchor, last_run");
+
+    // Clamping test
+    char sclamp_path[SV_MAX_PATH];
+    sv_path_join(sclamp_path, sizeof(sclamp_path), root, "sched_clamp.json");
+    const char *raw_sc = "{\"scheduled_sync_enabled\":true,\"scheduled_type\":99,\"scheduled_interval_min\":0,\"scheduled_hour\":-5,\"scheduled_minute\":-1,\"scheduled_action\":99}";
+    sv_write_entire_file(sclamp_path, raw_sc, strlen(raw_sc));
+    SvConfig sclamped = {0};
+    CHECK(sv_config_load(&sclamped, sclamp_path) &&
+          sclamped.scheduled_type == SV_SCHED_TYPE_INTERVAL &&
+          sclamped.scheduled_interval_min == 1 &&
+          sclamped.scheduled_hour == 0 &&
+          sclamped.scheduled_minute == 0 &&
+          sclamped.scheduled_action == SV_SCHED_BACKUP_AND_UPLOAD,
+          "Scheduled lower clamping (interval=1, hour=0, min=0) and invalid enum fallbacks");
+
+    const char *raw_sc2 = "{\"scheduled_interval_min\":5000,\"scheduled_hour\":25,\"scheduled_minute\":75}";
+    sv_write_entire_file(sclamp_path, raw_sc2, strlen(raw_sc2));
+    CHECK(sv_config_load(&sclamped, sclamp_path) &&
+          sclamped.scheduled_interval_min == 1440 &&
+          sclamped.scheduled_hour == 23 &&
+          sclamped.scheduled_minute == 59,
+          "Scheduled upper clamping (interval=1440, hour=23, min=59)");
+
+    // 2. sv_schedule_is_due & sv_schedule_next_run_unix edge cases
+    SvConfig due_cfg;
+    sv_config_defaults(&due_cfg);
+    due_cfg.scheduled_interval_min = 15;
+    CHECK(!sv_schedule_is_due(&due_cfg, 1000000ULL), "Schedule disabled -> not due");
+    CHECK(sv_schedule_next_run_unix(&due_cfg, 1000000ULL) == 0ULL, "Schedule disabled -> next_run=0");
+    due_cfg.scheduled_sync_enabled = true;
+    due_cfg.last_scheduled_run_unix = 0;
+    due_cfg.scheduled_anchor_unix = 0;
+    CHECK(sv_schedule_is_due(&due_cfg, 1000000ULL), "Schedule enabled & never run -> due immediately");
+    due_cfg.last_scheduled_run_unix = 1000000ULL;
+    CHECK(!sv_schedule_is_due(&due_cfg, 1000899ULL), "Elapsed 899s < 900s -> not due");
+    CHECK(sv_schedule_is_due(&due_cfg, 1000900ULL), "Elapsed 900s == 15m -> due");
+    CHECK(sv_schedule_next_run_unix(&due_cfg, 1000500ULL) == 1000900ULL, "Interval next_run equals last_run + 900s");
+    CHECK(!sv_schedule_is_due(&due_cfg, 999000ULL), "Clock skew (now < last_run) -> safe false");
+
+    // 2b. Daily clock time (SV_SCHED_TYPE_DAILY_AT) edge cases
+    struct tm d1_tm = { .tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 15, .tm_hour = 22, .tm_min = 30, .tm_sec = 0, .tm_isdst = -1 };
+    uint64_t day1_22_30 = (uint64_t)mktime(&d1_tm);
+    struct tm d2_tm = { .tm_year = 2026 - 1900, .tm_mon = 5, .tm_mday = 16, .tm_hour = 22, .tm_min = 30, .tm_sec = 0, .tm_isdst = -1 };
+    uint64_t day2_22_30 = (uint64_t)mktime(&d2_tm);
+
+    SvConfig daily_cfg;
+    sv_config_defaults(&daily_cfg);
+    daily_cfg.scheduled_sync_enabled = true;
+    daily_cfg.scheduled_type = SV_SCHED_TYPE_DAILY_AT;
+    daily_cfg.scheduled_hour = 22;
+    daily_cfg.scheduled_minute = 30;
+    CHECK(!sv_schedule_is_due(&daily_cfg, day1_22_30 - 1ULL), "Daily 22:30 not due at 22:29:59");
+    CHECK(sv_schedule_next_run_unix(&daily_cfg, day1_22_30 - 1ULL) == day1_22_30, "Daily next_run before target is today 22:30");
+    CHECK(sv_schedule_is_due(&daily_cfg, day1_22_30), "Daily 22:30 due exactly at 22:30:00");
+    CHECK(sv_schedule_is_due(&daily_cfg, day1_22_30 + 45ULL), "Daily 22:30 due at 22:30:45");
+
+    daily_cfg.last_scheduled_run_unix = day1_22_30;
+    CHECK(!sv_schedule_is_due(&daily_cfg, day1_22_30), "Already ran today -> not due again at 22:30:00");
+    CHECK(!sv_schedule_is_due(&daily_cfg, day1_22_30 + 5399ULL), "Already ran today -> not due at 23:59:59");
+    CHECK(!sv_schedule_is_due(&daily_cfg, day2_22_30 - 1ULL), "Next day 22:29:59 -> not due yet");
+    CHECK(sv_schedule_next_run_unix(&daily_cfg, day1_22_30 + 300ULL) == day2_22_30, "After today run -> next_run is tomorrow 22:30");
+    CHECK(sv_schedule_is_due(&daily_cfg, day2_22_30), "Next day 22:30:00 -> due again");
+
+    daily_cfg.last_scheduled_run_unix = 0;
+    daily_cfg.scheduled_anchor_unix = day1_22_30 + 1800ULL; // Enabled/edited at 23:00
+    CHECK(!sv_schedule_is_due(&daily_cfg, day1_22_30 + 1800ULL), "Enabled at 23:00 after today 22:30 passed -> waits until tomorrow");
+    CHECK(sv_schedule_next_run_unix(&daily_cfg, day1_22_30 + 1800ULL) == day2_22_30, "Enabled at 23:00 -> next_run is tomorrow 22:30");
+    CHECK(sv_schedule_is_due(&daily_cfg, day2_22_30), "Enabled at 23:00 -> becomes due tomorrow 22:30");
+
+    // 3. Scheduled execution + progress callback counts with local mock WebDAV & local OneDrive
+    char sched_root[SV_MAX_PATH], sched_app[SV_MAX_PATH], save_dir[SV_MAX_PATH], save_file[SV_MAX_PATH];
+    sv_path_join(sched_root, sizeof(sched_root), root, "SchedTest");
+    sv_path_join(sched_app, sizeof(sched_app), sched_root, "AppData");
+    sv_path_join(save_dir, sizeof(save_dir), sched_root, "GameSaves");
+    sv_ensure_dir(sched_app);
+    sv_ensure_dir(save_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "slot0.sav");
+    sv_write_entire_file(save_file, "SCHED_SAVE_V1", 13);
+
+    char prev_app[SV_MAX_PATH] = "";
+    GetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", prev_app, sizeof(prev_app));
+    SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", sched_app);
+
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    MockDav md = {0};
+    sv_path_join(md.root_dir, sizeof(md.root_dir), sched_root, "DavSrv");
+    char srv_sv[SV_MAX_PATH];
+    sv_path_join(srv_sv, sizeof(srv_sv), md.root_dir, "GameSaver");
+    sv_ensure_dir(srv_sv);
+    md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+    bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
+    listen(md.srv, 16);
+    int alen = sizeof(addr);
+    getsockname(md.srv, (struct sockaddr *)&addr, &alen);
+    md.port = ntohs(addr.sin_port);
+    HANDLE h_dav = CreateThread(nullptr, 0, mock_dav_thread, &md, 0, nullptr);
+
+    SvConfig rcfg;
+    sv_config_defaults(&rcfg);
+    sv_path_join(rcfg.backup_dir, sizeof(rcfg.backup_dir), sched_root, "Backups");
+    rcfg.scheduled_sync_enabled = true;
+    rcfg.scheduled_interval_min = 10;
+    rcfg.scheduled_action = SV_SCHED_BACKUP_AND_UPLOAD;
+
+    SvGameEntry cg = {0};
+    sv_strlcpy(cg.id, "custom_sched_1", sizeof(cg.id));
+    sv_strlcpy(cg.title, "Scheduled Test Game", sizeof(cg.title));
+    sv_strlcpy(cg.platform, "Custom", sizeof(cg.platform));
+    cg.is_custom = true;
+    sv_strlist_init(&cg.win_templates);
+    sv_strlist_init(&cg.reg_templates);
+    sv_strlist_init(&cg.exe_names);
+    sv_strlist_push(&cg.win_templates, save_dir);
+
+    SvGameDb empty_db;
+    sv_gamedb_init(&empty_db);
+    SvLauncherInfo empty_li;
+    sv_launcher_init(&empty_li);
+
+    // 3a) SV_SCHED_BACKUP_AND_UPLOAD without cloud enabled -> local backup succeeds, cloud_skipped=true
+    SvScheduleResult sres = {0};
+    TestProgRec prec = {0};
+    char err[256] = "";
+    CHECK(sv_run_scheduled_task(&rcfg, &empty_db, &empty_li, &cg, 1,
+                                test_progress_cb, &prec, &sres, err, sizeof(err)) == SV_OK &&
+          sres.games_backed_up == 1 && sres.uploaded == 0 && sres.cloud_skipped &&
+          rcfg.last_scheduled_run_unix > 0 && prec.saw_local,
+          "Scheduled BACKUP_AND_UPLOAD without cloud backs up locally and sets cloud_skipped");
+
+    // 3b) Enable WebDAV + Local OneDrive (redundant multi-cloud), run SV_SCHED_CLOUD_UPLOAD_ONLY
+    char local_od[SV_MAX_PATH];
+    sv_path_join(local_od, sizeof(local_od), sched_root, "LocalOD");
+    sv_ensure_dir(local_od);
+    rcfg.webdav.enabled = true;
+    snprintf(rcfg.webdav.url, sizeof(rcfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+    sv_strlcpy(rcfg.webdav.username, "u", sizeof(rcfg.webdav.username));
+    sv_strlcpy(rcfg.webdav.password, "p", sizeof(rcfg.webdav.password));
+    sv_onedrive_bind_local_dir(&rcfg.onedrive, local_od, err, sizeof(err));
+    rcfg.redundant_cloud_backup = true;
+    rcfg.scheduled_action = SV_SCHED_CLOUD_UPLOAD_ONLY;
+
+    memset(&prec, 0, sizeof(prec));
+    CHECK(sv_run_scheduled_task(&rcfg, &empty_db, &empty_li, &cg, 1,
+                                test_progress_cb, &prec, &sres, err, sizeof(err)) == SV_OK &&
+          sres.games_backed_up == 0 && sres.uploaded == 2 && sres.downloaded == 0 &&
+          prec.saw_cloud_up &&
+          prec.last.overall_games_done == 1 && prec.last.overall_games_total == 1 &&
+          prec.last.overall_items_done == 2 && prec.last.overall_items_total == 2 &&
+          prec.last.cur_done == 2 && prec.last.cur_total == 2,
+          "Scheduled CLOUD_UPLOAD_ONLY uploads to 2 clouds with exact per-game & overall counts");
+
+    // 3c) Zero-op CLOUD_UPLOAD_ONLY (already synced) still completes to 100%
+    memset(&prec, 0, sizeof(prec));
+    CHECK(sv_run_scheduled_task(&rcfg, &empty_db, &empty_li, &cg, 1,
+                                test_progress_cb, &prec, &sres, err, sizeof(err)) == SV_OK &&
+          sres.uploaded == 0 && sres.downloaded == 0 &&
+          prec.last.overall_games_total > 0 &&
+          prec.last.overall_games_done == prec.last.overall_games_total &&
+          prec.last.overall_items_done == prec.last.overall_items_total,
+          "Zero-op CLOUD_UPLOAD_ONLY completes progress to 100%");
+
+    // 3d) Concurrent local backup (2 games, concurrency=2) never reports backwards overall progress
+    char save_dir2[SV_MAX_PATH], save_file2[SV_MAX_PATH];
+    sv_path_join(save_dir2, sizeof(save_dir2), sched_root, "GameSaves2");
+    sv_ensure_dir(save_dir2);
+    sv_path_join(save_file2, sizeof(save_file2), save_dir2, "slot1.sav");
+    sv_write_entire_file(save_file2, "SCHED_SAVE_2", 12);
+    SvGameEntry cgs[2] = {0};
+    cgs[0] = cg;
+    sv_strlcpy(cgs[1].id, "custom_sched_2", sizeof(cgs[1].id));
+    sv_strlcpy(cgs[1].title, "Scheduled Test Game 2", sizeof(cgs[1].title));
+    sv_strlcpy(cgs[1].platform, "Custom", sizeof(cgs[1].platform));
+    cgs[1].is_custom = true;
+    sv_strlist_init(&cgs[1].win_templates);
+    sv_strlist_init(&cgs[1].reg_templates);
+    sv_strlist_init(&cgs[1].exe_names);
+    sv_strlist_push(&cgs[1].win_templates, save_dir);
+    sv_strlist_push(&cgs[1].win_templates, save_dir2);
+    rcfg.local_backup_concurrency = 2;
+    rcfg.scheduled_action = SV_SCHED_BACKUP_AND_UPLOAD;
+    memset(&prec, 0, sizeof(prec));
+    InitializeCriticalSection(&prec.cs);
+    prec.cs_init = true;
+    CHECK(sv_run_scheduled_task(&rcfg, &empty_db, &empty_li, cgs, 2,
+                                test_progress_cb, &prec, &sres, err, sizeof(err)) == SV_OK &&
+          sres.games_backed_up == 2 && !prec.local_went_backwards,
+          "Concurrent scheduled backup overall progress is monotonically non-decreasing");
+    DeleteCriticalSection(&prec.cs);
+    sv_game_entry_free(&cgs[1]);
+
+    // 3e) Wipe local backups, run SV_SCHED_CLOUD_SYNC_BIDIR -> downloads 1 unique version and unpacks
+    sv_remove_tree(rcfg.backup_dir);
+    sv_ensure_dir(rcfg.backup_dir);
+    rcfg.scheduled_action = SV_SCHED_CLOUD_SYNC_BIDIR;
+    memset(&prec, 0, sizeof(prec));
+    CHECK(sv_run_scheduled_task(&rcfg, &empty_db, &empty_li, &cg, 1,
+                                test_progress_cb, &prec, &sres, err, sizeof(err)) == SV_OK &&
+          sres.downloaded >= 1 && prec.saw_cloud_down &&
+          prec.last.overall_items_done == prec.last.overall_items_total &&
+          prec.last.overall_games_done == prec.last.overall_games_total,
+          "Scheduled CLOUD_SYNC_BIDIR restores from cloud and counts skipped duplicate download toward completion");
+
+    // 3f) Agent E2E automatic scheduled execution + explicit RUN_SCHED pipe command
+    char agent_app[SV_MAX_PATH], agent_bk[SV_MAX_PATH];
+    sv_path_join(agent_app, sizeof(agent_app), sched_root, "AgentAppData");
+    sv_path_join(agent_bk, sizeof(agent_bk), sched_root, "AgentBackups");
+    sv_ensure_dir(agent_app);
+    SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", agent_app);
+
+    SvConfig acfg;
+    sv_config_defaults(&acfg);
+    sv_strlcpy(acfg.backup_dir, agent_bk, sizeof(acfg.backup_dir));
+    sv_path_join(acfg.db_path, sizeof(acfg.db_path), agent_app, "games_db.svdb");
+    sv_gamedb_save(&empty_db, acfg.db_path);
+    acfg.monitor_poll_ms = 500;
+    acfg.monitor_notify = false;
+    acfg.scheduled_sync_enabled = true;
+    acfg.scheduled_interval_min = 5;
+    acfg.scheduled_action = SV_SCHED_BACKUP_AND_UPLOAD;
+    acfg.last_scheduled_run_unix = 0;
+    acfg.webdav.enabled = true;
+    snprintf(acfg.webdav.url, sizeof(acfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+    sv_strlcpy(acfg.webdav.username, "u", sizeof(acfg.webdav.username));
+    sv_strlcpy(acfg.webdav.password, "p", sizeof(acfg.webdav.password));
+    sv_config_save(&acfg, nullptr);
+    sv_custom_games_save(nullptr, &cg, 1);
+
+    sv_agent_send_cmd("QUIT", nullptr, 0);
+    Sleep(200);
+    bool launched = sv_agent_launch_if_needed();
+    CHECK(launched, "Launch isolated gamesaver_agent.exe for scheduled E2E");
+    if (launched) {
+        bool agent_ran_sched = false;
+        uint64_t first_run_ts = 0;
+        for (int i = 0; i < 60; ++i) {
+            SvAgentStatus ast = {0};
+            if (sv_agent_query_status(&ast) && ast.connected && !ast.sched_running && ast.last_scheduled_run_unix > 0) {
+                agent_ran_sched = true;
+                first_run_ts = ast.last_scheduled_run_unix;
+                break;
+            }
+            Sleep(100);
+        }
+        CHECK(agent_ran_sched, "Background agent automatically ran due scheduled backup+upload");
+        SvBackupGameGroup *bg = nullptr;
+        size_t bgc = 0;
+        CHECK(sv_list_backups(&acfg, &bg, &bgc) && bgc == 1 && bg[0].version_count == 1,
+              "Agent scheduled run produced local backup");
+        sv_backup_groups_free(bg, bgc);
+        SvConfig reloaded_acfg;
+        CHECK(sv_config_load(&reloaded_acfg, nullptr) && reloaded_acfg.last_scheduled_run_unix > 0,
+              "Agent persisted last_scheduled_run_unix to config.json");
+
+        // Trigger explicit RUN_SCHED command when interval has not elapsed
+        Sleep(1100);
+        sv_write_entire_file(save_file, "SCHED_SAVE_V2", 13);
+        char reply[64] = "";
+        CHECK(sv_agent_send_cmd("RUN_SCHED", reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0,
+              "Agent accepts RUN_SCHED IPC command");
+        bool run_sched_done = false;
+        for (int i = 0; i < 60; ++i) {
+            SvAgentStatus ast = {0};
+            if (sv_agent_query_status(&ast) && ast.connected && !ast.sched_running &&
+                ast.last_scheduled_run_unix >= first_run_ts) {
+                SvBackupGameGroup *bg2 = nullptr;
+                size_t bgc2 = 0;
+                if (sv_list_backups(&acfg, &bg2, &bgc2) && bgc2 == 1 && bg2[0].version_count == 2) {
+                    run_sched_done = true;
+                    sv_backup_groups_free(bg2, bgc2);
+                    break;
+                }
+                sv_backup_groups_free(bg2, bgc2);
+            }
+            Sleep(100);
+        }
+        CHECK(run_sched_done, "Agent RUN_SCHED executed forced scheduled backup+upload immediately");
+
+        sv_agent_send_cmd("QUIT", nullptr, 0);
+        Sleep(250);
+    }
+
+    sv_game_entry_free(&cg);
+    sv_gamedb_free(&empty_db);
+    sv_launcher_free(&empty_li);
+    InterlockedExchange(&md.stop, 1);
+    WaitForSingleObject(h_dav, 2000);
+    CloseHandle(h_dav);
+    closesocket(md.srv);
+    WSACleanup();
+    SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", prev_app[0] ? prev_app : nullptr);
+}
+
+static void test_uninstalled_save_equal_treatment(const char *root) {
+    printf("--- test_uninstalled_save_equal_treatment ---\n");
+    char fake_appdata[SV_MAX_PATH], prev_appdata[SV_MAX_PATH] = "";
+    sv_path_join(fake_appdata, sizeof(fake_appdata), root, "FakeRoamingAppData");
+    char save_dir[SV_MAX_PATH], save_file[SV_MAX_PATH];
+    sv_path_join(save_dir, sizeof(save_dir), fake_appdata, "DeletedGameCo\\Saves");
+    sv_ensure_dir(save_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "slot0.sav");
+    sv_write_entire_file(save_file, "UNINSTALLED_SAVE_OK", 19);
+
+    GetEnvironmentVariableA("APPDATA", prev_appdata, sizeof(prev_appdata));
+    SetEnvironmentVariableA("APPDATA", fake_appdata);
+
+    SvGameDb db;
+    sv_gamedb_init(&db);
+    db.count = 1;
+    db.entries = (SvGameEntry *)calloc(1, sizeof(SvGameEntry));
+    sv_strlcpy(db.entries[0].id, "steam_998877", sizeof(db.entries[0].id));
+    sv_strlcpy(db.entries[0].title, "Deleted Game", sizeof(db.entries[0].title));
+    sv_strlcpy(db.entries[0].install_folder, "DeletedGameNonExistent", sizeof(db.entries[0].install_folder));
+    sv_strlcpy(db.entries[0].steam_id, "998877", sizeof(db.entries[0].steam_id));
+    sv_strlcpy(db.entries[0].platform, "Steam", sizeof(db.entries[0].platform));
+    sv_strlist_init(&db.entries[0].win_templates);
+    sv_strlist_init(&db.entries[0].reg_templates);
+    sv_strlist_init(&db.entries[0].exe_names);
+    sv_strlist_push(&db.entries[0].win_templates, "{{p|appdata}}\\DeletedGameCo\\Saves");
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "UninstBackups");
+
+    SvDetectedGame *det = nullptr;
+    size_t det_cnt = 0;
+    sv_scan_games(&db, &li, &cfg, nullptr, 0, false, &det, &det_cnt);
+    CHECK(cfg.include_uninstalled == true && det_cnt == 1,
+          "Fast/startup scan detects uninstalled game whose save files still exist");
+    if (det_cnt == 1) {
+        CHECK(!det[0].entry.is_installed && det[0].path_count == 1 && det[0].save_size == 19,
+              "Uninstalled game save paths and size are populated identically");
+    }
+    sv_detected_games_free(det, det_cnt);
+
+    cfg.include_uninstalled = false;
+    sv_scan_games(&db, &li, &cfg, nullptr, 0, false, &det, &det_cnt);
+    CHECK(det_cnt == 1, "Uninstalled game with existing save is never skipped even if legacy flag was false");
+    sv_detected_games_free(det, det_cnt);
+
+    sv_launcher_free(&li);
+    sv_gamedb_free(&db);
+    SetEnvironmentVariableA("APPDATA", prev_appdata[0] ? prev_appdata : nullptr);
+}
+
+static void make_synthetic_backup_ver(const SvConfig *cfg, const char *game_id, const char *title,
+                                      const char *ver_id, const char *payload) {
+    char gdir[SV_MAX_PATH], vdir[SV_MAX_PATH], pdir[SV_MAX_PATH], fpath[SV_MAX_PATH], info[SV_MAX_PATH];
+    sv_path_join(gdir, sizeof(gdir), cfg->backup_dir, game_id);
+    sv_path_join(vdir, sizeof(vdir), gdir, ver_id);
+    sv_path_join(pdir, sizeof(pdir), vdir, "path1");
+    sv_ensure_dir(pdir);
+    sv_path_join(fpath, sizeof(fpath), pdir, "save.bin");
+    sv_write_entire_file(fpath, payload, strlen(payload));
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"game_id\":\"%s\",\"title\":\"%s\",\"backup_size\":%zu,\"created_ms\":1700000000000,\"is_permanent\":false,\"note\":\"\",\"backup_paths\":[]}",
+             game_id, title, strlen(payload));
+    sv_path_join(info, sizeof(info), vdir, "backup_info.json");
+    sv_write_entire_file(info, json, strlen(json));
+}
+
+static void test_retention_pruning_local_and_cloud(const char *root) {
+    printf("--- test_retention_pruning_local_and_cloud ---\n");
+    CHECK(sv_compare_version_ids_asc("2026-12-01_10-00-00_2", "2026-12-01_10-00-00_10") < 0,
+          "Version comparison sorts _2 older than _10 numerically");
+    CHECK(sv_compare_version_ids_asc("damaged", "2026-12-01_10-00-00") < 0,
+          "Timestamped version IDs sort newer than non-timestamp names");
+
+    char rroot[SV_MAX_PATH];
+    sv_path_join(rroot, sizeof(rroot), root, "RetentionTest");
+    sv_ensure_dir(rroot);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), rroot, "Backups");
+    cfg.max_backups = 5;
+
+    const char *gid = "steam_777001";
+    const char *vers[6] = {
+        "2026-12-01_10-00-01",
+        "2026-12-01_10-00-02",
+        "2026-12-01_10-00-03",
+        "2026-12-01_10-00-04",
+        "2026-12-01_10-00-05",
+        "2026-12-01_10-00-06",
+    };
+    for (int i = 0; i < 5; ++i) {
+        make_synthetic_backup_ver(&cfg, gid, "Retention Game", vers[i], "SAVE_DATA");
+    }
+
+    // Lower max_backups to 2 and prune existing local backups immediately
+    cfg.max_backups = 2;
+    sv_prune_all_backups(&cfg);
+    SvBackupGameGroup *groups = nullptr;
+    size_t gcnt = 0;
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 2 &&
+          strcmp(groups[0].versions[0].version_id, vers[4]) == 0 &&
+          strcmp(groups[0].versions[1].version_id, vers[3]) == 0,
+          "sv_prune_all_backups keeps only newest N=2 local backups and deletes old excess");
+
+    // Start local mock WebDAV + Local OneDrive with old stale v1..v3 already present in cloud
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    MockDav md = {0};
+    sv_path_join(md.root_dir, sizeof(md.root_dir), rroot, "DavSrv");
+    char srv_sv[SV_MAX_PATH], dav_game[SV_MAX_PATH];
+    sv_path_join(srv_sv, sizeof(srv_sv), md.root_dir, "GameSaver");
+    sv_path_join(dav_game, sizeof(dav_game), srv_sv, gid);
+    sv_ensure_dir(dav_game);
+    md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+    bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
+    listen(md.srv, 16);
+    int alen = sizeof(addr);
+    getsockname(md.srv, (struct sockaddr *)&addr, &alen);
+    md.port = ntohs(addr.sin_port);
+    HANDLE h_dav = CreateThread(nullptr, 0, mock_dav_thread, &md, 0, nullptr);
+
+    char local_od[SV_MAX_PATH], od_game[SV_MAX_PATH], msg[256] = "";
+    sv_path_join(local_od, sizeof(local_od), rroot, "LocalOD");
+    sv_ensure_dir(local_od);
+    cfg.webdav.enabled = true;
+    snprintf(cfg.webdav.url, sizeof(cfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+    sv_strlcpy(cfg.webdav.username, "u", sizeof(cfg.webdav.username));
+    sv_strlcpy(cfg.webdav.password, "p", sizeof(cfg.webdav.password));
+    sv_onedrive_bind_local_dir(&cfg.onedrive, local_od, msg, sizeof(msg));
+    cfg.redundant_cloud_backup = true;
+    sv_path_join(od_game, sizeof(od_game), local_od, "game_saver\\steam_777001");
+    sv_ensure_dir(od_game);
+
+    // Seed stale v1, v2, v3 zip files into both WebDAV and Local OneDrive
+    char dummy_stage[SV_MAX_PATH], seed_zip[SV_MAX_PATH];
+    sv_path_join(dummy_stage, sizeof(dummy_stage), rroot, "SeedStage");
+    sv_ensure_dir(dummy_stage);
+    for (int i = 0; i < 3; ++i) {
+        SvConfig seed_cfg = cfg;
+        sv_strlcpy(seed_cfg.backup_dir, dummy_stage, sizeof(seed_cfg.backup_dir));
+        make_synthetic_backup_ver(&seed_cfg, gid, "Retention Game", vers[i], "OLD");
+        SvBackupGameGroup *sg = nullptr;
+        size_t sgc = 0;
+        sv_list_backups(&seed_cfg, &sg, &sgc);
+        char zname[64], dav_dst[SV_MAX_PATH], od_dst[SV_MAX_PATH];
+        snprintf(zname, sizeof(zname), "%s.zip", vers[i]);
+        sv_path_join(dav_dst, sizeof(dav_dst), dav_game, zname);
+        sv_path_join(od_dst, sizeof(od_dst), od_game, zname);
+        if (sgc == 1 && sg[0].version_count > 0) {
+            sv_pack_version_zip(&sg[0].versions[0], dav_dst);
+            sv_copy_file(dav_dst, od_dst);
+        }
+        sv_backup_groups_free(sg, sgc);
+    }
+    sv_backup_groups_free(groups, gcnt);
+
+    // Incremental cloud backup (N=2): stale v1..v3 already pruned locally; deletes v1..v3 from BOTH WebDAV and Local OneDrive
+    int up = 0, down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 4,
+          "Cloud incremental backup uploads v4 & v5 to both providers");
+
+    uint64_t dav_fcnt = 0, od_fcnt = 0;
+    sv_walk_stats(dav_game, false, nullptr, nullptr, &dav_fcnt);
+    sv_walk_stats(od_game, false, nullptr, nullptr, &od_fcnt);
+    char dav_old[SV_MAX_PATH], od_old[SV_MAX_PATH], dav_new[SV_MAX_PATH], od_new[SV_MAX_PATH];
+    sv_path_join(dav_old, sizeof(dav_old), dav_game, "2026-12-01_10-00-01.zip");
+    sv_path_join(od_old, sizeof(od_old), od_game, "2026-12-01_10-00-03.zip");
+    sv_path_join(dav_new, sizeof(dav_new), dav_game, "2026-12-01_10-00-05.zip");
+    sv_path_join(od_new, sizeof(od_new), od_game, "2026-12-01_10-00-05.zip");
+    CHECK(dav_fcnt == 2 && od_fcnt == 2 && !sv_file_exists(dav_old) && !sv_file_exists(od_old) &&
+          sv_file_exists(dav_new) && sv_file_exists(od_new),
+          "Cloud pruning deletes old/excess versions and leaves only newest N=2 in both clouds");
+
+    // Seed an extra stale local v1 before bidirectional sync so pre-sync sv_prune_all_backups is also verified
+    make_synthetic_backup_ver(&cfg, gid, "Retention Game", vers[0], "STALE_LOCAL_V1");
+
+    // Seed newer v6 and stale v1 on WebDAV, run bidirectional sync (N=2) -> prunes local stale v1, downloads v6, deletes v1 & v4, keeps v5 & v6
+    {
+        SvConfig seed_cfg = cfg;
+        sv_strlcpy(seed_cfg.backup_dir, dummy_stage, sizeof(seed_cfg.backup_dir));
+        make_synthetic_backup_ver(&seed_cfg, gid, "Retention Game", vers[5], "NEW_V6");
+        SvBackupGameGroup *sg = nullptr;
+        size_t sgc = 0;
+        sv_list_backups(&seed_cfg, &sg, &sgc);
+        for (size_t j = 0; j < (sgc == 1 ? sg[0].version_count : 0); ++j) {
+            if (strcmp(sg[0].versions[j].version_id, vers[5]) == 0) {
+                sv_path_join(seed_zip, sizeof(seed_zip), dav_game, "2026-12-01_10-00-06.zip");
+                sv_pack_version_zip(&sg[0].versions[j], seed_zip);
+            } else if (strcmp(sg[0].versions[j].version_id, vers[0]) == 0) {
+                char stale_zip[SV_MAX_PATH];
+                sv_path_join(stale_zip, sizeof(stale_zip), dav_game, "2026-12-01_10-00-01.zip");
+                sv_pack_version_zip(&sg[0].versions[j], stale_zip);
+            }
+        }
+        sv_backup_groups_free(sg, sgc);
+    }
+
+    up = 0; down = 0;
+    CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_WEBDAV, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof(msg)) == SV_OK && down == 1,
+          "Bidirectional sync downloads only newest missing v6 (skips stale v1)");
+    sv_walk_stats(dav_game, false, nullptr, nullptr, &dav_fcnt);
+    CHECK(dav_fcnt == 2 && !sv_file_exists(dav_old),
+          "Bidirectional sync prunes remote excess so WebDAV retains only v5 & v6");
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 2 &&
+          strcmp(groups[0].versions[0].version_id, vers[5]) == 0 &&
+          strcmp(groups[0].versions[1].version_id, vers[4]) == 0,
+          "Bidirectional sync prunes local backups so only newest v5 & v6 remain locally");
+    sv_backup_groups_free(groups, gcnt);
+
+    InterlockedExchange(&md.stop, 1);
+    WaitForSingleObject(h_dav, 2000);
+    CloseHandle(h_dav);
+    closesocket(md.srv);
+    WSACleanup();
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 3 && strcmp(argv[1], "--dummy-game") == 0) {
+        int ms = atoi(argv[2]);
+        Sleep((DWORD)(ms > 0 ? ms : 1000));
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--build-db") == 0) {
+        SvGameDb db;
+        sv_gamedb_init(&db);
+        bool ok = sv_gamedb_import_manifest_yaml(&db, argv[2], argv[3]);
+        printf("Imported %zu games -> %s (ok=%d)\n", db.count, argv[3], ok ? 1 : 0);
+        sv_gamedb_free(&db);
+        return ok ? 0 : 1;
+    }
+    char root[SV_MAX_PATH];
+    make_temp_root(root, sizeof(root));
+    char isolated_appdata[SV_MAX_PATH];
+    sv_path_join(isolated_appdata, sizeof(isolated_appdata), root, "IsolatedAppData");
+    sv_ensure_dir(isolated_appdata);
+    SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", isolated_appdata);
+    printf("Game Saver C23 Test Suite (temp=%s)\n", root);
+
+    test_util_and_dpapi();
+    test_config_roundtrip(root);
+    test_logging_and_multiplatform(root);
+    test_game_sorting(root);
+    test_placeholders_glob_and_reg(root);
+    test_backup_restore_pin_export(root);
+    test_manifest_yaml_parser(root);
+    test_poster_resolution(root);
+    test_webdav_sync_roundtrip(root);
+    test_agent_ipc_lifecycle();
+    test_agent_e2e_game_exit_backup(root);
+    test_scheduled_sync_and_progress(root);
+    test_uninstalled_save_equal_treatment(root);
+    test_retention_pruning_local_and_cloud(root);
+
+    sv_remove_tree(root);
+    printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

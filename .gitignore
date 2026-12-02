@@ -1,0 +1,35 @@
+# Build outputs & binaries
+build/
+out/
+*.exe
+*.dll
+*.a
+*.lib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.res
+
+# Unused legacy third-party binary (over 85 MB)
+third_party/rclone/
+
+# Local runtime config, credentials, logs, caches, and user saves
+config.json
+custom_games.json
+monitor_prefs.json
+Backups/
+SyncTemp/
+ExportTemp/
+posters/
+logs/
+*.log
+*.tmp
+*.svb
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+CMakeUserPresets.json

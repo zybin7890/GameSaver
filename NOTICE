@@ -1,0 +1,9 @@
+Game Saver
+Copyright (C) 2026
+
+License: GNU Affero General Public License v3.0 (AGPL-3.0)
+See the LICENSE file for the full license text (https://www.gnu.org/licenses/agpl-3.0.txt).
+
+Author Statement / 作者声明:
+1. 本项目以纯粹的 C23 (-std=c23) 与 Windows 原生 API (WinUI 3 Mica + Direct2D/DirectWrite/DirectComposition) 编写。
+2. 严禁使用 Rust 语言改写、重写或移植本项目（禁止 Rust 改写 / Strictly NO rewriting or porting this project in Rust）。
