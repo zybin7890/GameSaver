@@ -11,9 +11,17 @@
 HANDLE sv_acquire_work_slot(const char *operation, int limit) {
     HANDLE slots[16] = {0}, acquired = nullptr;
     DWORD count = (DWORD)(limit < 1 ? 1 : (limit > 16 ? 16 : limit));
+    /* These slot mutexes are machine-wide so the GUI and the agent never exceed
+       the configured cloud concurrency together. Tests point the namespace at a
+       private name so a live instance sleeping through a long cloud operation
+       cannot block the test suite forever. */
+    char slot_ns_buf[128];
+    const char *slot_ns = "Local\\GameSaver";
+    if (GetEnvironmentVariableA("GAMESAVER_SLOT_NAMESPACE", slot_ns_buf, sizeof(slot_ns_buf)) > 0)
+        slot_ns = slot_ns_buf;
     for (DWORD i = 0; i < count; ++i) {
-        char name[128];
-        int len = snprintf(name, sizeof(name), "Local\\GameSaver.%s.%lu", operation, (unsigned long)i);
+        char name[192];
+        int len = snprintf(name, sizeof(name), "%s.%s.%lu", slot_ns, operation, (unsigned long)i);
         if (len < 0 || (size_t)len >= sizeof(name)) break;
         slots[i] = CreateMutexA(nullptr, FALSE, name);
         if (!slots[i]) break;
@@ -337,6 +345,93 @@ bool sv_ensure_writable_tree(const char *path) {
     return ok;
 }
 
+static wchar_t *alloc_long_win_path_w(const wchar_t *wpath) {
+    if (!wpath) return nullptr;
+    size_t len = wcslen(wpath);
+    bool is_unc = (len >= 2 && wpath[0] == L'\\' && wpath[1] == L'\\');
+    if (len < 248 || (len >= 4 && wpath[0] == L'\\' && wpath[1] == L'\\' && wpath[2] == L'?' && wpath[3] == L'\\')) {
+        wchar_t *copy = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+        if (copy) wcscpy(copy, wpath);
+        return copy;
+    }
+    if (is_unc) {
+        size_t cap = len + 8;
+        wchar_t *lp = (wchar_t *)malloc(cap * sizeof(wchar_t));
+        if (lp) _snwprintf(lp, cap, L"\\\\?\\UNC\\%ls", wpath + 2);
+        return lp;
+    }
+    size_t cap = len + 6;
+    wchar_t *lp = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (lp) _snwprintf(lp, cap, L"\\\\?\\%ls", wpath);
+    return lp;
+}
+
+static bool copy_file_robust_w(const wchar_t *ws_raw, const wchar_t *wd_raw) {
+    wchar_t *ws = alloc_long_win_path_w(ws_raw);
+    wchar_t *wd = alloc_long_win_path_w(wd_raw);
+    if (!ws || !wd) {
+        free(ws);
+        free(wd);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    DWORD dattr = GetFileAttributesW(wd);
+    clear_readonly_w(wd, dattr);
+    BOOL ok = CopyFileExW(ws, wd, nullptr, nullptr, nullptr, COPY_FILE_ALLOW_DECRYPTED_DESTINATION);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok) {
+        HANDLE hs = CreateFileW(ws, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hs == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+        } else {
+            HANDLE hd = CreateFileW(wd, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hd == INVALID_HANDLE_VALUE) {
+                error = GetLastError();
+            } else {
+                uint8_t *buf = (uint8_t *)malloc(262144);
+                if (!buf) {
+                    error = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    DWORD rd = 0;
+                    for (;;) {
+                        if (!ReadFile(hs, buf, 262144, &rd, nullptr)) {
+                            error = GetLastError();
+                            break;
+                        }
+                        if (rd == 0) { ok = TRUE; break; }
+                        DWORD wr = 0;
+                        if (!WriteFile(hd, buf, rd, &wr, nullptr)) {
+                            error = GetLastError();
+                            break;
+                        }
+                        if (wr != rd) { error = ERROR_WRITE_FAULT; break; }
+                    }
+                    if (ok) {
+                        FILETIME ct = {0}, at = {0}, wt = {0};
+                        if (GetFileTime(hs, &ct, &at, &wt)) SetFileTime(hd, &ct, &at, &wt);
+                    }
+                    free(buf);
+                }
+                CloseHandle(hd);
+                if (!ok) DeleteFileW(wd);
+            }
+            CloseHandle(hs);
+        }
+    }
+    free(ws);
+    free(wd);
+    if (!ok) SetLastError(error);
+    return ok != FALSE;
+}
+
+static bool is_ignorable_lock_file_w(const wchar_t *fname) {
+    if (!fname) return false;
+    const wchar_t *dot = wcsrchr(fname, L'.');
+    if (dot && _wcsicmp(dot, L".lock") == 0) return true;
+    return _wcsicmp(fname, L"LOCK") == 0;
+}
+
 bool sv_copy_file(const char *src, const char *dst) {
     char parent[SV_MAX_PATH];
     sv_path_dirname(parent, sizeof(parent), dst);
@@ -348,38 +443,76 @@ bool sv_copy_file(const char *src, const char *dst) {
         free(wd);
         return false;
     }
-    DWORD dst_attr = GetFileAttributesW(wd);
-    clear_readonly_w(wd, dst_attr);
-    BOOL ok = CopyFileW(ws, wd, FALSE);
+    bool ok = copy_file_robust_w(ws, wd);
     free(ws);
     free(wd);
-    return ok != FALSE;
+    return ok;
 }
 
 static bool copy_tree_w(const wchar_t *src, const wchar_t *dst) {
-    CreateDirectoryW(dst, nullptr);
-    wchar_t pattern[SV_MAX_PATH];
-    _snwprintf(pattern, SV_MAX_PATH, L"%ls\\*", src);
+    wchar_t *wsrc_lp = alloc_long_win_path_w(src);
+    wchar_t *wdst_lp = alloc_long_win_path_w(dst);
+    if (!wsrc_lp || !wdst_lp) {
+        free(wsrc_lp);
+        free(wdst_lp);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    if (!CreateDirectoryW(wdst_lp, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        DWORD error = GetLastError();
+        free(wsrc_lp);
+        free(wdst_lp);
+        SetLastError(error);
+        return false;
+    }
+    size_t pat_cap = (wsrc_lp ? wcslen(wsrc_lp) : wcslen(src)) + 4;
+    wchar_t *pattern = (wchar_t *)malloc(pat_cap * sizeof(wchar_t));
+    if (!pattern) {
+        free(wsrc_lp);
+        free(wdst_lp);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    _snwprintf(pattern, pat_cap, L"%ls\\*", wsrc_lp ? wsrc_lp : src);
+    free(wsrc_lp);
+    free(wdst_lp);
+
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pattern, &fd);
+    free(pattern);
     if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
 
-    bool ok = true;
+    DWORD error = ERROR_SUCCESS;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        wchar_t s_child[SV_MAX_PATH], d_child[SV_MAX_PATH];
-        _snwprintf(s_child, SV_MAX_PATH, L"%ls\\%ls", src, fd.cFileName);
-        _snwprintf(d_child, SV_MAX_PATH, L"%ls\\%ls", dst, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!copy_tree_w(s_child, d_child)) ok = false;
-        } else {
-            DWORD dattr = GetFileAttributesW(d_child);
-            clear_readonly_w(d_child, dattr);
-            if (!CopyFileW(s_child, d_child, FALSE)) ok = false;
+        size_t s_cap = wcslen(src) + wcslen(fd.cFileName) + 4;
+        size_t d_cap = wcslen(dst) + wcslen(fd.cFileName) + 4;
+        wchar_t *s_child = (wchar_t *)malloc(s_cap * sizeof(wchar_t));
+        wchar_t *d_child = (wchar_t *)malloc(d_cap * sizeof(wchar_t));
+        if (!s_child || !d_child) {
+            free(s_child);
+            free(d_child);
+            error = ERROR_NOT_ENOUGH_MEMORY;
+            break;
         }
+        _snwprintf(s_child, s_cap, L"%ls\\%ls", src, fd.cFileName);
+        _snwprintf(d_child, d_cap, L"%ls\\%ls", dst, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!copy_tree_w(s_child, d_child)) error = GetLastError();
+        } else {
+            if (!copy_file_robust_w(s_child, d_child)) {
+                DWORD cause = GetLastError();
+                if (!is_ignorable_lock_file_w(fd.cFileName)) error = cause;
+            }
+        }
+        free(s_child);
+        free(d_child);
+        if (error != ERROR_SUCCESS) break;
     } while (FindNextFileW(h, &fd));
+    if (error == ERROR_SUCCESS && GetLastError() != ERROR_NO_MORE_FILES) error = GetLastError();
     FindClose(h);
-    return ok;
+    if (error != ERROR_SUCCESS) SetLastError(error);
+    return error == ERROR_SUCCESS;
 }
 
 bool sv_copy_tree(const char *src_dir, const char *dst_dir) {
@@ -495,7 +628,7 @@ bool sv_read_entire_file(const char *path, char **out_buf, size_t *out_len) {
     free(w);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER li;
-    if (!GetFileSizeEx(h, &li) || li.QuadPart < 0 || li.QuadPart > (LONGLONG)(512LL * 1024 * 1024)) {
+    if (!GetFileSizeEx(h, &li) || li.QuadPart < 0 || li.QuadPart > (LONGLONG)(2048LL * 1024 * 1024)) {
         CloseHandle(h);
         return false;
     }
@@ -849,6 +982,260 @@ bool sv_sha256_file_hex(const char *path, char out_hex[65]) {
     CloseHandle(h);
     if (ok) sv_bytes_to_hex(digest, 32, out_hex);
     return ok;
+}
+
+// ---------------------------------------------------------------------
+// Selectable checksum algorithms (CRC32 / XXH64 / MD5 / SHA-1 / SHA-256 / SHA-512)
+// ---------------------------------------------------------------------
+const char *sv_hash_algo_id(SvHashAlgo algo) {
+    switch (algo) {
+        case SV_HASH_CRC32:  return "crc32";
+        case SV_HASH_XXH64:  return "xxh64";
+        case SV_HASH_MD5:    return "md5";
+        case SV_HASH_SHA1:   return "sha1";
+        case SV_HASH_SHA256: return "sha256";
+        case SV_HASH_SHA512: return "sha512";
+        default:             return "none";
+    }
+}
+
+const char *sv_hash_algo_label(SvHashAlgo algo) {
+    switch (algo) {
+        case SV_HASH_CRC32:  return "CRC32";
+        case SV_HASH_XXH64:  return "XXH64";
+        case SV_HASH_MD5:    return "MD5";
+        case SV_HASH_SHA1:   return "SHA-1";
+        case SV_HASH_SHA256: return "SHA-256";
+        case SV_HASH_SHA512: return "SHA-512";
+        default:             return "关闭";
+    }
+}
+
+SvHashAlgo sv_hash_algo_from_id(const char *id) {
+    if (!id) return SV_HASH_NONE;
+    for (int a = SV_HASH_CRC32; a <= SV_HASH_SHA512; ++a) {
+        if (sv_strcasecmp(id, sv_hash_algo_id((SvHashAlgo)a)) == 0) return (SvHashAlgo)a;
+    }
+    return SV_HASH_NONE;
+}
+
+#define XXH_P1 11400714785074694791ULL
+#define XXH_P2 14029467366897019727ULL
+#define XXH_P3 1609587929392839161ULL
+#define XXH_P4 9650029242287828579ULL
+#define XXH_P5 2870177450012600261ULL
+
+static uint64_t xxh_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+static uint64_t xxh_round(uint64_t acc, uint64_t in) { return xxh_rotl(acc + in * XXH_P2, 31) * XXH_P1; }
+static uint64_t xxh_merge(uint64_t acc, uint64_t v) { return (acc ^ xxh_round(0, v)) * XXH_P1 + XXH_P4; }
+static uint64_t xxh_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint32_t xxh_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+typedef struct SvHasher {
+    SvHashAlgo algo;
+    size_t digest_len;
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_HASH_HANDLE hash;
+    uint8_t *obj;
+    uint32_t crc;
+    uint64_t v1, v2, v3, v4, total;
+    uint8_t mem[32];
+    size_t memsize;
+    bool ok;
+} SvHasher;
+
+static uint32_t g_crc_table[256];
+static INIT_ONCE g_crc_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK crc_table_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+        g_crc_table[i] = c;
+    }
+    return TRUE;
+}
+
+static bool hasher_begin(SvHasher *s, SvHashAlgo algo) {
+    memset(s, 0, sizeof(*s));
+    s->algo = algo;
+    s->ok = true;
+    switch (algo) {
+        case SV_HASH_CRC32:
+            InitOnceExecuteOnce(&g_crc_once, crc_table_init, nullptr, nullptr);
+            s->crc = 0xFFFFFFFFU;
+            s->digest_len = 4;
+            return true;
+        case SV_HASH_XXH64:
+            s->v1 = XXH_P1 + XXH_P2;
+            s->v2 = XXH_P2;
+            s->v3 = 0;
+            s->v4 = (uint64_t)0 - XXH_P1;
+            s->digest_len = 8;
+            return true;
+        case SV_HASH_MD5:    s->digest_len = 16; break;
+        case SV_HASH_SHA1:   s->digest_len = 20; break;
+        case SV_HASH_SHA256: s->digest_len = 32; break;
+        case SV_HASH_SHA512: s->digest_len = 64; break;
+        default: return false;
+    }
+    LPCWSTR name = algo == SV_HASH_MD5 ? BCRYPT_MD5_ALGORITHM :
+                   algo == SV_HASH_SHA1 ? BCRYPT_SHA1_ALGORITHM :
+                   algo == SV_HASH_SHA256 ? BCRYPT_SHA256_ALGORITHM : BCRYPT_SHA512_ALGORITHM;
+    if (BCryptOpenAlgorithmProvider(&s->alg, name, nullptr, 0) != 0) return false;
+    DWORD obj_len = 0, res_len = 0;
+    BCryptGetProperty(s->alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &res_len, 0);
+    s->obj = (uint8_t *)malloc(obj_len ? obj_len : 1);
+    if (!s->obj || BCryptCreateHash(s->alg, &s->hash, s->obj, obj_len, nullptr, 0, 0) != 0) {
+        free(s->obj);
+        s->obj = nullptr;
+        BCryptCloseAlgorithmProvider(s->alg, 0);
+        s->alg = nullptr;
+        return false;
+    }
+    return true;
+}
+
+static void xxh_stripe(SvHasher *s, const uint8_t *p) {
+    s->v1 = xxh_round(s->v1, xxh_rd64(p));
+    s->v2 = xxh_round(s->v2, xxh_rd64(p + 8));
+    s->v3 = xxh_round(s->v3, xxh_rd64(p + 16));
+    s->v4 = xxh_round(s->v4, xxh_rd64(p + 24));
+}
+
+static void hasher_update(SvHasher *s, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    if (s->algo == SV_HASH_CRC32) {
+        uint32_t c = s->crc;
+        for (size_t i = 0; i < len; ++i) c = g_crc_table[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+        s->crc = c;
+    } else if (s->algo == SV_HASH_XXH64) {
+        s->total += len;
+        if (s->memsize + len < 32) {
+            memcpy(s->mem + s->memsize, p, len);
+            s->memsize += len;
+            return;
+        }
+        if (s->memsize) {
+            size_t fill = 32 - s->memsize;
+            memcpy(s->mem + s->memsize, p, fill);
+            xxh_stripe(s, s->mem);
+            p += fill;
+            len -= fill;
+            s->memsize = 0;
+        }
+        while (len >= 32) {
+            xxh_stripe(s, p);
+            p += 32;
+            len -= 32;
+        }
+        if (len) {
+            memcpy(s->mem, p, len);
+            s->memsize = len;
+        }
+    } else {
+        while (len > 0 && s->ok) {
+            ULONG chunk = len > 0x1000000U ? 0x1000000U : (ULONG)len;
+            if (BCryptHashData(s->hash, (PUCHAR)p, chunk, 0) != 0) s->ok = false;
+            p += chunk;
+            len -= chunk;
+        }
+    }
+}
+
+static bool hasher_finish_hex(SvHasher *s, char *out_hex, size_t hex_cap) {
+    uint8_t digest[64] = {0};
+    bool ok = s->ok;
+    if (s->algo == SV_HASH_CRC32) {
+        uint32_t c = ~s->crc;
+        for (int i = 0; i < 4; ++i) digest[i] = (uint8_t)(c >> (24 - 8 * i));
+    } else if (s->algo == SV_HASH_XXH64) {
+        uint64_t h;
+        if (s->total >= 32) {
+            h = xxh_rotl(s->v1, 1) + xxh_rotl(s->v2, 7) + xxh_rotl(s->v3, 12) + xxh_rotl(s->v4, 18);
+            h = xxh_merge(h, s->v1);
+            h = xxh_merge(h, s->v2);
+            h = xxh_merge(h, s->v3);
+            h = xxh_merge(h, s->v4);
+        } else {
+            h = XXH_P5;
+        }
+        h += s->total;
+        const uint8_t *p = s->mem;
+        size_t rem = s->memsize;
+        while (rem >= 8) {
+            h ^= xxh_round(0, xxh_rd64(p));
+            h = xxh_rotl(h, 27) * XXH_P1 + XXH_P4;
+            p += 8;
+            rem -= 8;
+        }
+        if (rem >= 4) {
+            h ^= (uint64_t)xxh_rd32(p) * XXH_P1;
+            h = xxh_rotl(h, 23) * XXH_P2 + XXH_P3;
+            p += 4;
+            rem -= 4;
+        }
+        while (rem > 0) {
+            h ^= (uint64_t)(*p++) * XXH_P5;
+            h = xxh_rotl(h, 11) * XXH_P1;
+            --rem;
+        }
+        h ^= h >> 33;
+        h *= XXH_P2;
+        h ^= h >> 29;
+        h *= XXH_P3;
+        h ^= h >> 32;
+        for (int i = 0; i < 8; ++i) digest[i] = (uint8_t)(h >> (56 - 8 * i));
+    } else if (ok) {
+        if (BCryptFinishHash(s->hash, digest, (ULONG)s->digest_len, 0) != 0) ok = false;
+    }
+    size_t dlen = s->digest_len;
+    if (s->hash) BCryptDestroyHash(s->hash);
+    if (s->alg) BCryptCloseAlgorithmProvider(s->alg, 0);
+    free(s->obj);
+    memset(s, 0, sizeof(*s));
+    if (!ok || !out_hex || hex_cap < dlen * 2 + 1) return false;
+    sv_bytes_to_hex(digest, dlen, out_hex);
+    return true;
+}
+
+bool sv_hash_bytes_hex(SvHashAlgo algo, const void *data, size_t len, char *out_hex, size_t hex_cap) {
+    if (algo == SV_HASH_NONE || !out_hex || (!data && len)) return false;
+    SvHasher s;
+    if (!hasher_begin(&s, algo)) return false;
+    if (len) hasher_update(&s, data, len);
+    return hasher_finish_hex(&s, out_hex, hex_cap);
+}
+
+bool sv_hash_file_hex(SvHashAlgo algo, const char *path, char *out_hex, size_t hex_cap) {
+    if (algo == SV_HASH_NONE || !path || !out_hex) return false;
+    wchar_t *w = sv_utf8_to_wide(path);
+    wchar_t *lp = w ? alloc_long_win_path_w(w) : nullptr;
+    free(w);
+    if (!lp) return false;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    free(lp);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    SvHasher s;
+    uint8_t *buf = (uint8_t *)malloc(262144);
+    if (!buf || !hasher_begin(&s, algo)) {
+        free(buf);
+        CloseHandle(h);
+        return false;
+    }
+    DWORD rd = 0;
+    bool read_ok = true;
+    for (;;) {
+        if (!ReadFile(h, buf, 262144, &rd, nullptr)) { read_ok = false; break; }
+        if (rd == 0) break;
+        hasher_update(&s, buf, rd);
+    }
+    free(buf);
+    CloseHandle(h);
+    if (!read_ok) s.ok = false;
+    return hasher_finish_hex(&s, out_hex, hex_cap);
 }
 
 char *sv_base64_encode(const uint8_t *data, size_t len, bool url_safe) {

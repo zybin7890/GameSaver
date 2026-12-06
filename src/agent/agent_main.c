@@ -10,6 +10,7 @@
 
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,10 @@ typedef struct ActiveSession {
     char game_title[SV_MAX_NAME];
     HANDLE h_proc; // May be NULL if anti-cheat blocks OpenProcess; snapshot fallback handles exit
     bool active;
-    bool exit_handled;
+    ULONGLONG started_tick;
+    ULONGLONG backup_due;
+    DWORD exit_code;
+    bool has_exit_code;
 } ActiveSession;
 
 typedef struct AgentState {
@@ -39,6 +43,7 @@ typedef struct AgentState {
     volatile LONG paused;
     volatile LONG reload_flag;
     volatile LONG sched_busy;
+    volatile LONG backups_running;
     volatile LONG sched_force_flag;
     HWND hwnd;
     NOTIFYICONDATAW nid;
@@ -50,6 +55,10 @@ typedef struct AgentState {
     size_t custom_count;
     SvDetectedGame *watched;
     size_t watched_count;
+    bool has_loaded_once;
+    char last_db_path[SV_MAX_PATH];
+    uint64_t last_custom_mtime;
+    uint64_t last_mon_prefs_mtime;
 
     ActiveSession sessions[32];
     char log_ring[4096];
@@ -108,8 +117,30 @@ static void show_tray_balloon(const char *title, const char *body) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-static void reload_watch_list(void) {
+static void reload_watch_list(bool force_rescan) {
     SvConfig new_cfg;
+    sv_config_load(&new_cfg, nullptr);
+
+    char appdata[SV_MAX_PATH], cust_p[SV_MAX_PATH], mon_p[SV_MAX_PATH];
+    sv_get_appdata_dir(appdata, sizeof(appdata));
+    sv_path_join(cust_p, sizeof(cust_p), appdata, "custom_games.json");
+    sv_path_join(mon_p, sizeof(mon_p), appdata, "monitor_prefs.json");
+    uint64_t cust_mt = 0, mon_mt = 0;
+    if (sv_file_exists(cust_p)) sv_walk_stats(cust_p, false, nullptr, &cust_mt, nullptr);
+    if (sv_file_exists(mon_p)) sv_walk_stats(mon_p, false, nullptr, &mon_mt, nullptr);
+
+    bool need_scan = force_rescan || !g_agent.has_loaded_once ||
+                     sv_strcasecmp(new_cfg.db_path, g_agent.last_db_path) != 0 ||
+                     cust_mt != g_agent.last_custom_mtime ||
+                     mon_mt != g_agent.last_mon_prefs_mtime;
+
+    if (!need_scan) {
+        EnterCriticalSection(&g_agent.lock);
+        g_agent.cfg = new_cfg;
+        LeaveCriticalSection(&g_agent.lock);
+        return;
+    }
+
     SvLauncherInfo new_launcher;
     SvGameDb new_db;
     SvGameEntry *new_custom = nullptr;
@@ -117,7 +148,6 @@ static void reload_watch_list(void) {
     SvDetectedGame *new_watched = nullptr;
     size_t new_watched_cnt = 0;
 
-    sv_config_load(&new_cfg, nullptr);
     sv_launcher_init(&new_launcher);
     sv_launcher_detect(&new_launcher);
     sv_gamedb_init(&new_db);
@@ -131,25 +161,35 @@ static void reload_watch_list(void) {
     sv_launcher_free(&new_launcher);
 
     EnterCriticalSection(&g_agent.lock);
+    bool first_load = !g_agent.has_loaded_once;
     SvDetectedGame *old_watched = g_agent.watched;
     size_t old_watched_cnt = g_agent.watched_count;
 
     g_agent.cfg = new_cfg;
     g_agent.watched = new_watched;
     g_agent.watched_count = new_watched_cnt;
+    g_agent.has_loaded_once = true;
+    sv_strlcpy(g_agent.last_db_path, new_cfg.db_path, sizeof(g_agent.last_db_path));
+    g_agent.last_custom_mtime = cust_mt;
+    g_agent.last_mon_prefs_mtime = mon_mt;
     LeaveCriticalSection(&g_agent.lock);
 
     sv_detected_games_free(old_watched, old_watched_cnt);
     HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-    agent_log("后台自动运行列表已刷新: 共 %zu 款存档游戏", new_watched_cnt);
+    if (first_load || force_rescan || new_watched_cnt != old_watched_cnt) {
+        agent_log("后台自动运行列表已刷新: 共 %zu 款存档游戏", new_watched_cnt);
+    }
 }
 
-static void perform_post_exit_backup_and_sync(const char *game_id, const char *game_title) {
-    EnterCriticalSection(&g_agent.lock);
-    DWORD settle = (DWORD)(g_agent.cfg.monitor_settle_ms > 200 ? g_agent.cfg.monitor_settle_ms : 1500);
-    LeaveCriticalSection(&g_agent.lock);
-    Sleep(settle);
+static void perform_post_exit_backup_and_sync(const char *game_id, const char *game_title,
+                                              ULONGLONG duration_ms, bool has_exit_code, DWORD exit_code) {
+    // Guard against instant crashes / launcher-stub flash exits (< 10s with non-zero exit code)
+    if (duration_ms < 10000ULL && has_exit_code && exit_code != 0) {
+        agent_log("检测到短时异常退出/闪退 [%s] (运行 %.1fs, 退出码 0x%08lX)，跳过备份",
+                  game_title, (double)duration_ms / 1000.0, (unsigned long)exit_code);
+        return;
+    }
 
     // Re-load fresh config + custom games + scan outside lock so STATUS pipe never blocks
     SvConfig cfg_copy;
@@ -185,13 +225,34 @@ static void perform_post_exit_backup_and_sync(const char *game_id, const char *g
         return;
     }
 
+    // Wait up to 10s for save files to finish flushing (FILE_SHARE_READ stability probe)
+    for (int w = 0; w < 20; ++w) {
+        bool all_stable = true;
+        for (size_t pi = 0; pi < target->path_count; ++pi) {
+            if (target->paths[pi].type == SV_PATH_REG) continue;
+            if (!sv_dir_write_stable(target->paths[pi].resolved)) {
+                all_stable = false;
+                break;
+            }
+        }
+        if (all_stable) break;
+        Sleep(500);
+    }
+
     char ver_id[32] = "", err[256] = "";
-    SvStatus st = sv_backup_game(&cfg_copy, target, ver_id, sizeof(ver_id), err, sizeof(err));
+    bool created = false;
+    SvStatus st = sv_backup_game_ex2(&cfg_copy, target, ver_id, sizeof(ver_id),
+                                     nullptr, nullptr, 0, 1, &created, true, err, sizeof(err));
     sv_detected_games_free(fresh, fresh_cnt);
 
     if (st != SV_OK) {
         agent_log("自动备份失败 [%s]: %s", game_title, err);
         show_tray_balloon("Game Saver 自动备份失败", game_title);
+        return;
+    }
+
+    if (!created) {
+        agent_log("游戏已退出 [%s]，存档无变化，跳过备份与云同步", game_title);
         return;
     }
 
@@ -220,48 +281,127 @@ static void perform_post_exit_backup_and_sync(const char *game_id, const char *g
     }
 }
 
-typedef struct WaitCtx {
-    HANDLE h_proc;
-    DWORD pid;
+typedef struct ExitBackup {
     char game_id[SV_MAX_ID];
-    char game_title[SV_MAX_NAME];
-    int slot;
-} WaitCtx;
+    char title[SV_MAX_NAME];
+    ULONGLONG duration_ms;
+    DWORD exit_code;
+    bool has_exit_code;
+} ExitBackup;
 
-static DWORD WINAPI proc_wait_thread(LPVOID param) {
-    WaitCtx *wc = (WaitCtx *)param;
-    WaitForSingleObject(wc->h_proc, INFINITE);
-    CloseHandle(wc->h_proc);
+static DWORD WINAPI exit_backup_thread(LPVOID param) {
+    ExitBackup *job = param;
+    perform_post_exit_backup_and_sync(job->game_id, job->title, job->duration_ms, job->has_exit_code, job->exit_code);
+    free(job);
+    InterlockedDecrement(&g_agent.backups_running);
+    return 0;
+}
 
-    agent_log("检测到游戏退出: %s (PID %lu)", wc->game_title, (unsigned long)wc->pid);
+// Only the monitor thread changes process handles. STATUS reads session fields under lock.
+static void observe_process(DWORD pid, const char *exe, bool seen[32]) {
+    int free_slot = -1;
+    for (int i = 0; i < 32; ++i) {
+        ActiveSession *s = &g_agent.sessions[i];
+        if (s->active && s->pid == pid && sv_strcasecmp(s->exe_name, exe) == 0) {
+            seen[i] = true;
+            return;
+        }
+        if (!s->active && !s->backup_due && free_slot < 0) free_slot = i;
+    }
+    for (size_t i = 0; i < g_agent.watched_count; ++i) {
+        const SvGameEntry *game = &g_agent.watched[i].entry;
+        if (!game->auto_monitor || !sv_strlist_contains_ci(&game->exe_names, exe)) continue;
+        if (!game->is_custom && sv_strcasecmp(exe, "GameLaunchHelper.exe") == 0) continue;
+        bool running = false;
+        for (int j = 0; j < 32; ++j) {
+            ActiveSession *s = &g_agent.sessions[j];
+            if (strcmp(s->game_id, game->id) != 0) continue;
+            if (s->active) running = true;
+            if (s->backup_due) {
+                s->backup_due = 0;
+                free_slot = j;
+            }
+        }
+        if (free_slot < 0) return;
+        ActiveSession *s = &g_agent.sessions[free_slot];
+        ULONGLONG preserved_start = (s->started_tick && strcmp(s->game_id, game->id) == 0) ? s->started_tick : GetTickCount64();
+        s->pid = pid;
+        s->h_proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!s->h_proc) s->h_proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        sv_strlcpy(s->exe_name, exe, sizeof(s->exe_name));
+        sv_strlcpy(s->game_id, game->id, sizeof(s->game_id));
+        sv_strlcpy(s->game_title, game->zh_cn[0] ? game->zh_cn : game->title, sizeof(s->game_title));
+        s->active = true;
+        s->started_tick = preserved_start;
+        s->exit_code = 0;
+        s->has_exit_code = false;
+        seen[free_slot] = true;
+        if (!running) agent_log("检测到游戏启动: %s (%s, PID %lu)", s->game_title, exe, (unsigned long)pid);
+        return;
+    }
+}
+
+static void scan_running_processes(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe = { .dwSize = sizeof(pe) };
+    bool seen[32] = {0};
     EnterCriticalSection(&g_agent.lock);
-    if (wc->slot >= 0 && wc->slot < 32 && g_agent.sessions[wc->slot].pid == wc->pid) {
-        g_agent.sessions[wc->slot].active = false;
-        g_agent.sessions[wc->slot].h_proc = nullptr;
+    BOOL more = Process32FirstW(snap, &pe);
+    while (more) {
+        char exe[SV_MAX_NAME];
+        sv_wide_to_utf8_buf(pe.szExeFile, exe, sizeof(exe));
+        observe_process(pe.th32ProcessID, exe, seen);
+        more = Process32NextW(snap, &pe);
+    }
+    bool complete = GetLastError() == ERROR_NO_MORE_FILES;
+    CloseHandle(snap);
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; complete && i < 32; ++i) {
+        ActiveSession *s = &g_agent.sessions[i];
+        if (s->active && !seen[i]) {
+            s->active = false;
+            DWORD ecode = 0;
+            bool got_code = false;
+            if (s->h_proc) {
+                if (GetExitCodeProcess(s->h_proc, &ecode) && ecode != STILL_ACTIVE) got_code = true;
+                CloseHandle(s->h_proc);
+            }
+            s->h_proc = nullptr;
+            s->exit_code = ecode;
+            s->has_exit_code = got_code;
+            bool another = false;
+            for (int j = 0; j < 32; ++j) {
+                ActiveSession *other = &g_agent.sessions[j];
+                if (other->active && strcmp(other->game_id, s->game_id) == 0) another = true;
+            }
+            if (!another) {
+                DWORD settle = g_agent.cfg.monitor_settle_ms > 0 ? (DWORD)g_agent.cfg.monitor_settle_ms : 3500;
+                s->backup_due = now + settle;
+                agent_log("检测到游戏退出: %s (PID %lu)", s->game_title, (unsigned long)s->pid);
+            }
+        } else if (s->backup_due && now >= s->backup_due) {
+            ExitBackup *job = malloc(sizeof(*job));
+            HANDLE thread = nullptr;
+            if (job) {
+                sv_strlcpy(job->game_id, s->game_id, sizeof(job->game_id));
+                sv_strlcpy(job->title, s->game_title, sizeof(job->title));
+                job->duration_ms = (s->started_tick && now >= s->started_tick) ? (now - s->started_tick) : 0;
+                job->exit_code = s->exit_code;
+                job->has_exit_code = s->has_exit_code;
+                InterlockedIncrement(&g_agent.backups_running);
+                thread = CreateThread(nullptr, 0, exit_backup_thread, job, 0, nullptr);
+                if (!thread) { InterlockedDecrement(&g_agent.backups_running); free(job); }
+            }
+            if (thread) { CloseHandle(thread); s->backup_due = 0; s->started_tick = 0; }
+            else s->backup_due = now + 1000;
+        }
     }
     LeaveCriticalSection(&g_agent.lock);
-
-    if (!InterlockedCompareExchange(&g_agent.stop_flag, 0, 0) &&
-        !InterlockedCompareExchange(&g_agent.paused, 0, 0)) {
-        perform_post_exit_backup_and_sync(wc->game_id, wc->game_title);
-    }
-    free(wc);
-    return 0;
 }
 
-static DWORD WINAPI snapshot_exit_thread(LPVOID param) {
-    WaitCtx *wc = (WaitCtx *)param;
-    if (wc) {
-        if (!InterlockedCompareExchange(&g_agent.stop_flag, 0, 0) &&
-            !InterlockedCompareExchange(&g_agent.paused, 0, 0)) {
-            perform_post_exit_backup_and_sync(wc->game_id, wc->game_title);
-        }
-        free(wc);
-    }
-    return 0;
-}
 
-static DWORD WINAPI scheduled_task_thread(LPVOID param) {
+[[maybe_unused]] static DWORD WINAPI scheduled_task_thread(LPVOID param) {
     bool forced = (param != nullptr);
     SvConfig cfg_copy;
     sv_config_load(&cfg_copy, nullptr);
@@ -342,129 +482,48 @@ static DWORD WINAPI scheduled_task_thread(LPVOID param) {
 
 static DWORD WINAPI monitor_thread(LPVOID param) {
     (void)param;
-    reload_watch_list();
+    reload_watch_list(true);
     InterlockedExchange(&g_agent.ready_flag, 1);
 
     while (!InterlockedCompareExchange(&g_agent.stop_flag, 0, 0)) {
-        if (InterlockedExchange(&g_agent.reload_flag, 0)) {
-            reload_watch_list();
+        LONG rf = InterlockedExchange(&g_agent.reload_flag, 0);
+        if (rf != 0) {
+            reload_watch_list(rf == 2);
         }
 
-        if (!InterlockedCompareExchange(&g_agent.paused, 0, 0) && g_agent.cfg.monitor_enabled) {
-            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap != INVALID_HANDLE_VALUE) {
-                PROCESSENTRY32W pe = { .dwSize = sizeof(pe) };
-                DWORD seen_pids[512];
-                size_t seen_cnt = 0;
-
-                if (Process32FirstW(snap, &pe)) {
-                    EnterCriticalSection(&g_agent.lock);
-                    do {
-                        if (seen_cnt < 512) seen_pids[seen_cnt++] = pe.th32ProcessID;
-                        char exe[SV_MAX_NAME];
-                        sv_wide_to_utf8_buf(pe.szExeFile, exe, sizeof(exe));
-
-                        // Skip if PID already tracked
-                        bool tracked = false;
-                        for (int s = 0; s < 32; ++s) {
-                            if (g_agent.sessions[s].active && g_agent.sessions[s].pid == pe.th32ProcessID) {
-                                tracked = true;
-                                break;
-                            }
-                        }
-                        if (tracked) continue;
-
-                        // Match against watched games
-                        for (size_t i = 0; i < g_agent.watched_count; ++i) {
-                            const SvGameEntry *e = &g_agent.watched[i].entry;
-                            if (!e->auto_monitor) continue;
-                            if (sv_strlist_contains_ci(&e->exe_names, exe)) {
-                                int slot = -1;
-                                for (int s = 0; s < 32; ++s) {
-                                    if (!g_agent.sessions[s].active) { slot = s; break; }
-                                }
-                                if (slot >= 0) {
-                                    ActiveSession *as = &g_agent.sessions[slot];
-                                    memset(as, 0, sizeof(*as));
-                                    as->pid = pe.th32ProcessID;
-                                    sv_strlcpy(as->exe_name, exe, sizeof(as->exe_name));
-                                    sv_strlcpy(as->game_id, e->id, sizeof(as->game_id));
-                                    sv_strlcpy(as->game_title, e->zh_cn[0] ? e->zh_cn : e->title, sizeof(as->game_title));
-                                    as->active = true;
-                                    as->h_proc = OpenProcess(SYNCHRONIZE, FALSE, pe.th32ProcessID);
-                                    if (as->h_proc) {
-                                        WaitCtx *wc = (WaitCtx *)calloc(1, sizeof(WaitCtx));
-                                        if (wc) {
-                                            wc->h_proc = as->h_proc;
-                                            wc->pid = as->pid;
-                                            sv_strlcpy(wc->game_id, as->game_id, sizeof(wc->game_id));
-                                            sv_strlcpy(wc->game_title, as->game_title, sizeof(wc->game_title));
-                                            wc->slot = slot;
-                                            HANDLE ht = CreateThread(nullptr, 0, proc_wait_thread, wc, 0, nullptr);
-                                            if (ht) CloseHandle(ht);
-                                        }
-                                    }
-                                    LeaveCriticalSection(&g_agent.lock);
-                                    agent_log("检测到游戏启动: %s (%s, PID %lu)", as->game_title, exe, (unsigned long)pe.th32ProcessID);
-                                    EnterCriticalSection(&g_agent.lock);
-                                }
-                                break;
-                            }
-                        }
-                    } while (Process32NextW(snap, &pe));
-
-                    // Handle fallback sessions where OpenProcess returned NULL (e.g. EAC protected)
-                    for (int s = 0; s < 32; ++s) {
-                        if (g_agent.sessions[s].active && g_agent.sessions[s].h_proc == nullptr) {
-                            bool still_alive = false;
-                            for (size_t p = 0; p < seen_cnt; ++p) {
-                                if (seen_pids[p] == g_agent.sessions[s].pid) { still_alive = true; break; }
-                            }
-                            if (!still_alive) {
-                                WaitCtx *wc = (WaitCtx *)calloc(1, sizeof(WaitCtx));
-                                if (wc) {
-                                    wc->pid = g_agent.sessions[s].pid;
-                                    sv_strlcpy(wc->game_id, g_agent.sessions[s].game_id, sizeof(wc->game_id));
-                                    sv_strlcpy(wc->game_title, g_agent.sessions[s].game_title, sizeof(wc->game_title));
-                                    wc->slot = s;
-                                }
-                                g_agent.sessions[s].active = false;
-                                if (wc) {
-                                    agent_log("检测到游戏退出(快照): %s (PID %lu)", wc->game_title, (unsigned long)wc->pid);
-                                    HANDLE hs = CreateThread(nullptr, 0, snapshot_exit_thread, wc, 0, nullptr);
-                                    if (hs) CloseHandle(hs);
-                                    else free(wc);
-                                }
-                            }
-                        }
-                    }
-                    LeaveCriticalSection(&g_agent.lock);
-                }
-                CloseHandle(snap);
-            }
-        }
-
-        if (!InterlockedCompareExchange(&g_agent.stop_flag, 0, 0) &&
-            !InterlockedCompareExchange(&g_agent.paused, 0, 0)) {
-            bool force_sched = InterlockedExchange(&g_agent.sched_force_flag, 0) != 0;
-            EnterCriticalSection(&g_agent.lock);
-            SvConfig sched_snap = g_agent.cfg;
-            LeaveCriticalSection(&g_agent.lock);
-            if ((force_sched || sv_schedule_is_due(&sched_snap, sv_now_unix_sec())) &&
-                InterlockedCompareExchange(&g_agent.sched_busy, 1, 0) == 0) {
-                HANDLE hst = CreateThread(nullptr, 0, scheduled_task_thread,
-                                          force_sched ? (LPVOID)1 : nullptr, 0, nullptr);
-                if (hst) CloseHandle(hst);
-                else InterlockedExchange(&g_agent.sched_busy, 0);
-            }
-        }
-
-        int poll = g_agent.cfg.monitor_poll_ms >= 500 ? g_agent.cfg.monitor_poll_ms : 2000;
-        if (g_agent.wake_event) {
-            WaitForSingleObject(g_agent.wake_event, (DWORD)poll);
+        bool monitoring = !InterlockedCompareExchange(&g_agent.paused, 0, 0) && g_agent.cfg.monitor_enabled;
+        if (monitoring) {
+            scan_running_processes();
         } else {
-            Sleep((DWORD)poll);
+            EnterCriticalSection(&g_agent.lock);
+            for (int i = 0; i < 32; ++i) {
+                ActiveSession *s = &g_agent.sessions[i];
+                if (s->h_proc) CloseHandle(s->h_proc);
+                s->h_proc = nullptr;
+                s->active = false;
+                s->backup_due = 0;
+            }
+            LeaveCriticalSection(&g_agent.lock);
         }
+
+        // Periodic blind scheduled backup/sync removed: backups run strictly after game exit when saves change.
+        (void)InterlockedExchange(&g_agent.sched_force_flag, 0);
+
+        DWORD poll = g_agent.cfg.monitor_poll_ms >= 500 ? (DWORD)g_agent.cfg.monitor_poll_ms : 2000;
+        HANDLE waits[33];
+        DWORD count = 0;
+        if (g_agent.wake_event) waits[count++] = g_agent.wake_event;
+        ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < 32; ++i) {
+            ActiveSession *s = &g_agent.sessions[i];
+            if (s->h_proc) waits[count++] = s->h_proc;
+            if (s->backup_due) {
+                ULONGLONG remaining = s->backup_due > now ? s->backup_due - now : 1;
+                if (remaining < poll) poll = (DWORD)remaining;
+            }
+        }
+        if (count) WaitForMultipleObjects(count, waits, FALSE, poll);
+        else Sleep(poll);
     }
     return 0;
 }
@@ -473,14 +532,44 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
     (void)param;
     char pipe_name[128];
     sv_agent_scoped_name(SV_AGENT_PIPE_NAME, pipe_name, sizeof(pipe_name));
+
+    // Build owner-only + Medium-IL Mandatory Label SDDL to reject Low-Integrity clients
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa), .lpSecurityDescriptor = nullptr, .bInheritHandle = FALSE };
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        DWORD sz = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &sz);
+        if (sz > 0) {
+            BYTE *buf = malloc(sz);
+            if (buf && GetTokenInformation(tok, TokenUser, buf, sz, &sz)) {
+                LPSTR sid_str = nullptr;
+                if (ConvertSidToStringSidA(((TOKEN_USER *)buf)->User.Sid, &sid_str) && sid_str) {
+                    char sddl[256];
+                    snprintf(sddl, sizeof(sddl), "O:%sD:P(A;;GRGW;;;%s)S:(ML;;NW;;;ME)", sid_str, sid_str);
+                    if (ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+                        sa.lpSecurityDescriptor = sd;
+                    }
+                    LocalFree(sid_str);
+                }
+            }
+            free(buf);
+        }
+        CloseHandle(tok);
+    }
+
+    bool first_inst = true;
     while (!InterlockedCompareExchange(&g_agent.stop_flag, 0, 0)) {
-        HANDLE pipe = CreateNamedPipeA(pipe_name, PIPE_ACCESS_DUPLEX,
+        DWORD open_mode = PIPE_ACCESS_DUPLEX | (first_inst ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
+        HANDLE pipe = CreateNamedPipeA(pipe_name, open_mode,
                                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                       4, 8192, 1024, 0, nullptr);
+                                       4, 8192, 1024, 0, sd ? &sa : nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
+            first_inst = false;
             Sleep(500);
             continue;
         }
+        first_inst = false;
         BOOL conn = ConnectNamedPipe(pipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
         if (conn) {
             char req[512] = {0};
@@ -501,10 +590,16 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
                     cJSON_AddNumberToObject(j, "last_scheduled_run_unix", (double)g_agent.cfg.last_scheduled_run_unix);
                     cJSON_AddNumberToObject(j, "watched_games", (double)g_agent.watched_count);
 
+                    cJSON_AddNumberToObject(j, "backups_running", InterlockedCompareExchange(&g_agent.backups_running, 0, 0));
                     int active_cnt = 0;
                     char act_buf[512] = "";
                     for (int s = 0; s < 32; ++s) {
                         if (g_agent.sessions[s].active) {
+                            bool listed = false;
+                            for (int j = 0; j < s; ++j) {
+                                if (g_agent.sessions[j].active && strcmp(g_agent.sessions[j].game_id, g_agent.sessions[s].game_id) == 0) listed = true;
+                            }
+                            if (listed) continue;
                             ++active_cnt;
                             if (act_buf[0]) strncat(act_buf, ", ", sizeof(act_buf) - strlen(act_buf) - 1);
                             strncat(act_buf, g_agent.sessions[s].game_title, sizeof(act_buf) - strlen(act_buf) - 1);
@@ -579,7 +674,7 @@ static LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DestroyMenu(menu);
             if (cmd == ID_TRAY_OPEN) launch_main_ui();
             else if (cmd == ID_TRAY_PAUSE) InterlockedExchange(&g_agent.paused, is_paused ? 0 : 1);
-            else if (cmd == ID_TRAY_RELOAD) InterlockedExchange(&g_agent.reload_flag, 1);
+            else if (cmd == ID_TRAY_RELOAD) { InterlockedExchange(&g_agent.reload_flag, 2); if (g_agent.wake_event) SetEvent(g_agent.wake_event); }
             else if (cmd == ID_TRAY_EXIT) {
                 InterlockedExchange(&g_agent.stop_flag, 1);
                 if (g_agent.wake_event) SetEvent(g_agent.wake_event);
@@ -612,7 +707,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     char mutex_name[128];
     sv_agent_scoped_name(SV_AGENT_MUTEX_NAME, mutex_name, sizeof(mutex_name));
     HANDLE hMutex = CreateMutexA(nullptr, TRUE, mutex_name);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    DWORD merr = GetLastError();
+    if (merr == ERROR_ALREADY_EXISTS || (!hMutex && merr == ERROR_ACCESS_DENIED)) {
         if (hMutex) CloseHandle(hMutex);
         return 0;
     }

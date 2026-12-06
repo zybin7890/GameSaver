@@ -154,6 +154,7 @@ static bool find_onedrive_exe(char *out_exe, size_t cap) {
     return false;
 }
 
+
 static bool find_gdrive_exe(char *out_exe, size_t cap) {
     if (out_exe && cap > 0) out_exe[0] = '\0';
     static const char *const roots[] = {
@@ -189,6 +190,7 @@ static bool find_gdrive_exe(char *out_exe, size_t cap) {
     }
     return false;
 }
+
 
 bool sv_detect_local_onedrive(char *out_dir, size_t dir_cap, char *out_email, size_t email_cap, bool *out_app_installed) {
     if (out_dir && dir_cap > 0) out_dir[0] = '\0';
@@ -249,6 +251,61 @@ bool sv_detect_local_onedrive(char *out_dir, size_t dir_cap, char *out_email, si
     return false;
 }
 
+void sv_cloud_auto_resolve_modes(SvConfig *cfg) {
+    if (!cfg) return;
+    // Google Drive: if DriveFS desktop client is installed/mounted, delegate sync to its local folder
+    // unless the user explicitly forced OAuth API mode or explicitly configured a local_sync_dir.
+    if (cfg->gdrive.force_api_mode) {
+        cfg->gdrive.use_local_sync = false;
+    } else if (!(cfg->gdrive.use_local_sync && cfg->gdrive.local_sync_dir[0])) {
+        char det_gd[SV_MAX_PATH] = "";
+        if (sv_detect_local_gdrive(det_gd, sizeof(det_gd), nullptr) && det_gd[0]) {
+            cfg->gdrive.use_local_sync = true;
+            sv_strlcpy(cfg->gdrive.local_sync_dir, det_gd, sizeof(cfg->gdrive.local_sync_dir));
+            sv_path_normalize_win(cfg->gdrive.local_sync_dir);
+            if (!cfg->gdrive.remote_folder[0] ||
+                (cfg->gdrive.enabled && sv_strcasecmp(cfg->gdrive.remote_folder, "game_saver") == 0)) {
+                char probe_gs[SV_MAX_PATH];
+                sv_path_join(probe_gs, sizeof(probe_gs), det_gd, "GameSaver");
+                if (sv_dir_exists(probe_gs)) {
+                    sv_strlcpy(cfg->gdrive.remote_folder, "GameSaver", sizeof(cfg->gdrive.remote_folder));
+                } else if (!cfg->gdrive.remote_folder[0]) {
+                    sv_strlcpy(cfg->gdrive.remote_folder, "game_saver", sizeof(cfg->gdrive.remote_folder));
+                }
+            }
+        } else {
+            cfg->gdrive.use_local_sync = false;
+        }
+    }
+
+    // Microsoft OneDrive: same auto-delegation rule.
+    if (cfg->onedrive.force_api_mode) {
+        cfg->onedrive.use_local_sync = false;
+    } else if (!(cfg->onedrive.use_local_sync && cfg->onedrive.local_sync_dir[0])) {
+        char det_od[SV_MAX_PATH] = "", det_email[128] = "";
+        if (sv_detect_local_onedrive(det_od, sizeof(det_od), det_email, sizeof(det_email), nullptr) && det_od[0]) {
+            cfg->onedrive.use_local_sync = true;
+            sv_strlcpy(cfg->onedrive.local_sync_dir, det_od, sizeof(cfg->onedrive.local_sync_dir));
+            sv_path_normalize_win(cfg->onedrive.local_sync_dir);
+            if (!cfg->onedrive.account_email[0] && det_email[0]) {
+                sv_strlcpy(cfg->onedrive.account_email, det_email, sizeof(cfg->onedrive.account_email));
+            }
+            if (!cfg->onedrive.remote_folder[0] ||
+                (cfg->onedrive.enabled && sv_strcasecmp(cfg->onedrive.remote_folder, "game_saver") == 0)) {
+                char probe_gs[SV_MAX_PATH];
+                sv_path_join(probe_gs, sizeof(probe_gs), det_od, "GameSaver");
+                if (sv_dir_exists(probe_gs)) {
+                    sv_strlcpy(cfg->onedrive.remote_folder, "GameSaver", sizeof(cfg->onedrive.remote_folder));
+                } else if (!cfg->onedrive.remote_folder[0]) {
+                    sv_strlcpy(cfg->onedrive.remote_folder, "game_saver", sizeof(cfg->onedrive.remote_folder));
+                }
+            }
+        } else {
+            cfg->onedrive.use_local_sync = false;
+        }
+    }
+}
+
 bool sv_detect_local_gdrive(char *out_dir, size_t dir_cap, bool *out_app_installed) {
     if (out_dir && dir_cap > 0) out_dir[0] = '\0';
     if (out_app_installed) {
@@ -281,6 +338,7 @@ bool sv_detect_local_gdrive(char *out_dir, size_t dir_cap, bool *out_app_install
     }
     return false;
 }
+
 
 static void normalize_remote_folder(const SvOAuthCloudConfig *cfg, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -505,6 +563,7 @@ static bool extract_query_param(const char *req, const char *key, char *out, siz
     }
     return false;
 }
+
 
 static bool oauth_pkce_browser_flow(const char *auth_endpoint, const char *token_endpoint,
                                     const char *client_id, const char *client_secret,
@@ -934,24 +993,16 @@ SvStatus sv_webdav_upload_file(const SvWebDavConfig *wd, const char *rel_path, c
     }
     join_url(wd->url, rel_path, url, sizeof(url));
 
-    char *data = nullptr;
-    size_t len = 0;
-    if (!sv_read_entire_file(local_file, &data, &len)) {
-        if (err_buf) sv_strlcpy(err_buf, "Failed to read local file.", err_cap);
-        return SV_ERR_IO;
-    }
-
     SvHttpHeader hdrs[3] = {
         {"Authorization", auth},
         {"Content-Type", "application/octet-stream"},
         {"If-None-Match", "*"}
     };
     SvHttpResponse resp;
-    bool ok = sv_http_request("PUT", url, hdrs, 3, data, len, &resp);
-    free(data);
+    bool ok = sv_http_upload_file("PUT", url, hdrs, 3, local_file, &resp);
     int sc = resp.status_code;
     if (!ok) {
-        if (err_buf) sv_strlcpy(err_buf, resp.error_msg, err_cap);
+        if (err_buf) sv_strlcpy(err_buf, resp.error_msg[0] ? resp.error_msg : "WebDAV 流式上传失败", err_cap);
         sv_http_response_free(&resp);
         return SV_ERR_NET;
     }
@@ -1148,16 +1199,20 @@ SvStatus sv_onedrive_test(SvOAuthCloudConfig *od, char *msg_buf, size_t msg_cap)
     return SV_ERR_AUTH;
 }
 
-static SvStatus onedrive_list_files(SvOAuthCloudConfig *od, const char *rel_dir, SvStrList *out_names, char *err_buf, size_t err_cap) {
+// A null directory lists the game folders in the backup root.
+static SvStatus onedrive_list_children(SvOAuthCloudConfig *od, const char *rel_dir, SvStrList *out_names, char *err_buf, size_t err_cap) {
     sv_strlist_init(out_names);
     SvStatus st = onedrive_ensure_valid_token(od, err_buf, err_cap);
     if (st != SV_OK) return st;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        char auth[2200], url[1024], root_f[256];
+    char url[2048], root_f[256];
+    normalize_remote_folder(od, root_f, sizeof(root_f));
+    snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s%s%s:/children?$select=name,file,folder",
+             root_f, rel_dir ? "/" : "", rel_dir ? rel_dir : "");
+    bool refreshed = false, first_page = true;
+    for (;;) {
+        char auth[2200];
         snprintf(auth, sizeof(auth), "Bearer %s", od->access_token);
-        normalize_remote_folder(od, root_f, sizeof(root_f));
-        snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/children?$select=name", root_f, rel_dir);
 
         SvHttpHeader hdrs[1] = {{"Authorization", auth}};
         SvHttpResponse resp;
@@ -1166,83 +1221,172 @@ static SvStatus onedrive_list_files(SvOAuthCloudConfig *od, const char *rel_dir,
             sv_http_response_free(&resp);
             return SV_ERR_NET;
         }
-        if (resp.status_code == 401 && attempt == 0 && od->refresh_token[0]) {
+        if (resp.status_code == 401 && !refreshed && od->refresh_token[0]) {
+            refreshed = true;
             sv_http_response_free(&resp);
-            if (sv_onedrive_refresh(od, err_buf, err_cap) == SV_OK) continue;
-            return SV_ERR_AUTH;
+            st = sv_onedrive_refresh(od, err_buf, err_cap);
+            if (st == SV_OK) continue;
+            return st;
         }
-        if (resp.status_code == 404) {
-            sv_http_response_free(&resp);
-            return SV_OK;
-        }
-        if (resp.status_code >= 200 && resp.status_code < 300 && resp.body) {
-            cJSON *j = cJSON_Parse(resp.body);
-            if (j) {
-                const cJSON *vals = cJSON_GetObjectItemCaseSensitive(j, "value");
-                const cJSON *el = nullptr;
-                cJSON_ArrayForEach(el, vals) {
-                    const cJSON *nm = cJSON_GetObjectItemCaseSensitive(el, "name");
-                    if (cJSON_IsString(nm) && nm->valuestring && has_archive_ext(nm->valuestring)) {
-                        sv_strlist_push_unique_ci(out_names, nm->valuestring);
-                    }
-                }
-                cJSON_Delete(j);
-            }
+        if (resp.status_code == 404 && first_page) {
             sv_http_response_free(&resp);
             return SV_OK;
         }
-        if (err_buf) snprintf(err_buf, err_cap, "OneDrive list HTTP %d", resp.status_code);
+        if (resp.status_code != 200) {
+            int sc = resp.status_code;
+            if (err_buf) snprintf(err_buf, err_cap, "OneDrive 读取目录失败 (HTTP %d)", sc);
+            sv_http_response_free(&resp);
+            return sc == 401 || sc == 403 ? SV_ERR_AUTH : SV_ERR_NET;
+        }
+        cJSON *j = resp.body ? cJSON_Parse(resp.body) : nullptr;
         sv_http_response_free(&resp);
-        return (resp.status_code == 401 || resp.status_code == 403) ? SV_ERR_AUTH : SV_ERR_NET;
+        const cJSON *vals = cJSON_GetObjectItemCaseSensitive(j, "value");
+        const cJSON *next_item = cJSON_GetObjectItemCaseSensitive(j, "@odata.nextLink");
+        const char *next = cJSON_GetStringValue(next_item);
+        const char graph[] = "https://graph.microsoft.com/";
+        if (!cJSON_IsArray(vals) || (next_item && (!next || strncmp(next, graph, sizeof(graph)-1) != 0 ||
+                                                   strlen(next) >= sizeof(url) || strcmp(url, next) == 0))) {
+            if (err_buf) sv_strlcpy(err_buf, "OneDrive 目录响应格式无效", err_cap);
+            cJSON_Delete(j);
+            return SV_ERR_NET;
+        }
+        const cJSON *el = nullptr;
+        cJSON_ArrayForEach(el, vals) {
+            const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(el, "name"));
+            if (!name || !name[0] || !cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(el, rel_dir ? "file" : "folder"))) continue;
+            if ((!rel_dir || has_archive_ext(name)) && !sv_strlist_push_unique_ci(out_names, name)) {
+                if (err_buf) sv_strlcpy(err_buf, "内存不足，无法保存 OneDrive 目录列表", err_cap);
+                cJSON_Delete(j);
+                return SV_ERR_IO;
+            }
+        }
+        bool more = next != nullptr;
+        if (more) sv_strlcpy(url, next, sizeof(url));
+        cJSON_Delete(j);
+        if (!more) return SV_OK;
+        first_page = false;
     }
-    return SV_ERR_AUTH;
 }
 
 static SvStatus onedrive_upload_file(SvOAuthCloudConfig *od, const char *rel_path, const char *local_file, char *err_buf, size_t err_cap) {
     SvStatus st = onedrive_ensure_valid_token(od, err_buf, err_cap);
     if (st != SV_OK) return st;
 
-    char *data = nullptr;
-    size_t len = 0;
-    if (!sv_read_entire_file(local_file, &data, &len)) {
-        if (err_buf) sv_strlcpy(err_buf, "读取本地归档文件失败", err_cap);
+    wchar_t *wfp = sv_utf8_to_wide(local_file);
+    HANDLE hFile = wfp ? CreateFileW(wfp, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)
+                       : INVALID_HANDLE_VALUE;
+    DWORD open_error = wfp ? GetLastError() : ERROR_INVALID_NAME;
+    free(wfp);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (err_buf) snprintf(err_buf, err_cap, "打开本地归档文件失败 (%lu)", open_error);
         return SV_ERR_IO;
     }
+    LARGE_INTEGER fli = {0};
+    if (!GetFileSizeEx(hFile, &fli) || fli.QuadPart < 0) {
+        CloseHandle(hFile);
+        if (err_buf) sv_strlcpy(err_buf, "无法读取归档文件大小", err_cap);
+        return SV_ERR_IO;
+    }
+    uint64_t len = (uint64_t)fli.QuadPart;
 
-    char auth[2200], url[1024], root_f[256];
-    snprintf(auth, sizeof(auth), "Bearer %s", od->access_token);
+    char root_f[256], url[1024];
     normalize_remote_folder(od, root_f, sizeof(root_f));
 
-    if (len <= 4 * 1024 * 1024) {
-        snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/content?@microsoft.graph.conflictBehavior=fail", root_f, rel_path);
-        SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", "application/octet-stream"}};
-        SvHttpResponse resp;
-        bool ok = sv_http_request("PUT", url, hdrs, 2, data, len, &resp);
-        free(data);
-        int sc = resp.status_code;
-        if (!ok || sc < 200 || sc >= 300) {
-            if (sc == 409 || sc == 412) { sv_http_response_free(&resp); return SV_ERR_CONFLICT; }
+    if (len <= 4ULL * 1024ULL * 1024ULL) {
+        uint8_t *buf = len > 0 ? (uint8_t *)malloc((size_t)len) : (uint8_t *)malloc(1);
+        if (!buf) {
+            CloseHandle(hFile);
+            if (err_buf) sv_strlcpy(err_buf, "内存不足，无法上传小文件", err_cap);
+            return SV_ERR_IO;
+        }
+        DWORD rd = 0;
+        BOOL read_ok = ReadFile(hFile, buf, (DWORD)len, &rd, nullptr);
+        if (!read_ok || rd != (DWORD)len) {
+            DWORD error = read_ok ? ERROR_HANDLE_EOF : GetLastError();
+            free(buf);
+            CloseHandle(hFile);
+            if (err_buf) snprintf(err_buf, err_cap, "读取本地归档失败 (%lu)", error);
+            return SV_ERR_IO;
+        }
+        CloseHandle(hFile);
+
+        bool refreshed = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            char auth[2200];
+            snprintf(auth, sizeof(auth), "Bearer %s", od->access_token);
+            snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/content?@microsoft.graph.conflictBehavior=fail", root_f, rel_path);
+            SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", "application/octet-stream"}};
+            SvHttpResponse resp;
+            bool ok = sv_http_request("PUT", url, hdrs, 2, buf, (size_t)len, &resp);
+            int sc = resp.status_code;
+            if (ok && sc >= 200 && sc < 300) {
+                sv_http_response_free(&resp);
+                free(buf);
+                return SV_OK;
+            }
+            if (sc == 401 && !refreshed && od->refresh_token[0]) {
+                refreshed = true;
+                sv_http_response_free(&resp);
+                if (sv_onedrive_refresh(od, err_buf, err_cap) == SV_OK) continue;
+                free(buf);
+                return SV_ERR_AUTH;
+            }
+            if (sc == 409 || sc == 412) { sv_http_response_free(&resp); free(buf); return SV_ERR_CONFLICT; }
+            if (sc == 507) {
+                if (err_buf) sv_strlcpy(err_buf, "OneDrive 云端空间已满 (HTTP 507)", err_cap);
+                sv_http_response_free(&resp);
+                free(buf);
+                return SV_ERR_QUOTA;
+            }
             if (err_buf) {
                 if (!ok && resp.error_msg[0]) sv_strlcpy(err_buf, resp.error_msg, err_cap);
                 else snprintf(err_buf, err_cap, "OneDrive upload HTTP %d", sc);
             }
             sv_http_response_free(&resp);
+            free(buf);
             return (sc == 401 || sc == 403) ? SV_ERR_AUTH : SV_ERR_NET;
         }
-        sv_http_response_free(&resp);
-        return SV_OK;
+        free(buf);
+        return SV_ERR_NET;
     }
 
-    // Large file (>4MB) via Upload Session (conservative fail-on-conflict)
-    snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/createUploadSession", root_f, rel_path);
-    const char *sess_body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\"}}";
-    SvHttpHeader shdrs[2] = {{"Authorization", auth}, {"Content-Type", "application/json"}};
-    SvHttpResponse sresp;
-    bool sok = sv_http_request("POST", url, shdrs, 2, sess_body, strlen(sess_body), &sresp);
-    if (!sok || sresp.status_code < 200 || sresp.status_code >= 300) {
+    // Large file (>4MB): stream 3.2 MiB chunks directly from file handle
+    char upload_url[2048] = "";
+    bool refreshed = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        char auth[2200];
+        snprintf(auth, sizeof(auth), "Bearer %s", od->access_token);
+        snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/createUploadSession", root_f, rel_path);
+        const char *sess_body = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\"}}";
+        SvHttpHeader shdrs[2] = {{"Authorization", auth}, {"Content-Type", "application/json"}};
+        SvHttpResponse sresp;
+        bool sok = sv_http_request("POST", url, shdrs, 2, sess_body, strlen(sess_body), &sresp);
         int sc = sresp.status_code;
-        free(data);
+        if (sok && sc >= 200 && sc < 300) {
+            cJSON *sj = sresp.body ? cJSON_Parse(sresp.body) : nullptr;
+            if (sj) {
+                const cJSON *uu = cJSON_GetObjectItemCaseSensitive(sj, "uploadUrl");
+                if (cJSON_IsString(uu) && uu->valuestring) sv_strlcpy(upload_url, uu->valuestring, sizeof(upload_url));
+                cJSON_Delete(sj);
+            }
+            sv_http_response_free(&sresp);
+            break;
+        }
+        if (sc == 401 && !refreshed && od->refresh_token[0]) {
+            refreshed = true;
+            sv_http_response_free(&sresp);
+            if (sv_onedrive_refresh(od, err_buf, err_cap) == SV_OK) continue;
+            CloseHandle(hFile);
+            return SV_ERR_AUTH;
+        }
+        CloseHandle(hFile);
         if (sc == 409) { sv_http_response_free(&sresp); return SV_ERR_CONFLICT; }
+        if (sc == 507) {
+            if (err_buf) sv_strlcpy(err_buf, "OneDrive 云端空间已满 (HTTP 507)", err_cap);
+            sv_http_response_free(&sresp);
+            return SV_ERR_QUOTA;
+        }
         if (err_buf) {
             if (!sok && sresp.error_msg[0]) sv_strlcpy(err_buf, sresp.error_msg, err_cap);
             else snprintf(err_buf, err_cap, "OneDrive upload session HTTP %d", sc);
@@ -1250,44 +1394,76 @@ static SvStatus onedrive_upload_file(SvOAuthCloudConfig *od, const char *rel_pat
         sv_http_response_free(&sresp);
         return (sc == 401 || sc == 403) ? SV_ERR_AUTH : SV_ERR_NET;
     }
-    char upload_url[2048] = "";
-    cJSON *sj = sresp.body ? cJSON_Parse(sresp.body) : nullptr;
-    if (sj) {
-        const cJSON *uu = cJSON_GetObjectItemCaseSensitive(sj, "uploadUrl");
-        if (cJSON_IsString(uu) && uu->valuestring) sv_strlcpy(upload_url, uu->valuestring, sizeof(upload_url));
-        cJSON_Delete(sj);
-    }
-    sv_http_response_free(&sresp);
     if (!upload_url[0]) {
-        free(data);
+        CloseHandle(hFile);
         if (err_buf) sv_strlcpy(err_buf, "OneDrive uploadUrl missing", err_cap);
         return SV_ERR_NET;
     }
 
-    size_t chunk_sz = 3276800; // 10 * 320 KiB
-    size_t off = 0;
+    const size_t chunk_sz = 3276800; // 10 * 320 KiB
+    uint8_t *chunk_buf = (uint8_t *)malloc(chunk_sz);
+    if (!chunk_buf) {
+        CloseHandle(hFile);
+        if (err_buf) sv_strlcpy(err_buf, "无法分配分片上传缓冲区", err_cap);
+        return SV_ERR_IO;
+    }
+
+    uint64_t off = 0;
     while (off < len) {
-        size_t take = (len - off > chunk_sz) ? chunk_sz : (len - off);
+        size_t take = ((len - off) > (uint64_t)chunk_sz) ? chunk_sz : (size_t)(len - off);
+        DWORD rd = 0;
+        BOOL read_ok = ReadFile(hFile, chunk_buf, (DWORD)take, &rd, nullptr);
+        if (!read_ok || rd != (DWORD)take) {
+            DWORD error = read_ok ? ERROR_HANDLE_EOF : GetLastError();
+            free(chunk_buf);
+            CloseHandle(hFile);
+            if (err_buf) snprintf(err_buf, err_cap, "读取分片数据失败 (%lu)", error);
+            return SV_ERR_IO;
+        }
         char crange[128];
-        snprintf(crange, sizeof(crange), "bytes %zu-%zu/%zu", off, off + take - 1, len);
+        snprintf(crange, sizeof(crange), "bytes %llu-%llu/%llu",
+                 (unsigned long long)off, (unsigned long long)(off + take - 1), (unsigned long long)len);
         SvHttpHeader chdrs[2] = {{"Content-Range", crange}, {"Content-Type", "application/octet-stream"}};
-        SvHttpResponse cresp;
-        bool ok = sv_http_request("PUT", upload_url, chdrs, 2, data + off, take, &cresp);
-        int sc = cresp.status_code;
-        if (!ok || (sc != 200 && sc != 201 && sc != 202)) {
-            free(data);
-            if (sc == 409 || sc == 412) { sv_http_response_free(&cresp); return SV_ERR_CONFLICT; }
+
+        bool chunk_ok = false;
+        int last_sc = 0;
+        for (int ct = 0; ct < 3; ++ct) {
+            SvHttpResponse cresp;
+            bool ok = sv_http_request("PUT", upload_url, chdrs, 2, chunk_buf, take, &cresp);
+            last_sc = cresp.status_code;
+            bool final_chunk = off + take == len;
+            if (ok && (final_chunk ? (last_sc == 200 || last_sc == 201) : last_sc == 202)) {
+                sv_http_response_free(&cresp);
+                chunk_ok = true;
+                break;
+            }
+            if (last_sc == 409 || last_sc == 412) {
+                sv_http_response_free(&cresp);
+                free(chunk_buf);
+                CloseHandle(hFile);
+                return SV_ERR_CONFLICT;
+            }
             if (err_buf) {
                 if (!ok && cresp.error_msg[0]) sv_strlcpy(err_buf, cresp.error_msg, err_cap);
-                else snprintf(err_buf, err_cap, "OneDrive chunk HTTP %d", sc);
+                else snprintf(err_buf, err_cap, "OneDrive chunk HTTP %d", last_sc);
             }
+            DWORD delay = cresp.retry_after_ms ? cresp.retry_after_ms : (DWORD)(1000 * (ct + 1));
             sv_http_response_free(&cresp);
+            if (ct < 2 && delay <= 30000 && (!ok || last_sc == 429 || last_sc >= 500)) {
+                Sleep(delay);
+                continue;
+            }
+            break;
+        }
+        if (!chunk_ok) {
+            free(chunk_buf);
+            CloseHandle(hFile);
             return SV_ERR_NET;
         }
-        sv_http_response_free(&cresp);
-        off += take;
+        off += (uint64_t)take;
     }
-    free(data);
+    free(chunk_buf);
+    CloseHandle(hFile);
     return SV_OK;
 }
 
@@ -1453,6 +1629,114 @@ static SvStatus gdrive_ensure_valid_token(SvOAuthCloudConfig *gd, char *err_buf,
     return st;
 }
 
+static SRWLOCK s_drive_rate_lock = SRWLOCK_INIT;
+static ULONGLONG s_drive_next_request;
+static ULONGLONG s_drive_pace_until;
+static ULONGLONG s_drive_stop_until;
+
+static bool gdrive_quota_response(int status, const char *body) {
+    if (status == 429) return true;
+    if (status != 403 || !body) return false;
+    return sv_strcasestr(body, "userRateLimitExceeded") || sv_strcasestr(body, "rateLimitExceeded") ||
+           sv_strcasestr(body, "RATE_LIMIT_EXCEEDED") ||
+           (sv_strcasestr(body, "quota exceeded") &&
+            (sv_strcasestr(body, "per minute") || sv_strcasestr(body, "per 100 seconds")));
+}
+
+// A quota stop is global: instead of failing the request, sleep out the announced
+// cooldown and retry until the deadline (absolute GetTickCount64 value), so a large
+// multi-file sync survives the per-minute Drive query quota.
+static bool gdrive_wait_for_budget(char *err, size_t cap, ULONGLONG deadline) {
+    for (;;) {
+        AcquireSRWLockExclusive(&s_drive_rate_lock);
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG stopped = s_drive_stop_until > now ? s_drive_stop_until - now : 0;
+        DWORD wait = s_drive_next_request > now ? (DWORD)(s_drive_next_request - now) : 0;
+        if (!stopped && !wait && now < s_drive_pace_until)
+            s_drive_next_request = now + 250; // spread the waiting upload threads after a quota response
+        ReleaseSRWLockExclusive(&s_drive_rate_lock);
+        if (stopped) {
+            if (now >= deadline) {
+                if (err && cap) snprintf(err, cap, "Google Drive 请求配额受限，%llu 秒后可重试。", (stopped + 999) / 1000);
+                return false;
+            }
+            Sleep(stopped > 2000 ? 2000 : (DWORD)stopped);
+            continue;
+        }
+        if (!wait) return true;
+        Sleep(wait);
+    }
+}
+
+static void gdrive_cooldown(DWORD delay, bool stop) {
+    ULONGLONG until = GetTickCount64() + delay;
+    AcquireSRWLockExclusive(&s_drive_rate_lock);
+    if (until > s_drive_next_request) s_drive_next_request = until;
+    if (until + 60000 > s_drive_pace_until) s_drive_pace_until = until + 60000;
+    if (stop && until > s_drive_stop_until) s_drive_stop_until = until;
+    ReleaseSRWLockExclusive(&s_drive_rate_lock);
+}
+
+static bool gdrive_retry_quota(unsigned attempt, ULONGLONG start, const char *body,
+                               DWORD retry_after, int status, char *err, size_t cap) {
+    DWORD delay = (1000u << attempt) + (GetTickCount() % 900);
+    if (body && sv_strcasestr(body, "per minute") && delay < 60000) delay = 60000;
+    if (body && sv_strcasestr(body, "per 100 seconds") && delay < 100000) delay = 100000;
+    if (retry_after > delay) delay = retry_after;
+    bool exhausted = attempt >= 6 || GetTickCount64() - start + delay > 135000;
+    if (exhausted && delay < 60000) delay = 60000;
+    gdrive_cooldown(delay, exhausted);
+    if (exhausted && err && cap) {
+        snprintf(err, cap, "Google Drive HTTP %d：服务端限制请求配额，%llu 秒后可重试。", status,
+                 ((unsigned long long)delay + 999) / 1000);
+    }
+    return !exhausted;
+}
+
+// A rejected quota request can be retried, including a POST. An indeterminate
+// multipart POST cannot: the server may already have stored that version.
+// Timeout-aware variant: the resumable chunk PUT needs a far longer send window than
+// ordinary JSON calls (a 64 MiB chunk can take minutes on a slow uplink).
+static bool gdrive_request_to(const char *method, const char *url, const SvHttpHeader *hdrs, size_t count,
+                              const void *data, size_t size, DWORD send_timeout_ms, DWORD recv_timeout_ms,
+                              SvHttpResponse *resp) {
+    ULONGLONG start = GetTickCount64();
+    ULONGLONG deadline = start + 600000; // wait out quota cooldowns for up to 10 minutes
+    for (unsigned attempt = 0;; ++attempt) {
+        memset(resp, 0, sizeof(*resp));
+        if (!gdrive_wait_for_budget(resp->error_msg, sizeof(resp->error_msg), deadline)) {
+            resp->status_code = 429;
+            return true;
+        }
+        bool ok = sv_http_request_ex(method, url, hdrs, count, data, size, send_timeout_ms, recv_timeout_ms, resp);
+        if (!ok || !gdrive_quota_response(resp->status_code, resp->body)) return ok;
+        bool retry = gdrive_retry_quota(attempt, start, resp->body, resp->retry_after_ms, resp->status_code,
+                                        resp->error_msg, sizeof(resp->error_msg));
+        if (!retry && GetTickCount64() >= deadline) return true;
+        sv_http_response_free(resp);
+    }
+}
+
+static bool gdrive_request(const char *method, const char *url, const SvHttpHeader *hdrs, size_t count,
+                           const void *data, size_t size, SvHttpResponse *resp) {
+    return gdrive_request_to(method, url, hdrs, count, data, size, 30000, 60000, resp);
+}
+
+static void gdrive_response_error(const SvHttpResponse *resp, const char *op, char *err, size_t cap) {
+    if (!err || !cap) return;
+    if (resp->error_msg[0]) {
+        sv_strlcpy(err, resp->error_msg, cap);
+        return;
+    }
+    cJSON *json = resp->body ? cJSON_Parse(resp->body) : nullptr;
+    const cJSON *error = cJSON_GetObjectItemCaseSensitive(json, "error");
+    const char *detail = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(error, "message"));
+    snprintf(err, cap, "Google Drive %s HTTP %d%s%s", op, resp->status_code,
+             detail ? ": " : "", detail ? detail : "");
+    cJSON_Delete(json);
+}
+
+
 SvStatus sv_gdrive_test(SvOAuthCloudConfig *gd, char *msg_buf, size_t msg_cap) {
     if (gd && gd->use_local_sync) {
         if (!gd->local_sync_dir[0] || !sv_dir_exists(gd->local_sync_dir)) {
@@ -1479,7 +1763,7 @@ SvStatus sv_gdrive_test(SvOAuthCloudConfig *gd, char *msg_buf, size_t msg_cap) {
     snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
     SvHttpHeader hdrs[1] = {{"Authorization", auth}};
     SvHttpResponse resp;
-    if (!sv_http_request("GET", "https://www.googleapis.com/drive/v3/about?fields=user", hdrs, 1, nullptr, 0, &resp)) {
+    if (!gdrive_request("GET", "https://www.googleapis.com/drive/v3/about?fields=user", hdrs, 1, nullptr, 0, &resp)) {
         if (msg_buf) sv_strlcpy(msg_buf, resp.error_msg, msg_cap);
         sv_http_response_free(&resp);
         return SV_ERR_NET;
@@ -1497,9 +1781,9 @@ SvStatus sv_gdrive_test(SvOAuthCloudConfig *gd, char *msg_buf, size_t msg_cap) {
         if (msg_buf) snprintf(msg_buf, msg_cap, "Google Drive 已连接 (%s)", gd->account_email[0] ? gd->account_email : "OK");
         return SV_OK;
     }
+    gdrive_response_error(&resp, "验证", msg_buf, msg_cap);
     sv_http_response_free(&resp);
-    if (msg_buf) snprintf(msg_buf, msg_cap, "Google Drive 验证失败 (HTTP %d)", sc);
-    return SV_ERR_AUTH;
+    return sc == 401 ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
 static void gdrive_escape_query_str(const char *in, char *out, size_t cap) {
@@ -1521,13 +1805,13 @@ static bool gdrive_http_json_req(SvOAuthCloudConfig *gd, const char *method, con
     if (out_json) *out_json = nullptr;
     if (out_sc) *out_sc = 0;
     bool refreshed = false;
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (;;) {
         char auth[2200];
         snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
         SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", "application/json"}};
         size_t nhdrs = body ? 2 : 1;
         SvHttpResponse resp;
-        bool ok = sv_http_request(method, url, hdrs, nhdrs, body, body ? strlen(body) : 0, &resp);
+        bool ok = gdrive_request(method, url, hdrs, nhdrs, body, body ? strlen(body) : 0, &resp);
         if (!ok) {
             if (err_buf) sv_strlcpy(err_buf, resp.error_msg[0] ? resp.error_msg : "Google Drive 网络请求失败", err_cap);
             sv_http_response_free(&resp);
@@ -1540,16 +1824,6 @@ static bool gdrive_http_json_req(SvOAuthCloudConfig *gd, const char *method, con
             if (sv_gdrive_refresh(gd, err_buf, err_cap) == SV_OK) continue;
             return false;
         }
-        bool rate_limited = resp.status_code == 429 ||
-                            (resp.status_code == 403 && resp.body &&
-                             (sv_strcasestr(resp.body, "Quota exceeded") ||
-                              sv_strcasestr(resp.body, "rateLimitExceeded") ||
-                              sv_strcasestr(resp.body, "userRateLimitExceeded")));
-        if (rate_limited && attempt < 5) {
-            sv_http_response_free(&resp);
-            Sleep((DWORD)(2500 * (attempt + 1) + (GetTickCount() % 600)));
-            continue;
-        }
         if (resp.status_code >= 200 && resp.status_code < 300) {
             if (out_json && resp.body && resp.body[0]) {
                 *out_json = cJSON_Parse(resp.body);
@@ -1557,32 +1831,20 @@ static bool gdrive_http_json_req(SvOAuthCloudConfig *gd, const char *method, con
             sv_http_response_free(&resp);
             return true;
         }
-        if (err_buf) {
-            char detail[160] = "";
-            if (resp.body && resp.body[0]) {
-                cJSON *ej = cJSON_Parse(resp.body);
-                if (ej) {
-                    const cJSON *er = cJSON_GetObjectItemCaseSensitive(ej, "error");
-                    const cJSON *em = cJSON_GetObjectItemCaseSensitive(er, "message");
-                    if (cJSON_IsString(em) && em->valuestring) sv_strlcpy(detail, em->valuestring, sizeof(detail));
-                    cJSON_Delete(ej);
-                }
-            }
-            if (detail[0]) snprintf(err_buf, err_cap, "Google Drive HTTP %d: %s", resp.status_code, detail);
-            else snprintf(err_buf, err_cap, "Google Drive HTTP %d", resp.status_code);
-        }
+        gdrive_response_error(&resp, "请求", err_buf, err_cap);
         sv_http_response_free(&resp);
         return false;
     }
     return false;
 }
 
+
 static SvStatus gdrive_delete_file_id(SvOAuthCloudConfig *gd, const char *file_id, char *err_buf, size_t err_cap) {
     if (!gd || !file_id || !file_id[0]) return SV_ERR_INVALID;
     SvStatus st = gdrive_ensure_valid_token(gd, err_buf, err_cap);
     if (st != SV_OK) return st;
     char url[512];
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s", file_id);
+    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true", file_id);
     int sc = 0;
     if (gdrive_http_json_req(gd, "DELETE", url, nullptr, nullptr, &sc, err_buf, err_cap) || sc == 404) {
         return SV_OK;
@@ -1590,511 +1852,636 @@ static SvStatus gdrive_delete_file_id(SvOAuthCloudConfig *gd, const char *file_i
     return (sc == 401 || sc == 403) ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
-static bool gdrive_trash_if_empty(SvOAuthCloudConfig *gd, const char *folder_id) {
-    char q[256], enc_q[512], url[1024];
-    snprintf(q, sizeof(q), "'%s' in parents and trashed=false", folder_id);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=1&fields=files(id)", enc_q);
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, nullptr, 0) || !j) {
-        if (j) cJSON_Delete(j);
-        return false;
-    }
-    const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-    int cnt = cJSON_IsArray(files) ? cJSON_GetArraySize(files) : -1;
-    cJSON_Delete(j);
-    if (cnt != 0) return false;
-
-    if (gdrive_delete_file_id(gd, folder_id, nullptr, 0) == SV_OK) return true;
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s", folder_id);
-    return gdrive_http_json_req(gd, "PATCH", url, "{\"trashed\":true}", nullptr, nullptr, nullptr, 0);
+static const char *drive_text(const cJSON *object, const char *key) {
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
+    return cJSON_IsString(value) ? value->valuestring : "";
 }
 
-static bool gdrive_move_item(SvOAuthCloudConfig *gd, const char *item_id, const char *new_parent, const char *old_parent) {
+static bool drive_recovery(const cJSON *item) {
+    return strcmp(drive_text(cJSON_GetObjectItemCaseSensitive(item, "appProperties"), "gameSaverRole"), "recovery") == 0;
+}
+
+static bool drive_folder(const cJSON *item) {
+    return strcmp(drive_text(item, "mimeType"), "application/vnd.google-apps.folder") == 0;
+}
+
+// Drive returns "size" as a JSON string (int64); tolerate a numeric value as well.
+static uint64_t drive_size(const cJSON *item) {
+    const cJSON *value = cJSON_GetObjectItemCaseSensitive(item, "size");
+    if (cJSON_IsString(value) && value->valuestring) return strtoull(value->valuestring, nullptr, 10);
+    if (cJSON_IsNumber(value)) return (uint64_t)value->valuedouble;
+    return 0;
+}
+
+// Inspect every page before moving anything. Drive may return empty intermediate pages.
+static cJSON *drive_list(SvOAuthCloudConfig *gd, const char *query, char *err, size_t errcap) {
+    char encoded[4096], url[8192], token[3072] = "";
+    sv_url_encode(query, encoded, sizeof(encoded));
+    cJSON *all = cJSON_CreateArray();
+    SvStrList tokens = {0};
+    if (!all) return nullptr;
+    for (;;) {
+        snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=1000"
+                 "&fields=nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,size,appProperties,parents)"
+                 "&orderBy=createdTime%s%s", encoded, token[0] ? "&pageToken=" : "", token);
+        cJSON *page = nullptr;
+        bool ok = gdrive_http_json_req(gd, "GET", url, nullptr, &page, nullptr, err, errcap);
+        cJSON *items = cJSON_GetObjectItemCaseSensitive(page, "files");
+        const cJSON *next = cJSON_GetObjectItemCaseSensitive(page, "nextPageToken");
+        ok = ok && cJSON_IsArray(items) && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(page, "incompleteSearch"))
+             && (!next || cJSON_IsString(next));
+        while (ok && items->child) {
+            cJSON *entry = cJSON_DetachItemViaPointer(items, items->child);
+            if (!drive_text(entry, "id")[0] || !drive_text(entry, "name")[0] || !drive_text(entry, "mimeType")[0]
+                || !cJSON_AddItemToArray(all, entry)) {
+                cJSON_Delete(entry);
+                ok = false;
+            }
+        }
+        bool more = ok && next && next->valuestring[0];
+        if (more) {
+            const char *value = next->valuestring;
+            ok = strlen(value) <= (sizeof(token) - 1) / 3 && !sv_strlist_contains_ci(&tokens, value)
+                 && sv_strlist_push(&tokens, value);
+            if (ok) sv_url_encode(value, token, sizeof(token));
+        }
+        cJSON_Delete(page);
+        if (!ok) {
+            if (err && errcap && !err[0]) sv_strlcpy(err, "未能完整读取 Google Drive 目录列表，已停止本次同步。", errcap);
+            cJSON_Delete(all);
+            all = nullptr;
+        }
+        if (!more || !ok) break;
+    }
+    sv_strlist_free(&tokens);
+    return all;
+}
+
+#include "sv_drive_folder_id.inc"
+
+static const cJSON *drive_first(const cJSON *list, const char *name, bool folder, bool recovery) {
+    const cJSON *pick = nullptr, *item;
+    cJSON_ArrayForEach(item, list) {
+        if (drive_folder(item) != folder || drive_recovery(item) != recovery) continue;
+        if (name && strcmp(drive_text(item, "name"), name) != 0) continue;
+        int cmp = pick ? strcmp(drive_text(item, "createdTime"), drive_text(pick, "createdTime")) : -1;
+        if (cmp < 0 || (cmp == 0 && strcmp(drive_text(item, "id"), drive_text(pick, "id")) < 0)) pick = item;
+    }
+    return pick;
+}
+
+static cJSON *drive_children(SvOAuthCloudConfig *gd, const char *parent, char *err, size_t cap) {
+    char q[512];
+    snprintf(q, sizeof(q), "'%s' in parents and trashed=false", parent);
+    return drive_list(gd, q, err, cap);
+}
+
+static bool drive_move(SvOAuthCloudConfig *gd, const char *id, const char *from, const char *to,
+                       char *err, size_t cap) {
     char url[768];
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s?addParents=%s&removeParents=%s",
-             item_id, new_parent, old_parent);
-    return gdrive_http_json_req(gd, "PATCH", url, "{}", nullptr, nullptr, nullptr, 0);
+    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s?addParents=%s&removeParents=%s&supportsAllDrives=true", id, to, from);
+    return gdrive_http_json_req(gd, "PATCH", url, "{}", nullptr, nullptr, err, cap);
 }
 
-static bool gdrive_find_existing_in_parent(SvOAuthCloudConfig *gd, const char *name, const char *parent_id,
-                                           bool folder_only, char *out_id, size_t id_cap) {
-    char esc_name[512], q[1024], enc_q[2048], url[2560];
-    gdrive_escape_query_str(name, esc_name, sizeof(esc_name));
-    if (folder_only) {
-        snprintf(q, sizeof(q), "name='%s' and '%s' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
-                 esc_name, parent_id);
-    } else {
-        snprintf(q, sizeof(q), "name='%s' and '%s' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false",
-                 esc_name, parent_id);
-    }
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&orderBy=createdTime%%20asc&pageSize=1&fields=files(id)", enc_q);
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, nullptr, 0) || !j) {
-        if (j) cJSON_Delete(j);
-        return false;
-    }
-    bool found = false;
-    const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-    const cJSON *first = cJSON_GetArrayItem(files, 0);
-    const cJSON *fid = cJSON_GetObjectItemCaseSensitive(first, "id");
-    if (cJSON_IsString(fid) && fid->valuestring && fid->valuestring[0]) {
-        if (out_id && id_cap > 0) sv_strlcpy(out_id, fid->valuestring, id_cap);
-        found = true;
-    }
-    cJSON_Delete(j);
-    return found;
-}
-
-static void gdrive_merge_duplicate_folder(SvOAuthCloudConfig *gd, const char *keep_id, const char *dup_id) {
-    char q[256], enc_q[512], url[1024];
-    snprintf(q, sizeof(q), "'%s' in parents and trashed=false", dup_id);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=200&fields=files(id,name,mimeType)", enc_q);
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, nullptr, 0) || !j) {
-        if (j) cJSON_Delete(j);
-        return;
-    }
-    const cJSON *children = cJSON_GetObjectItemCaseSensitive(j, "files");
-    if (!cJSON_IsArray(children) || cJSON_GetArraySize(children) == 0) {
-        cJSON_Delete(j);
-        if (gdrive_delete_file_id(gd, dup_id, nullptr, 0) != SV_OK) {
-            gdrive_trash_if_empty(gd, dup_id);
-        }
-        return;
-    }
-
-    // Fetch keep_id children once so we avoid per-item lookup queries
-    snprintf(q, sizeof(q), "'%s' in parents and trashed=false", keep_id);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=200&fields=files(id,name,mimeType)", enc_q);
-    cJSON *kj = nullptr;
-    gdrive_http_json_req(gd, "GET", url, nullptr, &kj, nullptr, nullptr, 0);
-    const cJSON *kchildren = kj ? cJSON_GetObjectItemCaseSensitive(kj, "files") : nullptr;
-
-    const cJSON *ch = nullptr;
-    cJSON_ArrayForEach(ch, children) {
-        const cJSON *cid = cJSON_GetObjectItemCaseSensitive(ch, "id");
-        const cJSON *cname = cJSON_GetObjectItemCaseSensitive(ch, "name");
-        const cJSON *cmime = cJSON_GetObjectItemCaseSensitive(ch, "mimeType");
-        if (!cJSON_IsString(cid) || !cid->valuestring || !cJSON_IsString(cname) || !cname->valuestring) continue;
-        bool is_dir = cJSON_IsString(cmime) && cmime->valuestring &&
-                      strcmp(cmime->valuestring, "application/vnd.google-apps.folder") == 0;
-        char target_sub[128] = "";
-        bool match = false;
-        if (cJSON_IsArray(kchildren)) {
-            const cJSON *kc = nullptr;
-            cJSON_ArrayForEach(kc, kchildren) {
-                const cJSON *kcid = cJSON_GetObjectItemCaseSensitive(kc, "id");
-                const cJSON *kcname = cJSON_GetObjectItemCaseSensitive(kc, "name");
-                const cJSON *kcmime = cJSON_GetObjectItemCaseSensitive(kc, "mimeType");
-                if (!cJSON_IsString(kcid) || !kcid->valuestring || !cJSON_IsString(kcname) || !kcname->valuestring) continue;
-                bool kc_dir = cJSON_IsString(kcmime) && kcmime->valuestring &&
-                              strcmp(kcmime->valuestring, "application/vnd.google-apps.folder") == 0;
-                if (kc_dir == is_dir && sv_strcasecmp(kcname->valuestring, cname->valuestring) == 0) {
-                    sv_strlcpy(target_sub, kcid->valuestring, sizeof(target_sub));
-                    match = true;
-                    break;
-                }
+// The backup layout has two levels: games in the root, versions in a game.
+// Keep name collisions and items outside this layout in the original directory.
+static bool drive_collect_versions(SvOAuthCloudConfig *gd, const char *from, const char *to,
+                                   bool at_root, char *err, size_t cap) {
+    cJSON *src = drive_children(gd, from, err, cap);
+    cJSON *dst = src ? drive_children(gd, to, err, cap) : nullptr;
+    bool ok = src && dst;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, src) {
+        if (!ok) break;
+        const char *id = drive_text(item, "id"), *name = drive_text(item, "name");
+        if (drive_recovery(item) || drive_folder(item) != at_root || (!at_root && !has_archive_ext(name))) continue;
+        const cJSON *match = drive_first(dst, name, at_root, false);
+        if (!match) {
+            ok = drive_move(gd, id, from, to, err, cap);
+            if (ok) {
+                cJSON *copy = cJSON_Duplicate(item, true);
+                ok = copy && cJSON_AddItemToArray(dst, copy);
+                if (!ok) cJSON_Delete(copy);
             }
-        }
-        if (!kj && gdrive_find_existing_in_parent(gd, cname->valuestring, keep_id, is_dir, target_sub, sizeof(target_sub))) {
-            match = true;
-        }
-        if (match && is_dir) {
-            gdrive_merge_duplicate_folder(gd, target_sub, cid->valuestring);
-        } else if (match && !is_dir) {
-            gdrive_delete_file_id(gd, cid->valuestring, nullptr, 0);
-        } else {
-            gdrive_move_item(gd, cid->valuestring, keep_id, dup_id);
+        } else if (at_root) {
+            ok = drive_collect_versions(gd, id, drive_text(match, "id"), false, err, cap);
         }
     }
-    if (kj) cJSON_Delete(kj);
-    cJSON_Delete(j);
-    gdrive_trash_if_empty(gd, dup_id);
-}
-
-static bool gdrive_find_or_create_folder(SvOAuthCloudConfig *gd, const char *name, const char *parent_id,
-                                         bool create_if_missing, char *out_id, size_t id_cap,
-                                         char *err_buf, size_t err_cap) {
-    static SRWLOCK s_gdrive_dir_lock = SRWLOCK_INIT;
-    if (!gd || !name || !name[0] || !out_id || id_cap == 0) return false;
-    out_id[0] = '\0';
-
-    HANDLE hMtx = nullptr;
-    if (create_if_missing) {
-        AcquireSRWLockExclusive(&s_gdrive_dir_lock);
-        hMtx = CreateMutexA(nullptr, FALSE, "Local\\GameSaver.GDriveDir");
-        if (hMtx) WaitForSingleObject(hMtx, 30000);
-    }
-
-    bool ok = false;
-    const char *par = (parent_id && parent_id[0]) ? parent_id : "root";
-    bool is_default_root = strcmp(par, "root") == 0 &&
-                           (sv_strcasecmp(name, "game_saver") == 0 ||
-                            sv_strcasecmp(name, "GameSaver") == 0 ||
-                            sv_strcasecmp(name, "SaveVault") == 0);
-    char esc_name[512], q[1024], enc_q[2048], url[2560];
-    gdrive_escape_query_str(name, esc_name, sizeof(esc_name));
-    if (is_default_root) {
-        snprintf(q, sizeof(q),
-                 "(name='%s' or name='game_saver' or name='GameSaver' or name='SaveVault') "
-                 "and 'root' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
-                 esc_name);
-    } else {
-        snprintf(q, sizeof(q),
-                 "name='%s' and '%s' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false",
-                 esc_name, par);
-    }
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url),
-             "https://www.googleapis.com/drive/v3/files?q=%s&orderBy=createdTime%%20asc&pageSize=200&fields=files(id,name)",
-             enc_q);
-
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, err_buf, err_cap) || !j) {
-        if (j) cJSON_Delete(j);
-        goto unlock;
-    }
-
-    const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-    if (!cJSON_IsArray(files)) {
-        cJSON_Delete(j);
-        if (err_buf) sv_strlcpy(err_buf, "Google Drive 目录列表解析失败", err_cap);
-        goto unlock;
-    }
-
-    int n = cJSON_GetArraySize(files);
-    if (n >= 1) {
-        int keep_idx = 0;
-        for (int k = 0; k < n; ++k) {
-            const cJSON *it = cJSON_GetArrayItem(files, k);
-            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(it, "name");
-            if (cJSON_IsString(nm) && nm->valuestring && strcmp(nm->valuestring, name) == 0) {
-                keep_idx = k;
-                break;
-            }
-        }
-        const cJSON *keep_item = cJSON_GetArrayItem(files, keep_idx);
-        const cJSON *fid = cJSON_GetObjectItemCaseSensitive(keep_item, "id");
-        const cJSON *fname = cJSON_GetObjectItemCaseSensitive(keep_item, "name");
-        if (cJSON_IsString(fid) && fid->valuestring && fid->valuestring[0]) {
-            sv_strlcpy(out_id, fid->valuestring, id_cap);
-            ok = true;
-            if (n > 1 || (cJSON_IsString(fname) && fname->valuestring && strcmp(fname->valuestring, name) != 0)) {
-                if (!create_if_missing) {
-                    AcquireSRWLockExclusive(&s_gdrive_dir_lock);
-                    hMtx = CreateMutexA(nullptr, FALSE, "Local\\GameSaver.GDriveDir");
-                    if (hMtx) WaitForSingleObject(hMtx, 30000);
-                }
-                if (cJSON_IsString(fname) && fname->valuestring && strcmp(fname->valuestring, name) != 0) {
-                    cJSON *rn = cJSON_CreateObject();
-                    cJSON_AddStringToObject(rn, "name", name);
-                    char *rbody = cJSON_PrintUnformatted(rn);
-                    cJSON_Delete(rn);
-                    if (rbody) {
-                        char rurl[512];
-                        snprintf(rurl, sizeof(rurl), "https://www.googleapis.com/drive/v3/files/%s", out_id);
-                        gdrive_http_json_req(gd, "PATCH", rurl, rbody, nullptr, nullptr, nullptr, 0);
-                        free(rbody);
-                    }
-                }
-                for (int k = 0; k < n; ++k) {
-                    if (k == keep_idx) continue;
-                    const cJSON *dup = cJSON_GetArrayItem(files, k);
-                    const cJSON *did = cJSON_GetObjectItemCaseSensitive(dup, "id");
-                    if (cJSON_IsString(did) && did->valuestring && strcmp(did->valuestring, out_id) != 0) {
-                        gdrive_merge_duplicate_folder(gd, out_id, did->valuestring);
-                    }
-                }
-                if (!create_if_missing) {
-                    if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); hMtx = nullptr; }
-                    ReleaseSRWLockExclusive(&s_gdrive_dir_lock);
-                }
-            }
-        }
-        cJSON_Delete(j);
-        goto unlock;
-    }
-    cJSON_Delete(j);
-
-    if (!create_if_missing) goto unlock;
-
-    cJSON *meta = cJSON_CreateObject();
-    cJSON_AddStringToObject(meta, "name", name);
-    cJSON_AddStringToObject(meta, "mimeType", "application/vnd.google-apps.folder");
-    if (parent_id && parent_id[0]) {
-        cJSON *pars = cJSON_AddArrayToObject(meta, "parents");
-        cJSON_AddItemToArray(pars, cJSON_CreateString(parent_id));
-    }
-    char *body = cJSON_PrintUnformatted(meta);
-    cJSON_Delete(meta);
-    if (!body) goto unlock;
-
-    cJSON *cj = nullptr;
-    bool cok = gdrive_http_json_req(gd, "POST", "https://www.googleapis.com/drive/v3/files", body, &cj, nullptr, err_buf, err_cap);
-    free(body);
-    if (cok && cj) {
-        const cJSON *fid = cJSON_GetObjectItemCaseSensitive(cj, "id");
-        if (cJSON_IsString(fid) && fid->valuestring && fid->valuestring[0]) {
-            sv_strlcpy(out_id, fid->valuestring, id_cap);
-            ok = true;
-        }
-    }
-    if (cj) cJSON_Delete(cj);
-
-unlock:
-    if (create_if_missing) {
-        if (hMtx) { ReleaseMutex(hMtx); CloseHandle(hMtx); }
-        ReleaseSRWLockExclusive(&s_gdrive_dir_lock);
-    }
+    cJSON_Delete(src);
+    cJSON_Delete(dst);
     return ok;
 }
 
-static bool gdrive_resolve_remote_root(SvOAuthCloudConfig *gd, bool create_if_missing,
-                                       char *out_id, size_t id_cap, char *err_buf, size_t err_cap) {
-    char root_f[256];
-    normalize_remote_folder(gd, root_f, sizeof(root_f));
-    char cur_parent[128] = "";
-    char *p = root_f;
-    while (*p) {
-        while (*p == '/') ++p;
-        if (!*p) break;
-        char *slash = strchr(p, '/');
-        if (slash) *slash = '\0';
-        char next_id[128] = "";
-        if (!gdrive_find_or_create_folder(gd, p, cur_parent[0] ? cur_parent : nullptr,
-                                          create_if_missing, next_id, sizeof(next_id), err_buf, err_cap)) {
-            return false;
+typedef enum { DRIVE_PREFIX, DRIVE_ROOT, DRIVE_GAME } DriveFolderRole;
+
+static bool drive_resolve_locked(SvOAuthCloudConfig *gd, const char *name, const char *parent,
+                                 bool create, DriveFolderRole role, bool aliases, char *out, size_t cap,
+                                 char *err, size_t errcap) {
+    char esc[768], q[1536];
+    gdrive_escape_query_str(name, esc, sizeof(esc));
+    char names[1024];
+    if (aliases)
+        snprintf(names, sizeof(names), "(name='%s' or name='GameSaver' or name='game_saver' or name='SaveVault')", esc);
+    else
+        snprintf(names, sizeof(names), "name='%s'", esc);
+    snprintf(q, sizeof(q), "%s and '%s' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false", names, parent);
+    cJSON *folders = drive_list(gd, q, err, errcap);
+    if (!folders) return false;
+    const cJSON *keep = drive_first(folders, nullptr, true, false);
+    bool ok = false;
+    const char *key = aliases ? "game_saver" : name;
+    if (!keep) {
+        ok = gdrive_reserved_folder(gd, parent, key, false, aliases, create, out, cap, err, errcap);
+    } else {
+        const char *id = drive_text(keep, "id");
+        char history[128] = "";
+        ok = gdrive_remember_folder(parent, key, false, id, err, errcap);
+        const cJSON *dup;
+        cJSON_ArrayForEach(dup, folders) {
+            if (!ok) break;
+            const char *dup_id = drive_text(dup, "id");
+            if (role == DRIVE_PREFIX || drive_recovery(dup) || strcmp(dup_id, id) == 0) continue;
+            const char *history_parent = role == DRIVE_ROOT ? id : parent;
+            if (!history[0]) {
+                cJSON *siblings = drive_children(gd, history_parent, err, errcap);
+                if (!siblings) { ok = false; break; }
+                const cJSON *archive = drive_first(siblings, nullptr, true, true);
+                if (archive) {
+                    sv_strlcpy(history, drive_text(archive, "id"), sizeof(history));
+                    ok = gdrive_remember_folder(history_parent, "历史重复目录", true, history, err, errcap);
+                }
+                cJSON_Delete(siblings);
+                if (!ok) break;
+                if (!history[0] && !gdrive_create_reserved_folder(gd, history_parent, "历史重复目录",
+                                                                  true, history, sizeof(history), err, errcap)) {
+                    ok = false;
+                    break;
+                }
+            }
+            // A drive.file listing cannot establish that an apparently empty folder has no
+            // children visible to its owner. Reparent the intact folder instead of deleting it.
+            if (!drive_collect_versions(gd, dup_id, id, role == DRIVE_ROOT, err, errcap) ||
+                !drive_move(gd, dup_id, parent, history, err, errcap)) { ok = false; break; }
         }
-        sv_strlcpy(cur_parent, next_id, sizeof(cur_parent));
-        if (!slash) break;
-        p = slash + 1;
+        if (ok) sv_strlcpy(out, id, cap);
     }
-    if (!cur_parent[0]) return false;
-    sv_strlcpy(out_id, cur_parent, id_cap);
+    cJSON_Delete(folders);
+    return ok;
+}
+
+static bool drive_resolve(SvOAuthCloudConfig *gd, const char *name, const char *parent, bool create,
+                          DriveFolderRole role, bool aliases, char *out, size_t cap, char *err, size_t errcap) {
+    out[0] = 0;
+    HANDLE lock = CreateMutexW(nullptr, FALSE, L"Local\\GameSaver.GDriveDir");
+    DWORD result = lock ? WaitForSingleObject(lock, 30000) : WAIT_FAILED;
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) {
+        if (lock) CloseHandle(lock);
+        if (err) sv_strlcpy(err, "另一个同步任务正在整理云端目录，请稍后重试。", errcap);
+        return false;
+    }
+    bool ok = drive_resolve_locked(gd, name, parent, create, role, aliases, out, cap, err, errcap);
+    ReleaseMutex(lock);
+    CloseHandle(lock);
+    return ok;
+}
+
+static bool gdrive_find_or_create_folder(SvOAuthCloudConfig *gd, const char *name, const char *parent,
+                                         bool create, char *out, size_t cap, char *err, size_t errcap) {
+    return drive_resolve(gd, name, parent, create, DRIVE_GAME, false, out, cap, err, errcap);
+}
+
+static bool gdrive_resolve_remote_root(SvOAuthCloudConfig *gd, bool create, char *out, size_t cap, char *err, size_t errcap) {
+    char path[256], parent[128];
+    out[0] = 0;
+    // Some accounts (e.g. Google One storage backed by shared-drive style roots) return
+    // HTTP 404 for GET files/root, while search queries accept the literal 'root'
+    // parent reference. Always resolve through queries using the literal root.
+    sv_strlcpy(parent, "root", sizeof(parent));
+    normalize_remote_folder(gd, path, sizeof(path));
+    bool aliases = sv_strcasecmp(path, "game_saver") == 0 || sv_strcasecmp(path, "GameSaver") == 0 || sv_strcasecmp(path, "SaveVault") == 0;
+    for (char *p = path; *p;) {
+        char *next = strchr(p, '/');
+        if (next) *next++ = 0;
+        if (*p) {
+            char id[128];
+            if (!drive_resolve(gd, p, parent, create, next ? DRIVE_PREFIX : DRIVE_ROOT,
+                               aliases, id, sizeof(id), err, errcap)) return false;
+            sv_strlcpy(parent, id, sizeof(parent));
+        }
+        if (!next) break;
+        p = next;
+    }
+    sv_strlcpy(out, parent, cap);
     return true;
 }
 
-static SvStatus gdrive_list_folder_files(SvOAuthCloudConfig *gd, const char *game_fid,
-                                         SvStrList *out_names, SvStrList *out_ids,
-                                         char *err_buf, size_t err_cap) {
-    char q[512], enc_q[1024], url[1536];
-    snprintf(q, sizeof(q), "'%s' in parents and trashed=false", game_fid);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&orderBy=createdTime%%20asc&pageSize=200&fields=files(id,name)", enc_q);
+static const char *gdrive_item_parent(const cJSON *item) {
+    const cJSON *parents = cJSON_GetObjectItemCaseSensitive(item, "parents");
+    if (!cJSON_IsArray(parents) || cJSON_GetArraySize(parents) != 1) return nullptr;
+    return cJSON_GetStringValue(cJSON_GetArrayItem(parents, 0));
+}
 
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, err_buf, err_cap)) {
-        if (j) cJSON_Delete(j);
-        return SV_ERR_NET;
-    }
-    if (j) {
-        const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-        const cJSON *el = nullptr;
-        cJSON_ArrayForEach(el, files) {
-            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(el, "name");
-            const cJSON *fid = cJSON_GetObjectItemCaseSensitive(el, "id");
-            if (cJSON_IsString(nm) && cJSON_IsString(fid) && nm->valuestring && fid->valuestring) {
-                if (has_archive_ext(nm->valuestring)) {
-                    if (sv_strlist_contains_ci(out_names, nm->valuestring)) {
-                        gdrive_delete_file_id(gd, fid->valuestring, nullptr, 0);
-                        continue;
-                    }
-                    sv_strlist_push(out_names, nm->valuestring);
-                    sv_strlist_push(out_ids, fid->valuestring);
-                }
-            }
+static SvStatus gdrive_collect_archive_files(const cJSON *files, const char *folder,
+                                               SvStrList *names, SvStrList *ids, SvStrList *sizes) {
+    const cJSON *item;
+    cJSON_ArrayForEach(item, files) {
+        if (folder) {
+            const char *parent = gdrive_item_parent(item);
+            if (!parent || strcmp(parent, folder) != 0) continue;
         }
-        cJSON_Delete(j);
+        const char *name = drive_text(item, "name");
+        if (drive_folder(item) || !has_archive_ext(name) || sv_strlist_contains_ci(names, name)) continue;
+        char size_text[32];
+        snprintf(size_text, sizeof(size_text), "%llu", (unsigned long long)drive_size(item));
+        if (!sv_strlist_push(names, name) || !sv_strlist_push(ids, drive_text(item, "id")) ||
+            (sizes && !sv_strlist_push(sizes, size_text))) return SV_ERR_IO;
     }
     return SV_OK;
 }
 
-static bool gdrive_load_root_subdirs(SvOAuthCloudConfig *gd, const char *root_id,
-                                     SvStrList *out_names, SvStrList *out_ids,
-                                     char *err_buf, size_t err_cap) {
-    sv_strlist_init(out_names);
-    sv_strlist_init(out_ids);
-    if (!root_id || !root_id[0]) return true;
+static SvStatus gdrive_list_folder_files(SvOAuthCloudConfig *gd, const char *folder,
+                                         SvStrList *names, SvStrList *ids, SvStrList *sizes,
+                                         char *err, size_t cap) {
+    cJSON *files = drive_children(gd, folder, err, cap);
+    if (!files) return SV_ERR_NET;
+    SvStatus status = gdrive_collect_archive_files(files, nullptr, names, ids, sizes);
+    cJSON_Delete(files);
+    return status;
+}
 
-    char q[512], enc_q[1024], url[1536];
-    snprintf(q, sizeof(q), "'%s' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false", root_id);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&orderBy=createdTime%%20asc&pageSize=200&fields=files(id,name)", enc_q);
+// The ordinary files.list q filter can query several already-resolved game
+// folders together. Keep canonical parent IDs and verify every page before
+// allowing the sync planner to treat a remote version as absent.
+static cJSON *gdrive_load_archive_inventory(SvOAuthCloudConfig *gd, const SvStrList *folders,
+                                             char *err, size_t cap) {
+    cJSON *inventory = cJSON_CreateArray();
+    if (!inventory) goto failed;
+    for (size_t begin = 0; begin < folders->count;) {
+        static const char suffix[] = ") and mimeType != 'application/vnd.google-apps.folder'";
+        char query[1180] = "trashed=false and (";
+        size_t used = strlen(query);
+        size_t end = begin;
+        for (; end < folders->count && end - begin < 12; ++end) {
+            const char *id = folders->items[end];
+            char escaped[260], clause[300];
+            if (!id[0] || strlen(id) >= 128) goto failed;
+            gdrive_escape_query_str(id, escaped, sizeof(escaped));
+            int length = snprintf(clause, sizeof(clause), "%s'%s' in parents",
+                                  end == begin ? "" : " or ", escaped);
+            if (length <= 0 || (size_t)length >= sizeof(clause)) goto failed;
+            if (used + (size_t)length + sizeof(suffix) > sizeof(query)) break;
+            memcpy(query + used, clause, (size_t)length);
+            used += (size_t)length;
+        }
+        if (end == begin) goto failed;
+        memcpy(query + used, suffix, sizeof(suffix));
 
-    cJSON *j = nullptr;
-    if (!gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, err_buf, err_cap) || !j) {
-        if (j) cJSON_Delete(j);
-        return false;
-    }
-    const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-    const cJSON *el = nullptr;
-    cJSON_ArrayForEach(el, files) {
-        const cJSON *nm = cJSON_GetObjectItemCaseSensitive(el, "name");
-        const cJSON *fid = cJSON_GetObjectItemCaseSensitive(el, "id");
-        if (!cJSON_IsString(nm) || !cJSON_IsString(fid) || !nm->valuestring || !fid->valuestring) continue;
-        bool merged = false;
-        for (size_t i = 0; i < out_names->count; ++i) {
-            if (sv_strcasecmp(out_names->items[i], nm->valuestring) == 0) {
-                gdrive_merge_duplicate_folder(gd, out_ids->items[i], fid->valuestring);
-                merged = true;
+        cJSON *files = drive_list(gd, query, err, cap);
+        if (!files) goto failed;
+        bool complete = true;
+        while (files->child) {
+            cJSON *item = cJSON_DetachItemViaPointer(files, files->child);
+            const char *parent = gdrive_item_parent(item);
+            size_t folder_index = begin;
+            while (parent && folder_index < end && strcmp(folders->items[folder_index], parent) != 0) ++folder_index;
+            if (!parent || folder_index == end || !cJSON_AddItemToArray(inventory, item)) {
+                cJSON_Delete(item);
+                complete = false;
                 break;
             }
         }
-        if (!merged) {
-            sv_strlist_push(out_names, nm->valuestring);
-            sv_strlist_push(out_ids, fid->valuestring);
-        }
+        cJSON_Delete(files);
+        if (!complete) goto failed;
+        begin = end;
     }
-    cJSON_Delete(j);
-    return true;
+    return inventory;
+
+failed:
+    cJSON_Delete(inventory);
+    if (err && cap && !err[0]) sv_strlcpy(err, "Google Drive 批量目录结果不完整，已停止本次同步。", cap);
+    return nullptr;
 }
 
+static bool gdrive_load_root_subdirs(SvOAuthCloudConfig *gd, const char *root,
+                                     SvStrList *names, SvStrList *ids, char *err, size_t cap) {
+    sv_strlist_init(names);
+    sv_strlist_init(ids);
+    if (!root || !*root) return true;
+    cJSON *folders = drive_children(gd, root, err, cap);
+    if (!folders) return false;
+    bool ok = true;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, folders) {
+        const char *name = drive_text(item, "name");
+        if (!drive_folder(item) || drive_recovery(item) || sv_strlist_contains_ci(names, name)) continue;
+        const char *id = drive_text(item, "id");
+        char merged[128];
+        const cJSON *other;
+        cJSON_ArrayForEach(other, folders) {
+            if (other != item && drive_folder(other) && !drive_recovery(other) && strcmp(drive_text(other, "name"), name) == 0) {
+                ok = gdrive_find_or_create_folder(gd, name, root, false, merged, sizeof(merged), err, cap);
+                id = merged;
+                break;
+            }
+        }
+        if (!ok || !sv_strlist_push(names, name) || !sv_strlist_push(ids, id)) { ok = false; break; }
+    }
+    cJSON_Delete(folders);
+    return ok;
+}
+
+
 static SvStatus gdrive_list_game_files_with_root(SvOAuthCloudConfig *gd, const char *cached_root_id,
-                                                 const char *game_id, SvStrList *out_names, SvStrList *out_ids,
+                                                 const char *game_id, char *game_fid, size_t game_cap,
+                                                 SvStrList *out_names, SvStrList *out_ids, SvStrList *out_sizes,
                                                  char *err_buf, size_t err_cap) {
     sv_strlist_init(out_names);
     sv_strlist_init(out_ids);
+    if (out_sizes) sv_strlist_init(out_sizes);
     SvStatus st = gdrive_ensure_valid_token(gd, err_buf, err_cap);
     if (st != SV_OK) return st;
 
-    char root_id[128] = "", game_fid[128] = "";
+    char root_id[128] = "";
     if (cached_root_id && cached_root_id[0]) {
         sv_strlcpy(root_id, cached_root_id, sizeof(root_id));
     } else if (!gdrive_resolve_remote_root(gd, false, root_id, sizeof(root_id), err_buf, err_cap)) {
         return (err_buf && err_buf[0]) ? SV_ERR_NET : SV_OK;
     }
-    if (!gdrive_find_or_create_folder(gd, game_id, root_id, false, game_fid, sizeof(game_fid), err_buf, err_cap)) {
+    if (!gdrive_find_or_create_folder(gd, game_id, root_id, false, game_fid, game_cap, err_buf, err_cap)) {
         return (err_buf && err_buf[0]) ? SV_ERR_NET : SV_OK;
     }
-    return gdrive_list_folder_files(gd, game_fid, out_names, out_ids, err_buf, err_cap);
+    return gdrive_list_folder_files(gd, game_fid, out_names, out_ids, out_sizes, err_buf, err_cap);
 }
 
-static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *cached_root_id,
-                                        const char *game_id, const char *filename,
-                                        const char *local_file, char *err_buf, size_t err_cap) {
+// skip_existing_check: the caller already listed this remote folder during the current
+// sync, so the extra per-file "name = 'x'" query (one Drive query, i.e. ~4 s of the
+// shared per-minute quota, per uploaded version) can be skipped.
+static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game_fid, const char *filename,
+                                        const char *local_file, bool skip_existing_check,
+                                        char *err_buf, size_t err_cap) {
     SvStatus st = gdrive_ensure_valid_token(gd, err_buf, err_cap);
     if (st != SV_OK) return st;
 
-    char root_id[128] = "", game_fid[128] = "";
-    if (cached_root_id && cached_root_id[0]) {
-        sv_strlcpy(root_id, cached_root_id, sizeof(root_id));
-    } else if (!gdrive_resolve_remote_root(gd, true, root_id, sizeof(root_id), err_buf, err_cap)) {
-        if (err_buf && !err_buf[0]) sv_strlcpy(err_buf, "Failed to create Google Drive root folder.", err_cap);
-        return SV_ERR_NET;
-    }
-    if (!gdrive_find_or_create_folder(gd, game_id, root_id, true, game_fid, sizeof(game_fid), err_buf, err_cap)) {
-        if (err_buf && !err_buf[0]) sv_strlcpy(err_buf, "Failed to create Google Drive game folder.", err_cap);
-        return SV_ERR_NET;
-    }
-
-    if (gdrive_find_existing_in_parent(gd, filename, game_fid, false, nullptr, 0)) {
-        return SV_ERR_CONFLICT;
+    if (!skip_existing_check) {
+        char escaped_name[768], query[1280];
+        gdrive_escape_query_str(filename, escaped_name, sizeof(escaped_name));
+        snprintf(query, sizeof(query), "name='%s' and '%s' in parents and trashed=false",
+                 escaped_name, game_fid);
+        cJSON *existing = drive_list(gd, query, err_buf, err_cap);
+        if (!existing) return SV_ERR_NET;
+        bool already_uploaded = drive_first(existing, filename, false, false) != nullptr;
+        cJSON_Delete(existing);
+        if (already_uploaded) return SV_ERR_CONFLICT;
     }
 
-    char *data = nullptr;
-    size_t len = 0;
-    if (!sv_read_entire_file(local_file, &data, &len)) return SV_ERR_IO;
+    wchar_t *wfp = sv_utf8_to_wide(local_file);
+    HANDLE hFile = wfp ? CreateFileW(wfp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                     OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)
+                       : INVALID_HANDLE_VALUE;
+    free(wfp);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (err_buf) snprintf(err_buf, err_cap, "打开本地归档失败 (%lu)", GetLastError());
+        return SV_ERR_IO;
+    }
+    LARGE_INTEGER fli = {0};
+    if (!GetFileSizeEx(hFile, &fli) || fli.QuadPart < 0) {
+        CloseHandle(hFile);
+        if (err_buf) sv_strlcpy(err_buf, "无法读取归档文件大小", err_cap);
+        return SV_ERR_IO;
+    }
+    uint64_t len = (uint64_t)fli.QuadPart;
 
-    // Multipart upload (works cleanly up to 5MB+; simple single request for saves)
-    const char *boundary = "===GameSaverMultipartBoundary===";
     cJSON *meta = cJSON_CreateObject();
     cJSON_AddStringToObject(meta, "name", filename);
     cJSON *pars = cJSON_AddArrayToObject(meta, "parents");
     cJSON_AddItemToArray(pars, cJSON_CreateString(game_fid));
     char *meta_str = cJSON_PrintUnformatted(meta);
     cJSON_Delete(meta);
+    if (!meta_str) {
+        CloseHandle(hFile);
+        if (err_buf) sv_strlcpy(err_buf, "序列化元数据失败", err_cap);
+        return SV_ERR_IO;
+    }
 
-    char head_part[1024], tail_part[128];
-    int hlen = snprintf(head_part, sizeof(head_part),
-                        "--%s\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n%s\r\n"
-                        "--%s\r\nContent-Type: application/octet-stream\r\n\r\n",
-                        boundary, meta_str, boundary);
-    free(meta_str);
-    int tlen = snprintf(tail_part, sizeof(tail_part), "\r\n--%s--\r\n", boundary);
+    if (len <= 4ULL * 1024ULL * 1024ULL) {
+        char *data = len > 0 ? (char *)malloc((size_t)len) : (char *)malloc(1);
+        if (!data) {
+            free(meta_str);
+            CloseHandle(hFile);
+            if (err_buf) sv_strlcpy(err_buf, "内存不足，无法读取小文件", err_cap);
+            return SV_ERR_IO;
+        }
+        DWORD rd = 0;
+        if (len > 0 && (!ReadFile(hFile, data, (DWORD)len, &rd, nullptr) || rd != (DWORD)len)) {
+            free(data);
+            free(meta_str);
+            CloseHandle(hFile);
+            if (err_buf) snprintf(err_buf, err_cap, "读取本地归档失败 (%lu)", GetLastError());
+            return SV_ERR_IO;
+        }
+        CloseHandle(hFile);
 
-    size_t total_len = (size_t)hlen + len + (size_t)tlen;
-    uint8_t *payload = (uint8_t *)malloc(total_len);
-    if (!payload) { free(data); return SV_ERR_IO; }
-    memcpy(payload, head_part, (size_t)hlen);
-    memcpy(payload + hlen, data, len);
-    memcpy(payload + hlen + len, tail_part, (size_t)tlen);
-    free(data);
+        const char *boundary = "===GameSaverMultipartBoundary===";
+        char head_part[1024], tail_part[128];
+        int hlen = snprintf(head_part, sizeof(head_part),
+                            "--%s\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n%s\r\n"
+                            "--%s\r\nContent-Type: application/octet-stream\r\n\r\n",
+                            boundary, meta_str, boundary);
+        free(meta_str);
+        int tlen = snprintf(tail_part, sizeof(tail_part), "\r\n--%s--\r\n", boundary);
 
-    bool refreshed = false;
-    int sc = 0;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        char auth[2200], ctype[128];
-        snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
-        snprintf(ctype, sizeof(ctype), "multipart/related; boundary=%s", boundary);
-        SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", ctype}};
-        SvHttpResponse resp;
-        bool ok = sv_http_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
-                                  hdrs, 2, payload, total_len, &resp);
-        sc = resp.status_code;
-        if (!ok) {
-            if (err_buf) sv_strlcpy(err_buf, resp.error_msg[0] ? resp.error_msg : "Google Drive upload failed", err_cap);
+        size_t total_len = (size_t)hlen + (size_t)len + (size_t)tlen;
+        uint8_t *payload = (uint8_t *)malloc(total_len);
+        if (!payload) {
+            free(data);
+            if (err_buf) sv_strlcpy(err_buf, "内存不足，无法封装上传报文", err_cap);
+            return SV_ERR_IO;
+        }
+        memcpy(payload, head_part, (size_t)hlen);
+        if (len > 0) memcpy(payload + hlen, data, (size_t)len);
+        memcpy(payload + hlen + (size_t)len, tail_part, (size_t)tlen);
+        free(data);
+
+        bool refreshed = false;
+        for (;;) {
+            char auth[2200], ctype[128];
+            snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
+            snprintf(ctype, sizeof(ctype), "multipart/related; boundary=%s", boundary);
+            SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", ctype}};
+            SvHttpResponse resp;
+            bool ok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
+                                      hdrs, 2, payload, total_len, &resp);
+            int sc = resp.status_code;
+            if (!ok) {
+                if (err_buf) sv_strlcpy(err_buf, resp.error_msg[0] ? resp.error_msg : "Google Drive upload failed", err_cap);
+                sv_http_response_free(&resp);
+                free(payload);
+                return SV_ERR_NET;
+            }
+            if (sc == 401 && !refreshed && gd->refresh_token[0]) {
+                refreshed = true;
+                sv_http_response_free(&resp);
+                if (sv_gdrive_refresh(gd, err_buf, err_cap) == SV_OK) continue;
+                free(payload);
+                return SV_ERR_AUTH;
+            }
+            if (sc >= 200 && sc < 300) {
+                sv_http_response_free(&resp);
+                free(payload);
+                return SV_OK;
+            }
+            gdrive_response_error(&resp, "上传", err_buf, err_cap);
             sv_http_response_free(&resp);
-            if (attempt < 2) { Sleep(500); continue; }
             free(payload);
+            return sc == 401 ? SV_ERR_AUTH : SV_ERR_NET;
+        }
+        free(payload);
+        return SV_ERR_NET;
+    }
+
+    // Large file (>4MB): Google Drive Resumable Upload (8 MiB chunk streaming)
+    char upload_url[2048] = "";
+    bool refreshed = false;
+    char total_hdr[32];
+    snprintf(total_hdr, sizeof(total_hdr), "%llu", (unsigned long long)len);
+    for (;;) {
+        char auth[2200];
+        snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
+        SvHttpHeader shdrs[4] = {
+            {"Authorization", auth},
+            {"Content-Type", "application/json; charset=UTF-8"},
+            {"X-Upload-Content-Type", "application/octet-stream"},
+            {"X-Upload-Content-Length", total_hdr}
+        };
+        SvHttpResponse sresp;
+        bool sok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true",
+                                   shdrs, 4, meta_str, strlen(meta_str), &sresp);
+        int sc = sresp.status_code;
+        if (!sok) {
+            if (err_buf) sv_strlcpy(err_buf, sresp.error_msg[0] ? sresp.error_msg : "Google Drive resumable init failed", err_cap);
+            sv_http_response_free(&sresp);
+            free(meta_str);
+            CloseHandle(hFile);
             return SV_ERR_NET;
         }
         if (sc == 401 && !refreshed && gd->refresh_token[0]) {
             refreshed = true;
-            sv_http_response_free(&resp);
+            sv_http_response_free(&sresp);
             if (sv_gdrive_refresh(gd, err_buf, err_cap) == SV_OK) continue;
-            free(payload);
+            free(meta_str);
+            CloseHandle(hFile);
             return SV_ERR_AUTH;
         }
-        bool rate_limited = sc == 429 ||
-                            (sc == 403 && resp.body &&
-                             (sv_strcasestr(resp.body, "Quota exceeded") ||
-                              sv_strcasestr(resp.body, "rateLimitExceeded") ||
-                              sv_strcasestr(resp.body, "userRateLimitExceeded")));
-        if (rate_limited && attempt < 4) {
-            sv_http_response_free(&resp);
-            Sleep((DWORD)(2000 * (attempt + 1) + (GetCurrentThreadId() % 700)));
-            continue;
+        if (sc >= 200 && sc < 300 && sresp.location[0]) {
+            sv_strlcpy(upload_url, sresp.location, sizeof(upload_url));
+            sv_http_response_free(&sresp);
+            break;
         }
-        if (sc >= 200 && sc < 300) {
-            sv_http_response_free(&resp);
-            free(payload);
-            return SV_OK;
-        }
-        if (err_buf) {
-            char detail[160] = "";
-            if (resp.body && resp.body[0]) {
-                cJSON *ej = cJSON_Parse(resp.body);
-                if (ej) {
-                    const cJSON *er = cJSON_GetObjectItemCaseSensitive(ej, "error");
-                    const cJSON *em = cJSON_GetObjectItemCaseSensitive(er, "message");
-                    if (cJSON_IsString(em) && em->valuestring) sv_strlcpy(detail, em->valuestring, sizeof(detail));
-                    cJSON_Delete(ej);
-                }
-            }
-            if (detail[0]) snprintf(err_buf, err_cap, "Google Drive upload HTTP %d: %s", sc, detail);
-            else snprintf(err_buf, err_cap, "Google Drive upload HTTP %d", sc);
-        }
-        sv_http_response_free(&resp);
-        free(payload);
-        return (sc == 401 || sc == 403) ? SV_ERR_AUTH : SV_ERR_NET;
+        gdrive_response_error(&sresp, "创建上传会话", err_buf, err_cap);
+        sv_http_response_free(&sresp);
+        free(meta_str);
+        CloseHandle(hFile);
+        return sc == 401 ? SV_ERR_AUTH : SV_ERR_NET;
     }
-    free(payload);
-    return SV_ERR_NET;
+    free(meta_str);
+    if (!upload_url[0]) {
+        CloseHandle(hFile);
+        if (err_buf && !err_buf[0]) sv_strlcpy(err_buf, "Google Drive upload session URL missing", err_cap);
+        return SV_ERR_NET;
+    }
+
+    // 64 MiB chunks (still a multiple of the 256 KiB the Drive API requires). The
+    // built-in consumer OAuth project shares an effective quota of roughly 15 queries
+    // per minute, so request COUNT -- not bandwidth -- decides sync time: an 897 MB
+    // archive costs 113 quota units at 8 MiB versus 15 at 64 MiB.
+    const size_t chunk_sz = 64 * 1024 * 1024;
+    size_t chunk_alloc = (len < (uint64_t)chunk_sz) ? (size_t)len : chunk_sz;
+    if (chunk_alloc == 0) chunk_alloc = 1;
+    uint8_t *chunk_buf = (uint8_t *)malloc(chunk_alloc);
+    if (!chunk_buf) {
+        CloseHandle(hFile);
+        if (err_buf) sv_strlcpy(err_buf, "无法分配 Drive 分片上传缓冲区", err_cap);
+        return SV_ERR_IO;
+    }
+
+    uint64_t off = 0;
+    while (off < len) {
+        size_t take = ((len - off) > (uint64_t)chunk_sz) ? chunk_sz : (size_t)(len - off);
+        DWORD rd = 0;
+        if (!ReadFile(hFile, chunk_buf, (DWORD)take, &rd, nullptr) || rd != (DWORD)take) {
+            free(chunk_buf);
+            CloseHandle(hFile);
+            if (err_buf) snprintf(err_buf, err_cap, "读取分片数据失败 (%lu)", GetLastError());
+            return SV_ERR_IO;
+        }
+        char crange[128];
+        snprintf(crange, sizeof(crange), "bytes %llu-%llu/%llu",
+                 (unsigned long long)off, (unsigned long long)(off + take - 1), (unsigned long long)len);
+        SvHttpHeader chdrs[2] = {{"Content-Range", crange}, {"Content-Type", "application/octet-stream"}};
+
+        bool chunk_ok = false;
+        int sc = 0;
+        for (int ct = 0; ct < 4; ++ct) {
+            SvHttpResponse cresp;
+            // 10 min send / 5 min receive: a 64 MiB chunk on a slow uplink legitimately
+            // needs minutes, and the default 30 s send timeout would abort it.
+            bool ok = gdrive_request_to("PUT", upload_url, chdrs, 2, chunk_buf, take, 600000, 300000, &cresp);
+            sc = cresp.status_code;
+            if (ok && (sc == 308 || sc == 200 || sc == 201)) {
+                sv_http_response_free(&cresp);
+                chunk_ok = true;
+                break;
+            }
+            gdrive_response_error(&cresp, "上传分片", err_buf, err_cap);
+            bool quota = !ok || gdrive_quota_response(sc, cresp.body);
+            sv_http_response_free(&cresp);
+            if (ct < 3 && (quota || sc >= 500)) {
+                Sleep((DWORD)(1500 * (ct + 1)));
+                continue;
+            }
+            break;
+        }
+        if (!chunk_ok) {
+            free(chunk_buf);
+            CloseHandle(hFile);
+            return sc == 401 ? SV_ERR_AUTH : SV_ERR_NET;
+        }
+        off += (uint64_t)take;
+    }
+    free(chunk_buf);
+    CloseHandle(hFile);
+    return SV_OK;
 }
 
 static SvStatus gdrive_download_file(SvOAuthCloudConfig *gd, const char *file_id, const char *local_file, char *err_buf, size_t err_cap) {
     SvStatus st = gdrive_ensure_valid_token(gd, err_buf, err_cap);
     if (st != SV_OK) return st;
-    char auth[2200], url[512];
-    snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s?alt=media", file_id);
-    SvHttpHeader hdrs[1] = {{"Authorization", auth}};
-    int sc = 0;
-    return sv_http_download_to_file(url, hdrs, 1, local_file, &sc, err_buf, err_cap) ? SV_OK : SV_ERR_NET;
+    char url[512];
+    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true", file_id);
+    ULONGLONG start = GetTickCount64();
+    bool refreshed = false;
+    for (unsigned attempt = 0;;) {
+        if (!gdrive_wait_for_budget(err_buf, err_cap, start + 600000)) return SV_ERR_NET;
+        char auth[2200], detail[512] = "";
+        snprintf(auth, sizeof(auth), "Bearer %s", gd->access_token);
+        SvHttpHeader hdrs[] = {{"Authorization", auth}};
+        int sc = 0;
+        DWORD retry_after = 0;
+        if (sv_http_download_to_file_ex(url, hdrs, 1, local_file, &sc, detail, sizeof(detail), &retry_after))
+            return SV_OK;
+        if (sc == 401 && !refreshed && gd->refresh_token[0]) {
+            refreshed = true;
+            if (sv_gdrive_refresh(gd, err_buf, err_cap) == SV_OK) continue;
+            return SV_ERR_AUTH;
+        }
+        if (gdrive_quota_response(sc, detail)) {
+            if (gdrive_retry_quota(attempt++, start, detail, retry_after, sc, err_buf, err_cap) ||
+                GetTickCount64() < start + 600000) continue;
+        } else if (err_buf && err_cap) {
+            sv_strlcpy(err_buf, detail, err_cap);
+        }
+        return sc == 401 ? SV_ERR_AUTH : SV_ERR_NET;
+    }
 }
 
 static SvStatus webdav_list_subdirs(const SvWebDavConfig *wd, SvStrList *out_dirs) {
@@ -2178,37 +2565,6 @@ static SvStatus webdav_list_subdirs(const SvWebDavConfig *wd, SvStrList *out_dir
     return SV_OK;
 }
 
-static void onedrive_list_subdirs(SvOAuthCloudConfig *od, SvStrList *out_dirs) {
-    sv_strlist_init(out_dirs);
-    if (od->use_local_sync) {
-        char root[SV_MAX_PATH];
-        local_cloud_root(od, root, sizeof(root));
-        local_cloud_list_subdirs(root, out_dirs);
-        return;
-    }
-    if (onedrive_ensure_valid_token(od, nullptr, 0) != SV_OK) return;
-    char auth[2200], url[1024], root_f[256];
-    snprintf(auth, sizeof(auth), "Bearer %s", od->access_token);
-    normalize_remote_folder(od, root_f, sizeof(root_f));
-    snprintf(url, sizeof(url), "https://graph.microsoft.com/v1.0/me/drive/root:/%s:/children?$select=name,folder", root_f);
-    SvHttpHeader hdrs[1] = {{"Authorization", auth}};
-    SvHttpResponse resp;
-    if (sv_http_request("GET", url, hdrs, 1, nullptr, 0, &resp) && resp.status_code >= 200 && resp.status_code < 300 && resp.body) {
-        cJSON *j = cJSON_Parse(resp.body);
-        if (j) {
-            const cJSON *vals = cJSON_GetObjectItemCaseSensitive(j, "value");
-            const cJSON *el = nullptr;
-            cJSON_ArrayForEach(el, vals) {
-                if (!cJSON_GetObjectItemCaseSensitive(el, "folder")) continue;
-                const cJSON *nm = cJSON_GetObjectItemCaseSensitive(el, "name");
-                if (cJSON_IsString(nm) && nm->valuestring) sv_strlist_push_unique_ci(out_dirs, nm->valuestring);
-            }
-            cJSON_Delete(j);
-        }
-    }
-    sv_http_response_free(&resp);
-}
-
 static void gdrive_list_subdirs_with_root(SvOAuthCloudConfig *gd, const char *cached_root_id, SvStrList *out_dirs) {
     sv_strlist_init(out_dirs);
     if (gd->use_local_sync) {
@@ -2225,20 +2581,9 @@ static void gdrive_list_subdirs_with_root(SvOAuthCloudConfig *gd, const char *ca
         return;
     }
 
-    char q[512], enc_q[1024], url[1536];
-    snprintf(q, sizeof(q), "'%s' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false", root_id);
-    sv_url_encode(q, enc_q, sizeof(enc_q));
-    snprintf(url, sizeof(url), "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=200&fields=files(name)", enc_q);
-    cJSON *j = nullptr;
-    if (gdrive_http_json_req(gd, "GET", url, nullptr, &j, nullptr, nullptr, 0) && j) {
-        const cJSON *files = cJSON_GetObjectItemCaseSensitive(j, "files");
-        const cJSON *el = nullptr;
-        cJSON_ArrayForEach(el, files) {
-            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(el, "name");
-            if (cJSON_IsString(nm) && nm->valuestring) sv_strlist_push_unique_ci(out_dirs, nm->valuestring);
-        }
-    }
-    if (j) cJSON_Delete(j);
+    SvStrList ids = {0};
+    gdrive_load_root_subdirs(gd, root_id, out_dirs, &ids, nullptr, 0);
+    sv_strlist_free(&ids);
 }
 
 // ======================================================================
@@ -2254,7 +2599,7 @@ static const char *provider_display_name(SvCloudProvider p) {
 }
 
 static int clamp_conc(int v) {
-    return (v < 1) ? 1 : (v > 16 ? 16 : v);
+    return (v < 1) ? 1 : (v > 32 ? 32 : v);
 }
 
 static bool is_provider_enabled(const SvConfig *cfg, SvCloudProvider p) {
@@ -2311,6 +2656,13 @@ typedef struct CloudUploadTask {
     int game_prog_idx;
     char game_id[SV_MAX_ID];
     const SvBackupVersion *ver;
+    char gdrive_folder_id[128];
+    // Set when the remote already holds a same-named copy whose size no longer matches
+    // the local archive: delete it before uploading instead of skipping the version.
+    char replace_id[128];
+    // The scan already listed this remote folder during the current sync, so the
+    // per-file existence query inside the upload helper is redundant.
+    bool skip_existing_check;
 } CloudUploadTask;
 
 typedef struct CloudDownloadTask {
@@ -2336,6 +2688,9 @@ typedef struct GameProgressEntry {
     int done_ops;
 } GameProgressEntry;
 
+// Upper bound for the re-usable version-ZIP cache under SyncTemp\PackCache.
+static const uint64_t k_pack_cache_max_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+
 typedef struct CloudPoolCtx {
     SvConfig *cfg;
     const char *tmp_dir;
@@ -2348,6 +2703,7 @@ typedef struct CloudPoolCtx {
     SvStrList gdrive_sub_names;
     SvStrList gdrive_sub_ids;
     bool gdrive_subs_loaded;
+    cJSON *gdrive_archive_inventory;
     GameProgressEntry *gitems;
     size_t gitem_count;
     size_t gitem_cap;
@@ -2437,7 +2793,7 @@ static void record_slot_error(CloudPoolCtx *ctx, int slot_idx, SvStatus st, cons
     ReleaseSRWLockExclusive(&ctx->stat_lock);
 }
 
-static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id, const SvBackupVersion *ver) {
+static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id, const SvBackupVersion *ver, const char *gdrive_folder_id, const char *replace_id, bool skip_existing_check) {
     if (ctx->up_count == ctx->up_cap) {
         size_t ncap = ctx->up_cap ? ctx->up_cap * 2 : 32;
         CloudUploadTask *nb = (CloudUploadTask *)realloc(ctx->up_tasks, ncap * sizeof(CloudUploadTask));
@@ -2451,6 +2807,9 @@ static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_i
     t->game_prog_idx = game_prog_idx;
     sv_strlcpy(t->game_id, game_id, sizeof(t->game_id));
     t->ver = ver;
+    sv_strlcpy(t->gdrive_folder_id, gdrive_folder_id, sizeof(t->gdrive_folder_id));
+    if (replace_id && replace_id[0]) sv_strlcpy(t->replace_id, replace_id, sizeof(t->replace_id));
+    t->skip_existing_check = skip_existing_check;
     if (game_prog_idx >= 0 && (size_t)game_prog_idx < ctx->gitem_count) {
         ctx->gitems[game_prog_idx].total_ops += 1;
     }
@@ -2500,17 +2859,24 @@ static bool enqueue_delete_task(CloudPoolCtx *ctx, int slot_idx, const char *gam
 
 static DWORD WINAPI cloud_upload_worker(LPVOID param) {
     CloudPoolCtx *ctx = (CloudPoolCtx *)param;
-    DWORD pid = GetCurrentProcessId();
-    DWORD tid = GetCurrentThreadId();
     for (;;) {
         LONG idx = InterlockedIncrement(&ctx->next_up) - 1;
         if (idx < 0 || (size_t)idx >= ctx->up_count) break;
         const CloudUploadTask *t = &ctx->up_tasks[idx];
         SvCloudProvider p = ctx->slots[t->slot_idx].provider;
 
+        // Fast-fail remaining uploads on a provider whose storage quota is already full (e.g. OneDrive HTTP 507)
+        AcquireSRWLockShared(&ctx->stat_lock);
+        bool slot_quota_full = (ctx->slots[t->slot_idx].st == SV_ERR_QUOTA);
+        ReleaseSRWLockShared(&ctx->stat_lock);
+        if (slot_quota_full) {
+            mark_game_op_done(ctx, SV_PROG_CLOUD_UPLOAD, t->game_prog_idx, p);
+            continue;
+        }
+
         emit_cloud_progress(ctx, SV_PROG_CLOUD_UPLOAD, t->game_prog_idx, p);
 
-        char zip_name[64], uniq_name[256], local_zip[SV_MAX_PATH], rel_path[512], terr[256] = "";
+        char zip_name[64], local_zip[SV_MAX_PATH], rel_path[512], terr[256] = "";
         HANDLE permit = sv_acquire_work_slot("Upload", ctx->cfg->cloud_upload_concurrency);
         if (!permit) {
             record_slot_error(ctx, t->slot_idx, SV_ERR_IO, "无法获取上传并发槽");
@@ -2518,11 +2884,11 @@ static DWORD WINAPI cloud_upload_worker(LPVOID param) {
             continue;
         }
         snprintf(zip_name, sizeof(zip_name), "%s.zip", t->ver->version_id);
-        snprintf(uniq_name, sizeof(uniq_name), "up_%lu_%lu_%ld_%.40s_%.120s",
-                 (unsigned long)pid, (unsigned long)tid, idx, t->game_id, zip_name);
-        sv_path_join(local_zip, sizeof(local_zip), ctx->tmp_dir, uniq_name);
-        if (!sv_pack_version_zip(t->ver, local_zip)) {
-            sv_remove_tree(local_zip);
+        // Re-use the ZIP cached in SyncTemp\PackCache when the version tree on disk is
+        // unchanged; re-compressing a multi-hundred-MB save on every sync is pure waste.
+        char cache_dir[SV_MAX_PATH];
+        sv_path_join(cache_dir, sizeof(cache_dir), ctx->tmp_dir, "PackCache");
+        if (!sv_pack_version_zip_cached(t->ver, cache_dir, local_zip, sizeof(local_zip), nullptr, nullptr)) {
             record_slot_error(ctx, t->slot_idx, SV_ERR_IO, "无法打包本地备份版本");
             sv_release_work_slot(permit);
             mark_game_op_done(ctx, SV_PROG_CLOUD_UPLOAD, t->game_prog_idx, p);
@@ -2538,11 +2904,19 @@ static DWORD WINAPI cloud_upload_worker(LPVOID param) {
                 ? local_cloud_upload_file(&ctx->cfg->onedrive, rel_path, local_zip, terr, sizeof(terr))
                 : onedrive_upload_file(&ctx->cfg->onedrive, rel_path, local_zip, terr, sizeof(terr));
         } else if (p == SV_CLOUD_GDRIVE) {
-            ust = ctx->cfg->gdrive.use_local_sync
-                ? local_cloud_upload_file(&ctx->cfg->gdrive, rel_path, local_zip, terr, sizeof(terr))
-                : gdrive_upload_game_file(&ctx->cfg->gdrive, ctx->gdrive_root_id, t->game_id, zip_name, local_zip, terr, sizeof(terr));
+            if (ctx->cfg->gdrive.use_local_sync) {
+                ust = local_cloud_upload_file(&ctx->cfg->gdrive, rel_path, local_zip, terr, sizeof(terr));
+            } else {
+                // Drop the stale same-named remote copy first, otherwise it would shadow
+                // this version on every later sync.
+                if (t->replace_id[0]) ust = gdrive_delete_file_id(&ctx->cfg->gdrive, t->replace_id, terr, sizeof(terr));
+                if (ust == SV_OK) {
+                    ust = gdrive_upload_game_file(&ctx->cfg->gdrive, t->gdrive_folder_id, zip_name, local_zip,
+                                                  t->skip_existing_check, terr, sizeof(terr));
+                }
+            }
         }
-        sv_remove_tree(local_zip);
+        // The archive stays in PackCache on purpose: the next sync re-uses it.
         if (ust == SV_OK) {
             AcquireSRWLockExclusive(&ctx->stat_lock);
             ctx->slots[t->slot_idx].up += 1;
@@ -2678,13 +3052,26 @@ static bool extract_archive_ver_id(const char *rname, char *ver_id, size_t cap) 
     return true;
 }
 
+static size_t remote_name_index_ci(const SvStrList *list, const char *name) {
+    if (!list || !name) return (size_t)-1;
+    for (size_t i = 0; i < list->count; ++i) {
+        if (sv_strcasecmp(list->items[i], name) == 0) return i;
+    }
+    return (size_t)-1;
+}
+
 static void inspect_game_for_provider(CloudPoolCtx *ctx, int slot_idx, SvSyncMode mode,
                                       const char *game_id, const SvBackupGameGroup *local_grp) {
     SvCloudProvider p = ctx->slots[slot_idx].provider;
-    SvStrList remote_names, remote_ids;
+    SvStrList remote_names, remote_ids, remote_sizes;
     sv_strlist_init(&remote_names);
     sv_strlist_init(&remote_ids);
-    char lerr[256] = "";
+    sv_strlist_init(&remote_sizes);
+    char lerr[256] = "", game_fid[128] = "";
+    // Packed version archives live next to SyncTemp so this scan can tell whether a
+    // remote file's byte size still matches the archive we would upload.
+    char pack_cache_dir[SV_MAX_PATH];
+    sv_path_join(pack_cache_dir, sizeof(pack_cache_dir), ctx->tmp_dir, "PackCache");
     SvStatus st = SV_OK;
 
     if (p == SV_CLOUD_WEBDAV) {
@@ -2692,7 +3079,7 @@ static void inspect_game_for_provider(CloudPoolCtx *ctx, int slot_idx, SvSyncMod
     } else if (p == SV_CLOUD_ONEDRIVE) {
         st = ctx->cfg->onedrive.use_local_sync
             ? local_cloud_list_files(&ctx->cfg->onedrive, game_id, &remote_names)
-            : onedrive_list_files(&ctx->cfg->onedrive, game_id, &remote_names, lerr, sizeof(lerr));
+            : onedrive_list_children(&ctx->cfg->onedrive, game_id, &remote_names, lerr, sizeof(lerr));
     } else if (p == SV_CLOUD_GDRIVE) {
         if (ctx->cfg->gdrive.use_local_sync) {
             st = local_cloud_list_files(&ctx->cfg->gdrive, game_id, &remote_names);
@@ -2705,16 +3092,22 @@ static void inspect_game_for_provider(CloudPoolCtx *ctx, int slot_idx, SvSyncMod
                 }
             }
             if (found_fid && found_fid[0]) {
-                st = gdrive_list_folder_files(&ctx->cfg->gdrive, found_fid, &remote_names, &remote_ids, lerr, sizeof(lerr));
+                sv_strlcpy(game_fid, found_fid, sizeof(game_fid));
+                st = ctx->gdrive_archive_inventory
+                    ? gdrive_collect_archive_files(ctx->gdrive_archive_inventory, found_fid,
+                                                   &remote_names, &remote_ids, &remote_sizes)
+                    : gdrive_list_folder_files(&ctx->cfg->gdrive, found_fid, &remote_names,
+                                               &remote_ids, &remote_sizes, lerr, sizeof(lerr));
             }
         } else {
-            st = gdrive_list_game_files_with_root(&ctx->cfg->gdrive, ctx->gdrive_root_id, game_id, &remote_names, &remote_ids, lerr, sizeof(lerr));
+            st = gdrive_list_game_files_with_root(&ctx->cfg->gdrive, ctx->gdrive_root_id, game_id, game_fid, sizeof(game_fid), &remote_names, &remote_ids, &remote_sizes, lerr, sizeof(lerr));
         }
     }
     if (st != SV_OK) {
         record_slot_error(ctx, slot_idx, st, lerr);
         sv_strlist_free(&remote_names);
         sv_strlist_free(&remote_ids);
+        sv_strlist_free(&remote_sizes);
         return;
     }
 
@@ -2764,11 +3157,38 @@ static void inspect_game_for_provider(CloudPoolCtx *ctx, int slot_idx, SvSyncMod
             char zip_name[64], svb_name[64];
             snprintf(zip_name, sizeof(zip_name), "%s.zip", vid);
             snprintf(svb_name, sizeof(svb_name), "%s.svb", vid);
-            if (sv_strlist_contains_ci(&remote_names, zip_name) || sv_strlist_contains_ci(&remote_names, svb_name)) {
-                continue;
+            const char *replace_id = nullptr;
+            char replace_buf[128] = "";
+            size_t zip_idx = remote_name_index_ci(&remote_names, zip_name);
+            // A remote single-file .svb export already carries this version; keep the
+            // historical name-only skip for it instead of treating it as a stale .zip.
+            if (zip_idx == (size_t)-1 && remote_name_index_ci(&remote_names, svb_name) != (size_t)-1) continue;
+            if (zip_idx != (size_t)-1) {
+                if (p != SV_CLOUD_GDRIVE || ctx->cfg->gdrive.use_local_sync) continue;
+                size_t remote_idx = zip_idx;
+                uint64_t remote_size = (remote_idx < remote_sizes.count)
+                                           ? strtoull(remote_sizes.items[remote_idx], nullptr, 10) : 0;
+                uint64_t expected_size = 0;
+                bool size_known = sv_pack_cache_expected_zip_size(&local_grp->versions[i], pack_cache_dir, &expected_size);
+                // Same name with a plausible byte size: regular name-based skip.
+                if (remote_size > 0 && (!size_known || expected_size == remote_size)) continue;
+                // A 0-byte placeholder or a stale size would block this version forever,
+                // so queue a delete + re-upload instead of skipping it.
+                if (remote_idx < remote_ids.count) {
+                    sv_strlcpy(replace_buf, remote_ids.items[remote_idx], sizeof(replace_buf));
+                }
+                if (!replace_buf[0]) continue;
+                replace_id = replace_buf;
+            }
+            if (p == SV_CLOUD_GDRIVE && !ctx->cfg->gdrive.use_local_sync && !game_fid[0] &&
+                !gdrive_find_or_create_folder(&ctx->cfg->gdrive, game_id, ctx->gdrive_root_id, true,
+                                             game_fid, sizeof(game_fid), lerr, sizeof(lerr))) {
+                record_slot_error(ctx, slot_idx, SV_ERR_NET, lerr[0] ? lerr : "无法定位 Google Drive 游戏目录");
+                break;
             }
             if (gprog_idx < 0) gprog_idx = get_or_add_game_progress(ctx, game_id, gtitle);
-            if (!enqueue_upload_task(ctx, slot_idx, gprog_idx, game_id, &local_grp->versions[i]))
+            if (!enqueue_upload_task(ctx, slot_idx, gprog_idx, game_id, &local_grp->versions[i], game_fid,
+                                     replace_id, true))
                 record_slot_error(ctx, slot_idx, SV_ERR_IO, "无法分配上传队列");
         }
     }
@@ -2809,6 +3229,7 @@ static void inspect_game_for_provider(CloudPoolCtx *ctx, int slot_idx, SvSyncMod
     sv_strlist_free(&seen_remote_vers);
     sv_strlist_free(&remote_names);
     sv_strlist_free(&remote_ids);
+    sv_strlist_free(&remote_sizes);
 }
 
 static void run_worker_pool(LPTHREAD_START_ROUTINE fn, LPVOID param, size_t task_count, int configured_conc) {
@@ -2889,6 +3310,14 @@ static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_
                     continue;
                 }
                 ctx.gdrive_subs_loaded = true;
+                if (ctx.gdrive_sub_ids.count > 1) {
+                    ctx.gdrive_archive_inventory = gdrive_load_archive_inventory(&cfg->gdrive,
+                        &ctx.gdrive_sub_ids, slots[s].err, sizeof(slots[s].err));
+                    if (!ctx.gdrive_archive_inventory) {
+                        slots[s].st = SV_ERR_NET;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -2931,7 +3360,21 @@ static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_
                 sv_strlist_init(&rdirs);
                 const SvStrList *rlist = &rdirs;
                 if (selected[s] == SV_CLOUD_WEBDAV) webdav_list_subdirs(&cfg->webdav, &rdirs);
-                else if (selected[s] == SV_CLOUD_ONEDRIVE) onedrive_list_subdirs(&cfg->onedrive, &rdirs);
+                else if (selected[s] == SV_CLOUD_ONEDRIVE) {
+                    if (cfg->onedrive.use_local_sync) {
+                        char root[SV_MAX_PATH];
+                        local_cloud_root(&cfg->onedrive, root, sizeof(root));
+                        local_cloud_list_subdirs(root, &rdirs);
+                    } else {
+                        char err[256] = "";
+                        SvStatus st = onedrive_list_children(&cfg->onedrive, nullptr, &rdirs, err, sizeof(err));
+                        if (st != SV_OK) {
+                            record_slot_error(&ctx, s, st, err);
+                            sv_strlist_free(&rdirs);
+                            continue;
+                        }
+                    }
+                }
                 else if (selected[s] == SV_CLOUD_GDRIVE) {
                     if (ctx.gdrive_subs_loaded) rlist = &ctx.gdrive_sub_names;
                     else gdrive_list_subdirs_with_root(&cfg->gdrive, ctx.gdrive_root_id, &rdirs);
@@ -2962,6 +3405,12 @@ static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_
     }
 
     // 2. Concurrent Upload Pool (governed by cfg->cloud_upload_concurrency)
+    if (ctx.up_count > 0) {
+        // Evict the oldest cached archives first so SyncTemp stays bounded.
+        char pack_cache_dir[SV_MAX_PATH];
+        sv_path_join(pack_cache_dir, sizeof(pack_cache_dir), tmp_dir, "PackCache");
+        sv_pack_cache_trim(pack_cache_dir, k_pack_cache_max_bytes);
+    }
     run_worker_pool(cloud_upload_worker, &ctx, ctx.up_count, cfg->cloud_upload_concurrency);
 
     // 3. Concurrent Download Pool (governed by cfg->cloud_download_concurrency, bidirectional only)
@@ -3001,6 +3450,7 @@ static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_
     free(ctx.gitems);
     sv_strlist_free(&ctx.gdrive_sub_names);
     sv_strlist_free(&ctx.gdrive_sub_ids);
+    cJSON_Delete(ctx.gdrive_archive_inventory);
     if (cfg->onedrive.expires_at_unix != od_exp_before || cfg->gdrive.expires_at_unix != gd_exp_before) {
         sv_config_save(cfg, nullptr);
     }
@@ -3045,6 +3495,7 @@ SvStatus sv_cloud_sync_game_ex(SvConfig *cfg, SvCloudProvider provider_filter, S
     if (out_uploaded) *out_uploaded = 0;
     if (out_downloaded) *out_downloaded = 0;
     if (!cfg || !game_id) return SV_ERR_INVALID;
+    sv_cloud_auto_resolve_modes(cfg);
 
     char clean_gid[SV_MAX_ID];
     sv_strlcpy(clean_gid, game_id, sizeof(clean_gid));
@@ -3084,6 +3535,7 @@ SvStatus sv_cloud_sync_all_ex(SvConfig *cfg, SvCloudProvider provider_filter, Sv
     if (out_uploaded) *out_uploaded = 0;
     if (out_downloaded) *out_downloaded = 0;
     if (!cfg) return SV_ERR_INVALID;
+    sv_cloud_auto_resolve_modes(cfg);
 
     if (cfg->max_backups > 0) {
         sv_prune_all_backups(cfg);

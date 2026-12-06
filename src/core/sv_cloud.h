@@ -11,6 +11,9 @@ SvStatus sv_webdav_download_file(const SvWebDavConfig *wd, const char *rel_path,
 // Local desktop sync detection (OneDrive / Google Drive for Desktop)
 bool sv_detect_local_onedrive(char *out_dir, size_t dir_cap, char *out_email, size_t email_cap, bool *out_app_installed);
 bool sv_detect_local_gdrive(char *out_dir, size_t dir_cap, bool *out_app_installed);
+// Auto-routes OneDrive / Google Drive to installed local desktop sync folders when present,
+// falling back to OAuth API mode when no local desktop client is installed.
+void sv_cloud_auto_resolve_modes(SvConfig *cfg);
 
 // OneDrive (Local 1-click sync OR Microsoft Graph API v1.0 + OAuth2 PKCE)
 SvStatus sv_onedrive_quick_connect(SvOAuthCloudConfig *od, char *msg_buf, size_t msg_cap);

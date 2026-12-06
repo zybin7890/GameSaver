@@ -113,6 +113,209 @@ static void sanitize_folder_id(const char *id, char *out, size_t cap) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Source fingerprint (存档内容去重)
+// ---------------------------------------------------------------------------
+// FNV-1a 64-bit over each game->paths entry in order:
+//   - Registry paths contribute only a type tag (not fingerprinted).
+//   - Directories are enumerated recursively; each entry contributes its
+//     relative path (lowercase) + size + mtime (unix ms) for regular files.
+// No backup target paths, timestamps or other unstable factors are included,
+// so identical save content always yields the same fingerprint.
+static uint64_t fp_filetime_to_unix_ms(const FILETIME *ft) {
+    ULARGE_INTEGER uli;
+    uli.LowPart = ft->dwLowDateTime;
+    uli.HighPart = ft->dwHighDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    if (uli.QuadPart < epoch_diff) return 0;
+    return (uli.QuadPart - epoch_diff) / 10000ULL;
+}
+
+typedef struct SvFpState {
+    uint64_t h;
+} SvFpState;
+
+static void fp_mix(SvFpState *st, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; ++i) {
+        st->h ^= (uint64_t)p[i];
+        st->h *= 1099511628211ULL; // FNV prime
+    }
+}
+
+static void fp_mix_u64(SvFpState *st, uint64_t v) {
+    unsigned char buf[8];
+    for (int i = 0; i < 8; ++i) buf[i] = (unsigned char)((v >> (i * 8)) & 0xFF);
+    fp_mix(st, buf, 8);
+}
+
+typedef struct FpCtx {
+    SvFpState *st;
+    size_t root_len;
+} FpCtx;
+
+static bool is_volatile_noise_rel(const char *rel) {
+    if (!rel || !rel[0]) return false;
+    size_t n = strlen(rel);
+    static const char *const exts[] = {".log", ".tmp", ".temp", ".dmp", ".mdmp", ".lock", ".lck"};
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); ++i) {
+        size_t el = strlen(exts[i]);
+        if (n >= el && strcmp(rel + n - el, exts[i]) == 0) return true;
+    }
+    if (strstr(rel, "shadercache") || strstr(rel, "pipelinecache") || strstr(rel, "crashreport")) return true;
+    return false;
+}
+
+static void fp_walk_dir(FpCtx *ctx, const wchar_t *root, const wchar_t *dir) {
+    WIN32_FIND_DATAW fd;
+    wchar_t pat[SV_MAX_PATH];
+    _snwprintf(pat, SV_MAX_PATH, L"%ls\\*", dir);
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        wchar_t child[SV_MAX_PATH];
+        _snwprintf(child, SV_MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        char rel[SV_MAX_PATH];
+        size_t n = 0;
+        for (size_t i = ctx->root_len; child[i] && n + 1 < sizeof(rel); ++i) {
+            char c = (char)(child[i] & 0xFF);
+            rel[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        rel[n] = '\0';
+        if (is_volatile_noise_rel(rel)) continue;
+        fp_mix(ctx->st, rel, n);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            unsigned char tag = 'D';
+            fp_mix(ctx->st, &tag, 1);
+            fp_walk_dir(ctx, root, child);
+        } else {
+            unsigned char tag = 'F';
+            fp_mix(ctx->st, &tag, 1);
+            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            uint64_t fmt = fp_filetime_to_unix_ms(&fd.ftLastWriteTime);
+            fp_mix_u64(ctx->st, fsz);
+            fp_mix_u64(ctx->st, fmt);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Computes a stable fingerprint of the current save content of |game|.
+// Returns false only on internal failure (out of buffers); the hex string is
+// always filled in either way so callers can treat missing-file entries as
+// stable empty-content fingerprints.
+static bool sv_compute_source_fingerprint(const SvDetectedGame *game, char *out_hex, size_t cap) {
+    if (!game || !out_hex || cap < 17) return false;
+    SvFpState st;
+    st.h = 14695981039346656037ULL; // FNV offset basis
+    FpCtx ctx;
+    ctx.st = &st;
+    ctx.root_len = 0;
+    fp_mix_u64(&st, (uint64_t)game->path_count);
+    for (size_t i = 0; i < game->path_count; ++i) {
+        const SvResolvedPath *rp = &game->paths[i];
+        unsigned char ttag = (rp->type == SV_PATH_REG) ? 'R' : (rp->type == SV_PATH_DIR ? 'D' : 'L');
+        fp_mix(&st, &ttag, 1);
+        if (rp->type == SV_PATH_REG) continue; // registry entries are not fingerprinted
+        wchar_t *w = sv_utf8_to_wide(rp->resolved);
+        if (!w) continue;
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (!GetFileAttributesExW(w, GetFileExInfoStandard, &fad)) {
+            free(w);
+            continue;
+        }
+        if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            size_t wl = wcslen(w);
+            while (wl > 0 && w[wl - 1] == L'\\') wl--;
+            ctx.root_len = wl;
+            wchar_t root[SV_MAX_PATH];
+            wcsncpy(root, w, wl);
+            root[wl] = L'\0';
+            fp_walk_dir(&ctx, root, root);
+        } else {
+            // Single file: hash its basename + size + mtime.
+            const wchar_t *base = w;
+            for (const wchar_t *p = w; *p; ++p) {
+                if (*p == L'\\' || *p == L'/') base = p + 1;
+            }
+            char name[SV_MAX_PATH];
+            size_t n = 0;
+            for (const wchar_t *p = base; *p && n + 1 < sizeof(name); ++p) {
+                char c = (char)(*p & 0xFF);
+                name[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+            }
+            name[n] = '\0';
+            fp_mix(&st, name, n);
+            unsigned char tag = 'F';
+            fp_mix(&st, &tag, 1);
+            uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+            uint64_t fmt = fp_filetime_to_unix_ms(&fad.ftLastWriteTime);
+            fp_mix_u64(&st, fsz);
+            fp_mix_u64(&st, fmt);
+        }
+        free(w);
+    }
+    snprintf(out_hex, cap, "%016llx", (unsigned long long)st.h);
+    return true;
+}
+
+// Finds the newest version directory under |game_dir| (largest by
+// sv_compare_version_ids_asc) and reads its source_fingerprint from
+// backup_info.json. Returns false when no version dir exists, backup_info.json
+// cannot be read, or the field is missing (legacy backups).
+static bool sv_read_latest_source_fingerprint(const char *game_dir, char *out_fp, size_t cap) {
+    if (!game_dir || !game_dir[0] || !out_fp || cap < 2) return false;
+    out_fp[0] = '\0';
+    wchar_t pat[SV_MAX_PATH];
+    char pattern[SV_MAX_PATH];
+    sv_path_join(pattern, sizeof(pattern), game_dir, "*");
+    wchar_t *wp = sv_utf8_to_wide(pattern);
+    if (!wp) return false;
+    _snwprintf(pat, SV_MAX_PATH, L"%ls", wp);
+    free(wp);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char best[64];
+    best[0] = '\0';
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char name[64];
+        sv_wide_to_utf8_buf(fd.cFileName, name, sizeof(name));
+        if (!name[0] || name[0] == '.') continue;
+        if (!sv_is_timestamp_version_id(name)) continue;
+        if (!best[0] || sv_compare_version_ids_asc(name, best) > 0) {
+            sv_strlcpy(best, name, sizeof(best));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (!best[0]) return false;
+
+    char info_path[SV_MAX_PATH];
+    char vdir[SV_MAX_PATH];
+    sv_path_join(vdir, sizeof(vdir), game_dir, best);
+    sv_path_join(info_path, sizeof(info_path), vdir, "backup_info.json");
+    char *text = nullptr;
+    if (!sv_read_entire_file(info_path, &text, nullptr)) return false;
+    cJSON *root = cJSON_Parse(text);
+    free(text);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    const cJSON *fp = cJSON_GetObjectItemCaseSensitive(root, "source_fingerprint");
+    bool ok = false;
+    if (cJSON_IsString(fp) && fp->valuestring && fp->valuestring[0]) {
+        sv_strlcpy(out_fp, fp->valuestring, cap);
+        ok = true;
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
 static bool write_backup_info_json(const char *dir, const SvBackupVersion *ver) {
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "game_id", ver->game_id);
@@ -121,6 +324,9 @@ static bool write_backup_info_json(const char *dir, const SvBackupVersion *ver) 
     cJSON_AddNumberToObject(root, "created_ms", (double)ver->created_ms);
     cJSON_AddBoolToObject(root, "is_permanent", ver->is_permanent);
     cJSON_AddStringToObject(root, "note", ver->note);
+    if (ver->source_fingerprint[0]) {
+        cJSON_AddStringToObject(root, "source_fingerprint", ver->source_fingerprint);
+    }
 
     cJSON *arr = cJSON_AddArrayToObject(root, "backup_paths");
     for (size_t i = 0; i < ver->path_count; ++i) {
@@ -169,6 +375,9 @@ static bool read_backup_info_json(const char *info_path, const char *game_id_fal
     out->is_permanent = cJSON_IsBool(pm) && cJSON_IsTrue(pm);
     const cJSON *nt = cJSON_GetObjectItemCaseSensitive(root, "note");
     if (cJSON_IsString(nt) && nt->valuestring) sv_strlcpy(out->note, nt->valuestring, sizeof(out->note));
+    // Legacy backups have no source_fingerprint: left as empty string.
+    const cJSON *fpf = cJSON_GetObjectItemCaseSensitive(root, "source_fingerprint");
+    if (cJSON_IsString(fpf) && fpf->valuestring) sv_strlcpy(out->source_fingerprint, fpf->valuestring, sizeof(out->source_fingerprint));
 
     const cJSON *bps = cJSON_GetObjectItemCaseSensitive(root, "backup_paths");
     if (cJSON_IsArray(bps)) {
@@ -329,11 +538,70 @@ void sv_prune_all_backups(const SvConfig *cfg) {
     FindClose(h);
 }
 
-SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
-                           char *out_version_id, size_t version_cap,
-                           SvProgressFn prog_fn, void *prog_ctx,
-                           int games_done_so_far, int games_total,
-                           char *err_buf, size_t err_cap) {
+static bool dir_write_stable_w(const wchar_t *dir, int depth) {
+    if (depth > 8) return true;
+    WIN32_FIND_DATAW fd;
+    wchar_t pat[SV_MAX_PATH];
+    _snwprintf(pat, SV_MAX_PATH, L"%ls\\*", dir);
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        wchar_t child[SV_MAX_PATH];
+        _snwprintf(child, SV_MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!dir_write_stable_w(child, depth + 1)) { ok = false; break; }
+        } else {
+            HANDLE fh = CreateFileW(child, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_NO_RECALL, nullptr);
+            if (fh == INVALID_HANDLE_VALUE) {
+                DWORD err = GetLastError();
+                if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                CloseHandle(fh);
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+bool sv_dir_write_stable(const char *path) {
+    if (!path || !path[0]) return true;
+    wchar_t *w = sv_utf8_to_wide(path);
+    if (!w) return true;
+    DWORD attr = GetFileAttributesW(w);
+    bool ok = true;
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+            ok = dir_write_stable_w(w, 0);
+        } else {
+            HANDLE fh = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_NO_RECALL, nullptr);
+            if (fh == INVALID_HANDLE_VALUE) {
+                DWORD err = GetLastError();
+                if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) ok = false;
+            } else {
+                CloseHandle(fh);
+            }
+        }
+    }
+    free(w);
+    return ok;
+}
+
+SvStatus sv_backup_game_ex2(const SvConfig *cfg, const SvDetectedGame *game,
+                            char *out_version_id, size_t version_cap,
+                            SvProgressFn prog_fn, void *prog_ctx,
+                            int games_done_so_far, int games_total,
+                            bool *out_created, bool quiet_unchanged,
+                            char *err_buf, size_t err_cap) {
+    if (out_created) *out_created = false;
     if (!cfg || !game || game->path_count == 0) {
         if (err_buf) sv_strlcpy(err_buf, "No save paths found for game.", err_cap);
         return SV_ERR_INVALID;
@@ -343,33 +611,58 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
 
     char game_dir[SV_MAX_PATH];
     sv_path_join(game_dir, sizeof(game_dir), cfg->backup_dir, safe_id);
-    sv_ensure_dir(game_dir);
 
-    char ver_id[32];
-    sv_format_version_now(ver_id, sizeof(ver_id));
-    char ver_dir[SV_MAX_PATH];
-    sv_path_join(ver_dir, sizeof(ver_dir), game_dir, ver_id);
-    if (sv_dir_exists(ver_dir)) {
-        for (int s = 2; s <= 99; ++s) {
-            char alt[40];
-            snprintf(alt, sizeof(alt), "%s_%d", ver_id, s);
-            sv_path_join(ver_dir, sizeof(ver_dir), game_dir, alt);
-            if (!sv_dir_exists(ver_dir)) {
-                sv_strlcpy(ver_id, alt, sizeof(ver_id));
-                break;
+    // Dedup: skip backup when source content is unchanged since the latest
+    // existing version. Missing fingerprint (legacy backups) falls through to
+    // a normal backup.
+    char cur_fp[65];
+    if (sv_compute_source_fingerprint(game, cur_fp, sizeof(cur_fp))) {
+        char latest_fp[65];
+        if (sv_read_latest_source_fingerprint(game_dir, latest_fp, sizeof(latest_fp)) &&
+            strcmp(cur_fp, latest_fp) == 0) {
+            char latest_ver[64];
+            char pattern[SV_MAX_PATH];
+            sv_path_join(pattern, sizeof(pattern), game_dir, "*");
+            wchar_t *wp = sv_utf8_to_wide(pattern);
+            latest_ver[0] = '\0';
+            if (wp) {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(wp, &fd);
+                free(wp);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                        char name[64];
+                        sv_wide_to_utf8_buf(fd.cFileName, name, sizeof(name));
+                        if (!name[0] || name[0] == '.') continue;
+                        if (!sv_is_timestamp_version_id(name)) continue;
+                        if (!latest_ver[0] || sv_compare_version_ids_asc(name, latest_ver) > 0) {
+                            sv_strlcpy(latest_ver, name, sizeof(latest_ver));
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
             }
+            if (!quiet_unchanged) {
+                SV_LOG_INFO("备份", "存档无变化, 跳过备份 [%s]", game->entry.zh_cn[0] ? game->entry.zh_cn : game->entry.title);
+            }
+            if (out_version_id && latest_ver[0]) sv_strlcpy(out_version_id, latest_ver, version_cap);
+            if (out_created) *out_created = false;
+            return SV_OK;
         }
     }
-    if (!sv_ensure_dir(ver_dir)) {
+
+    char ver_dir[SV_MAX_PATH];
+    if (!make_stage(game_dir, ver_dir, sizeof(ver_dir))) {
         if (err_buf) sv_strlcpy(err_buf, "Failed to create backup directory.", err_cap);
         return SV_ERR_IO;
     }
 
     SvBackupVersion ver = {0};
     sv_strlcpy(ver.game_id, safe_id, sizeof(ver.game_id));
+    sv_strlcpy(ver.source_fingerprint, cur_fp, sizeof(ver.source_fingerprint));
     sv_strlcpy(ver.game_title, game->entry.zh_cn[0] ? game->entry.zh_cn : game->entry.title, sizeof(ver.game_title));
-    sv_strlcpy(ver.version_id, ver_id, sizeof(ver.version_id));
-    sv_strlcpy(ver.full_path, ver_dir, sizeof(ver.full_path));
     ver.created_ms = sv_now_unix_ms();
     ver.paths = (SvBackupPathMeta *)calloc(game->path_count, sizeof(SvBackupPathMeta));
     if (!ver.paths) {
@@ -377,7 +670,6 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
         return SV_ERR_IO;
     }
 
-    bool any_copied = false;
     for (size_t i = 0; i < game->path_count; ++i) {
         if (prog_fn) {
             SvProgressInfo pinfo = {0};
@@ -398,7 +690,6 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
         snprintf(pfolder, sizeof(pfolder), "path%zu", i + 1);
         char target_dir[SV_MAX_PATH];
         sv_path_join(target_dir, sizeof(target_dir), ver_dir, pfolder);
-        sv_ensure_dir(target_dir);
 
         SvBackupPathMeta *meta = &ver.paths[ver.path_count];
         sv_strlcpy(meta->folder_name, pfolder, sizeof(meta->folder_name));
@@ -406,26 +697,33 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
         sv_strlcpy(meta->install_folder, game->entry.install_folder, sizeof(meta->install_folder));
         meta->type = rp->type;
 
+        bool copied = false;
         if (rp->type == SV_PATH_REG) {
             char reg_dst[SV_MAX_PATH];
             sv_path_join(reg_dst, sizeof(reg_dst), target_dir, "registry_backup.reg");
-            if (sv_reg_export_file(rp->resolved, reg_dst)) {
-                any_copied = true;
-                ++ver.path_count;
-            }
+            copied = sv_reg_export_file(rp->resolved, reg_dst);
         } else if (rp->type == SV_PATH_DIR) {
-            if (sv_copy_tree(rp->resolved, target_dir)) {
-                any_copied = true;
-                ++ver.path_count;
-            }
+            copied = sv_copy_tree(rp->resolved, target_dir);
         } else {
             char dst_file[SV_MAX_PATH];
             sv_path_join(dst_file, sizeof(dst_file), target_dir, sv_path_basename(rp->resolved));
-            if (sv_copy_file(rp->resolved, dst_file)) {
-                any_copied = true;
-                ++ver.path_count;
-            }
+            copied = sv_copy_file(rp->resolved, dst_file);
         }
+        if (!copied) {
+            DWORD cause = GetLastError();
+            char detail[SV_MAX_PATH + 128];
+            if (rp->type == SV_PATH_REG) {
+                snprintf(detail, sizeof(detail), "注册表导出失败（%zu/%zu）：%s", i + 1, game->path_count, rp->resolved);
+            } else {
+                snprintf(detail, sizeof(detail), "复制失败（%zu/%zu，Win32 %lu）：%s", i + 1, game->path_count, cause, rp->resolved);
+            }
+            if (err_buf) sv_strlcpy(err_buf, detail, err_cap);
+            SV_LOG_ERR("备份", "备份失败 [%s]: %s", ver.game_title, detail);
+            free(ver.paths);
+            sv_remove_tree(ver_dir);
+            return SV_ERR_IO;
+        }
+        ++ver.path_count;
         if (prog_fn) {
             SvProgressInfo pinfo = {0};
             pinfo.phase = SV_PROG_LOCAL_BACKUP;
@@ -442,22 +740,49 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
         }
     }
 
-    if (!any_copied) {
+    sv_walk_stats(ver_dir, true, &ver.size_bytes, nullptr, nullptr);
+    if (!write_backup_info_json(ver_dir, &ver)) {
+        if (err_buf) sv_strlcpy(err_buf, "无法写入备份清单。", err_cap);
         free(ver.paths);
         sv_remove_tree(ver_dir);
-        if (err_buf) sv_strlcpy(err_buf, "Failed to copy any save files or registry keys.", err_cap);
-        SV_LOG_ERR("备份", "备份失败 [%s]: 未能复制任何存档或注册表项", ver.game_title);
         return SV_ERR_IO;
     }
 
-    sv_walk_stats(ver_dir, true, &ver.size_bytes, nullptr, nullptr);
-    write_backup_info_json(ver_dir, &ver);
+    char timestamp[32], ver_id[40], dest[SV_MAX_PATH];
+    sv_format_version_now(timestamp, sizeof(timestamp));
+    bool published = false;
+    for (int suffix = 1; suffix <= 99; ++suffix) {
+        if (suffix == 1) sv_strlcpy(ver_id, timestamp, sizeof(ver_id));
+        else snprintf(ver_id, sizeof(ver_id), "%s_%d", timestamp, suffix);
+        sv_path_join(dest, sizeof(dest), game_dir, ver_id);
+        if (move_path(ver_dir, dest, MOVEFILE_WRITE_THROUGH)) {
+            published = true;
+            break;
+        }
+        if (!sv_dir_exists(dest)) break;
+    }
+    if (!published) {
+        if (err_buf) sv_strlcpy(err_buf, "无法保存备份版本目录。", err_cap);
+        free(ver.paths);
+        sv_remove_tree(ver_dir);
+        return SV_ERR_IO;
+    }
     SV_LOG_INFO("备份", "备份成功 [%s] 版本=%s 路径数=%zu", ver.game_title, ver_id, ver.path_count);
     free(ver.paths);
 
     prune_old_backups(game_dir, cfg->max_backups);
     if (out_version_id) sv_strlcpy(out_version_id, ver_id, version_cap);
+    if (out_created) *out_created = true;
     return SV_OK;
+}
+
+SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
+                           char *out_version_id, size_t version_cap,
+                           SvProgressFn prog_fn, void *prog_ctx,
+                           int games_done_so_far, int games_total,
+                           char *err_buf, size_t err_cap) {
+    return sv_backup_game_ex2(cfg, game, out_version_id, version_cap, prog_fn, prog_ctx,
+                              games_done_so_far, games_total, nullptr, false, err_buf, err_cap);
 }
 
 SvStatus sv_backup_game(const SvConfig *cfg, const SvDetectedGame *game,
@@ -732,11 +1057,18 @@ static bool zip_add_dir_recursive(mz_zip_archive *zip, const char *disk_dir, con
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             ok = zip_add_dir_recursive(zip, disk_child, zip_child);
         } else {
-            char *buf = nullptr;
-            size_t len = 0;
-            ok = sv_read_entire_file(disk_child, &buf, &len) &&
-                 mz_zip_writer_add_mem(zip, zip_child, buf, len, MZ_DEFAULT_COMPRESSION);
-            free(buf);
+            wchar_t *wc = sv_utf8_to_wide(disk_child);
+            FILE *sfp = wc ? _wfopen(wc, L"rb") : nullptr;
+            free(wc);
+            if (!sfp) {
+                ok = false;
+            } else {
+                uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                ok = mz_zip_writer_add_cfile(zip, zip_child, sfp, fsz, nullptr,
+                                             nullptr, 0, MZ_DEFAULT_COMPRESSION,
+                                             nullptr, 0, nullptr, 0);
+                fclose(sfp);
+            }
         }
     } while (ok && FindNextFileW(h, &fd));
     if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
@@ -933,6 +1265,20 @@ SvStatus sv_export_live_game_zip(const SvConfig *cfg, const SvDetectedGame *game
     return status;
 }
 
+static bool zip_extract_entry_to_path(mz_zip_archive *zip, mz_uint idx, const char *dst_path) {
+    char parent[SV_MAX_PATH];
+    sv_path_dirname(parent, sizeof(parent), dst_path);
+    if (parent[0]) sv_ensure_dir(parent);
+    wchar_t *wd = sv_utf8_to_wide(dst_path);
+    FILE *dfp = wd ? _wfopen(wd, L"wb") : nullptr;
+    free(wd);
+    if (!dfp) return false;
+    mz_bool ok = mz_zip_reader_extract_to_cfile(zip, idx, dfp, 0);
+    fclose(dfp);
+    if (!ok) sv_remove_tree(dst_path);
+    return ok != MZ_FALSE;
+}
+
 SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_config,
                            int *out_imported_versions, char *err_buf, size_t err_cap) {
     if (out_imported_versions) *out_imported_versions = 0;
@@ -963,15 +1309,15 @@ SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_conf
         if (st.m_is_directory) continue;
         if (strstr(st.m_filename, "..") != nullptr) continue; // Path traversal guard
 
-        size_t uncomp_sz = 0;
-        void *data = mz_zip_reader_extract_to_heap(&zip, i, &uncomp_sz, 0);
-        if (!data) continue;
-
         if (strcmp(st.m_filename, "custom_games.json") == 0) {
+            size_t uncomp_sz = 0;
+            void *data = mz_zip_reader_extract_to_heap(&zip, i, &uncomp_sz, 0);
+            if (!data) continue;
             // Merge custom games without overwriting existing IDs
             char tmp_custom[SV_MAX_PATH];
             sv_path_join(tmp_custom, sizeof(tmp_custom), appdata, "import_custom_tmp.json");
             sv_write_entire_file(tmp_custom, data, uncomp_sz);
+            mz_free(data);
 
             SvGameEntry *imp = nullptr, *cur = nullptr;
             size_t imp_cnt = 0, cur_cnt = 0;
@@ -1003,9 +1349,13 @@ SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_conf
                 sv_game_entries_free(imp, imp_cnt);
             }
         } else if (strcmp(st.m_filename, "config.json") == 0 && import_config) {
+            size_t uncomp_sz = 0;
+            void *data = mz_zip_reader_extract_to_heap(&zip, i, &uncomp_sz, 0);
+            if (!data) continue;
             char tmp_cfg[SV_MAX_PATH];
             sv_path_join(tmp_cfg, sizeof(tmp_cfg), appdata, "import_cfg_tmp.json");
             sv_write_entire_file(tmp_cfg, data, uncomp_sz);
+            mz_free(data);
             char keep_backup_dir[SV_MAX_PATH];
             sv_strlcpy(keep_backup_dir, cfg->backup_dir, sizeof(keep_backup_dir));
             sv_config_import(cfg, tmp_cfg);
@@ -1016,8 +1366,7 @@ SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_conf
             const char *rel = st.m_filename + 8;
             char dst[SV_MAX_PATH];
             sv_path_join(dst, sizeof(dst), cfg->backup_dir, rel);
-            if (!sv_file_exists(dst)) {
-                sv_write_entire_file(dst, data, uncomp_sz);
+            if (!sv_file_exists(dst) && zip_extract_entry_to_path(&zip, i, dst)) {
                 // Track unique game/version folders
                 const char *s1 = strchr(rel, '/');
                 const char *s2 = s1 ? strchr(s1 + 1, '/') : nullptr;
@@ -1040,10 +1389,8 @@ SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_conf
             }
             char dst[SV_MAX_PATH];
             sv_path_join(dst, sizeof(dst), single_ver_stage, rel);
-            sv_write_entire_file(dst, data, uncomp_sz);
-            has_single_ver = true;
+            if (zip_extract_entry_to_path(&zip, i, dst)) has_single_ver = true;
         }
-        mz_free(data);
     }
 
     mz_zip_reader_end(&zip);
@@ -1097,6 +1444,288 @@ bool sv_pack_version_zip(const SvBackupVersion *ver, const char *out_zip_path) {
     return ok && fin;
 }
 
+// ======================================================================
+// Re-usable version ZIP cache (cloud sync upload path)
+//
+// Every sync used to re-compress each version directory from scratch: for a 897 MB
+// save that is minutes of CPU and disk on every upload. The cache keeps
+// <game>_<version>_<hash>.zip plus a <same>.json sidecar recording the source tree
+// stats (byte size / newest mtime / file count) the archive was built from. The
+// archive is re-used only while those stats still match, so ANY change inside the
+// version directory forces a repack.
+// ======================================================================
+
+typedef struct PackCacheMeta {
+    char game_id[SV_MAX_ID];
+    char version_id[32];
+    uint64_t size;
+    uint64_t mtime_ms;
+    uint64_t files;
+    uint64_t zip_bytes;
+    char fingerprint[65];
+} PackCacheMeta;
+
+typedef struct PackCacheEntry {
+    wchar_t name[300];
+    uint64_t bytes;
+    FILETIME ft;
+} PackCacheEntry;
+
+static int pack_cache_cmp_age(const void *a, const void *b) {
+    const PackCacheEntry *x = (const PackCacheEntry *)a;
+    const PackCacheEntry *y = (const PackCacheEntry *)b;
+    return CompareFileTime(&x->ft, &y->ft);
+}
+
+static uint64_t pack_cache_hash(const char *s) {
+    uint64_t h = 1469598103934665603ULL; // FNV-1a 64
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void pack_cache_safe_name(const char *src, char *out, size_t cap) {
+    size_t j = 0;
+    if (!out || cap == 0) return;
+    for (size_t i = 0; src && src[i] && j + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        out[j++] = (isalnum(c) || c == '-' || c == '_') ? (char)c : '_';
+    }
+    out[j] = '\0';
+}
+
+static void pack_cache_paths(const SvBackupVersion *ver, const char *cache_dir,
+                             char *out_zip, size_t zip_cap, char *out_meta, size_t meta_cap) {
+    char safe_game[SV_MAX_ID * 2], safe_ver[64];
+    pack_cache_safe_name(ver->game_id, safe_game, sizeof(safe_game));
+    pack_cache_safe_name(ver->version_id[0] ? ver->version_id : "ver", safe_ver, sizeof(safe_ver));
+    uint64_t h = pack_cache_hash(ver->game_id);
+    char leaf[256];
+    snprintf(leaf, sizeof(leaf), "%s_%s_%016llx.zip", safe_game, safe_ver, (unsigned long long)h);
+    sv_path_join(out_zip, zip_cap, cache_dir, leaf);
+    snprintf(leaf, sizeof(leaf), "%s_%s_%016llx.json", safe_game, safe_ver, (unsigned long long)h);
+    sv_path_join(out_meta, meta_cap, cache_dir, leaf);
+}
+
+static uint64_t pack_cache_meta_num(const cJSON *root, const char *key) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (cJSON_IsString(v) && v->valuestring) return strtoull(v->valuestring, nullptr, 10);
+    if (cJSON_IsNumber(v)) return (uint64_t)v->valuedouble;
+    return 0;
+}
+
+static bool pack_cache_read_meta(const char *path, PackCacheMeta *out) {
+    char *buf = nullptr;
+    size_t len = 0;
+    if (!path || !sv_read_entire_file(path, &buf, &len) || !buf) return false;
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root) return false;
+    memset(out, 0, sizeof(*out));
+    const cJSON *g = cJSON_GetObjectItemCaseSensitive(root, "game_id");
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(root, "version_id");
+    bool ok = cJSON_IsString(g) && cJSON_IsString(v);
+    if (ok) {
+        sv_strlcpy(out->game_id, g->valuestring, sizeof(out->game_id));
+        sv_strlcpy(out->version_id, v->valuestring, sizeof(out->version_id));
+        out->size = pack_cache_meta_num(root, "size");
+        out->mtime_ms = pack_cache_meta_num(root, "mtime_ms");
+        out->files = pack_cache_meta_num(root, "files");
+        out->zip_bytes = pack_cache_meta_num(root, "zip_bytes");
+        const cJSON *fp = cJSON_GetObjectItemCaseSensitive(root, "fingerprint");
+        if (cJSON_IsString(fp) && fp->valuestring) sv_strlcpy(out->fingerprint, fp->valuestring, sizeof(out->fingerprint));
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+static bool pack_cache_write_meta(const char *path, const PackCacheMeta *meta) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return false;
+    char num[32];
+    cJSON_AddStringToObject(root, "game_id", meta->game_id);
+    cJSON_AddStringToObject(root, "version_id", meta->version_id);
+    snprintf(num, sizeof(num), "%llu", (unsigned long long)meta->size);
+    cJSON_AddStringToObject(root, "size", num);
+    snprintf(num, sizeof(num), "%llu", (unsigned long long)meta->mtime_ms);
+    cJSON_AddStringToObject(root, "mtime_ms", num);
+    snprintf(num, sizeof(num), "%llu", (unsigned long long)meta->files);
+    cJSON_AddStringToObject(root, "files", num);
+    snprintf(num, sizeof(num), "%llu", (unsigned long long)meta->zip_bytes);
+    cJSON_AddStringToObject(root, "zip_bytes", num);
+    if (meta->fingerprint[0]) cJSON_AddStringToObject(root, "fingerprint", meta->fingerprint);
+    char *js = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!js) return false;
+    bool ok = sv_write_entire_file(path, js, strlen(js));
+    free(js);
+    return ok;
+}
+
+// True only when the cached archive exists and was built from the current source tree.
+static bool pack_cache_valid(const SvBackupVersion *ver, const char *cache_dir,
+                             char *out_zip, size_t zip_cap, uint64_t *out_bytes) {
+    char meta_path[SV_MAX_PATH];
+    pack_cache_paths(ver, cache_dir, out_zip, zip_cap, meta_path, sizeof(meta_path));
+    uint64_t size = 0, mtime = 0, files = 0;
+    sv_walk_stats(ver->full_path, false, &size, &mtime, &files);
+    if (files == 0) return false;
+    PackCacheMeta meta;
+    if (!pack_cache_read_meta(meta_path, &meta)) return false;
+    if (strcmp(meta.game_id, ver->game_id) != 0) return false;
+    if (strcmp(meta.version_id, ver->version_id) != 0) return false;
+    if (meta.size != size || meta.mtime_ms != mtime || meta.files != files) return false;
+    if (ver->source_fingerprint[0] && meta.fingerprint[0] &&
+        strcmp(ver->source_fingerprint, meta.fingerprint) != 0) return false;
+    uint64_t zsize = 0, zmt = 0, zfiles = 0;
+    sv_walk_stats(out_zip, false, &zsize, &zmt, &zfiles);
+    if (zfiles != 1 || zsize == 0 || zsize != meta.zip_bytes) return false;
+    if (out_bytes) *out_bytes = zsize;
+    return true;
+}
+
+uint64_t sv_pack_cache_trim(const char *cache_dir, uint64_t max_bytes) {
+    if (!cache_dir || !cache_dir[0]) return 0;
+    char pattern[SV_MAX_PATH];
+    sv_path_join(pattern, sizeof(pattern), cache_dir, "*.zip");
+    wchar_t *wp = sv_utf8_to_wide(pattern);
+    if (!wp) return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    PackCacheEntry *entries = nullptr;
+    size_t count = 0, cap = 0;
+    uint64_t total = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            PackCacheEntry *nb = (PackCacheEntry *)realloc(entries, ncap * sizeof(PackCacheEntry));
+            if (!nb) break;
+            entries = nb;
+            cap = ncap;
+        }
+        size_t nl = wcslen(fd.cFileName);
+        if (nl >= sizeof(entries[count].name) / sizeof(wchar_t)) nl = sizeof(entries[count].name) / sizeof(wchar_t) - 1;
+        memcpy(entries[count].name, fd.cFileName, nl * sizeof(wchar_t));
+        entries[count].name[nl] = L'\0';
+        entries[count].bytes = sz;
+        entries[count].ft = fd.ftLastWriteTime;
+        total += sz;
+        ++count;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    uint64_t removed = 0;
+    if (count > 1) {
+        qsort(entries, count, sizeof(PackCacheEntry), pack_cache_cmp_age);
+    }
+    for (size_t i = 0; i < count && total > max_bytes; ++i) {
+        char leaf[600];
+        sv_wide_to_utf8_buf(entries[i].name, leaf, sizeof(leaf));
+        char zip_path[SV_MAX_PATH];
+        sv_path_join(zip_path, sizeof(zip_path), cache_dir, leaf);
+        char meta_path[SV_MAX_PATH + 8];
+        sv_strlcpy(meta_path, zip_path, sizeof(meta_path));
+        size_t zl = strlen(meta_path);
+        if (zl > 4) memcpy(meta_path + zl - 4, ".json", 6);
+        if (sv_remove_tree(zip_path)) {
+            removed += entries[i].bytes;
+            total -= entries[i].bytes;
+        }
+        sv_remove_tree(meta_path);
+    }
+    free(entries);
+    return removed;
+}
+
+bool sv_pack_cache_expected_zip_size(const SvBackupVersion *ver, const char *cache_dir, uint64_t *out_zip_bytes) {
+    if (out_zip_bytes) *out_zip_bytes = 0;
+    if (!ver || !cache_dir || !cache_dir[0]) return false;
+    char zip_path[SV_MAX_PATH];
+    uint64_t bytes = 0;
+    if (!pack_cache_valid(ver, cache_dir, zip_path, sizeof(zip_path), &bytes)) return false;
+    if (out_zip_bytes) *out_zip_bytes = bytes;
+    return true;
+}
+
+bool sv_pack_version_zip_cached(const SvBackupVersion *ver, const char *cache_dir,
+                                char *out_zip, size_t out_cap,
+                                uint64_t *out_zip_bytes, bool *out_reused) {
+    if (out_reused) *out_reused = false;
+    if (out_zip_bytes) *out_zip_bytes = 0;
+    if (!ver || !out_zip || out_cap == 0) return false;
+    if (!cache_dir || !cache_dir[0]) return sv_pack_version_zip(ver, out_zip);
+    if (!sv_ensure_dir(cache_dir)) return false;
+
+    char zip_path[SV_MAX_PATH], meta_path[SV_MAX_PATH];
+    pack_cache_paths(ver, cache_dir, zip_path, sizeof(zip_path), meta_path, sizeof(meta_path));
+
+    // Serialize concurrent packers (cloud_upload_concurrency threads, and a second
+    // gamesaver_agent.exe run) so one thread packs while the others wait and then
+    // re-use the finished archive.
+    char mutex_name[128];
+    snprintf(mutex_name, sizeof(mutex_name), "Local\\GameSaver.Pack.%016llx",
+             (unsigned long long)pack_cache_hash(zip_path));
+    wchar_t *wm = sv_utf8_to_wide(mutex_name);
+    HANDLE mutex = wm ? CreateMutexW(nullptr, FALSE, wm) : nullptr;
+    free(wm);
+    if (mutex) (void)WaitForSingleObject(mutex, 600000);
+
+    bool ok = false;
+    uint64_t cached_bytes = 0;
+    if (pack_cache_valid(ver, cache_dir, zip_path, sizeof(zip_path), &cached_bytes)) {
+        sv_strlcpy(out_zip, zip_path, out_cap);
+        if (out_zip_bytes) *out_zip_bytes = cached_bytes;
+        if (out_reused) *out_reused = true;
+        ok = true;
+    } else {
+        uint64_t pre_size = 0, pre_mtime = 0, pre_files = 0;
+        sv_walk_stats(ver->full_path, false, &pre_size, &pre_mtime, &pre_files);
+        char tmp_path[SV_MAX_PATH + 64];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%lu_%lu", zip_path,
+                 (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
+        if (sv_pack_version_zip(ver, tmp_path)) {
+            uint64_t post_size = 0, post_mtime = 0, post_files = 0;
+            sv_walk_stats(ver->full_path, false, &post_size, &post_mtime, &post_files);
+            bool stable = (pre_files == post_files && pre_size == post_size && pre_mtime == post_mtime);
+            if (stable && move_path(tmp_path, zip_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                uint64_t zsize = 0, zmt = 0, zfiles = 0;
+                sv_walk_stats(zip_path, false, &zsize, &zmt, &zfiles);
+                PackCacheMeta meta;
+                memset(&meta, 0, sizeof(meta));
+                sv_strlcpy(meta.game_id, ver->game_id, sizeof(meta.game_id));
+                sv_strlcpy(meta.version_id, ver->version_id, sizeof(meta.version_id));
+                meta.size = post_size;
+                meta.mtime_ms = post_mtime;
+                meta.files = post_files;
+                meta.zip_bytes = zsize;
+                if (ver->source_fingerprint[0]) sv_strlcpy(meta.fingerprint, ver->source_fingerprint, sizeof(meta.fingerprint));
+                (void)pack_cache_write_meta(meta_path, &meta);
+                sv_strlcpy(out_zip, zip_path, out_cap);
+                if (out_zip_bytes) *out_zip_bytes = zsize;
+                ok = true;
+            } else {
+                // Source changed while packing: do not cache a possibly mixed archive,
+                // but still hand the caller a freshly packed file for this upload.
+                sv_remove_tree(tmp_path);
+                if (sv_pack_version_zip(ver, out_zip)) ok = true;
+            }
+        }
+    }
+
+    if (mutex) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    }
+    return ok;
+}
+
 static bool valid_cloud_component(const char *part, size_t len) {
     return len && part[len - 1] != '.' && part[len - 1] != ' ' &&
            strcspn(part, "\\/:*?\"<>|") >= len;
@@ -1142,13 +1771,10 @@ bool sv_unpack_version_zip(const char *zip_path, const char *backup_dir, const c
             part += len + 1;
         }
         if (!ok || strlen(stage) + strlen(rel) + 2 > SV_MAX_PATH) { ok = false; break; }
-        size_t size = 0;
-        void *data = mz_zip_reader_extract_to_heap(&zip, i, &size, 0);
         char dst[SV_MAX_PATH];
         sv_path_join(dst, sizeof(dst), stage, rel);
-        ok = data && sv_write_entire_file(dst, data, size);
-        mz_free(data);
-        if (sv_strcasecmp(rel, "backup_info.json") == 0) metadata = true;
+        ok = zip_extract_entry_to_path(&zip, i, dst);
+        if (ok && sv_strcasecmp(rel, "backup_info.json") == 0) metadata = true;
     }
     mz_zip_reader_end(&zip);
     fclose(zfp);

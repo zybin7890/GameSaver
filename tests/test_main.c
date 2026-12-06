@@ -161,10 +161,10 @@ static void test_config_roundtrip(const char *root) {
     SvConfig def_cfg;
     sv_config_defaults(&def_cfg);
     CHECK(!def_cfg.redundant_cloud_backup, "redundant_cloud_backup defaults to false");
-    CHECK(def_cfg.local_backup_concurrency == 2 &&
-          def_cfg.cloud_upload_concurrency == 2 &&
-          def_cfg.cloud_download_concurrency == 2,
-          "Concurrency defaults are 2");
+    CHECK(def_cfg.local_backup_concurrency == 12 &&
+          def_cfg.cloud_upload_concurrency == 12 &&
+          def_cfg.cloud_download_concurrency == 12,
+          "Concurrency defaults are 12");
     CHECK(strcmp(def_cfg.onedrive.remote_folder, "game_saver") == 0 &&
           strcmp(def_cfg.gdrive.remote_folder, "game_saver") == 0,
           "Default remote_folder is game_saver");
@@ -183,7 +183,7 @@ static void test_config_roundtrip(const char *root) {
     CHECK(sv_config_load(&clamped, clamp_path), "Load clamping test config");
     CHECK(clamped.redundant_cloud_backup == true, "redundant_cloud_backup=true loaded");
     CHECK(clamped.local_backup_concurrency == 1, "local_backup_concurrency clamped min to 1");
-    CHECK(clamped.cloud_upload_concurrency == 16, "cloud_upload_concurrency clamped max to 16");
+    CHECK(clamped.cloud_upload_concurrency == 32, "cloud_upload_concurrency clamped max to 32");
     CHECK(clamped.cloud_download_concurrency == 6, "cloud_download_concurrency=6 preserved");
     CHECK(strcmp(clamped.onedrive.remote_folder, "game_saver") == 0, "Legacy unconfigured SaveVault normalized to game_saver");
     CHECK(strcmp(clamped.gdrive.remote_folder, "custom_saves") == 0, "Configured custom remote_folder slashes trimmed");
@@ -278,9 +278,12 @@ static void test_backup_restore_pin_export(const char *root) {
     sv_backup_groups_free(groups, gcnt);
 
     // Backup v3 & v4 -> max_backups=2 non-permanent, plus 1 pinned -> total 3 versions must remain, v1 MUST survive!
+    // Content must change between backups: dedup skips identical fingerprints.
     Sleep(50);
+    sv_write_entire_file(save_file, "LEVEL_30_SILVER", 15);
     CHECK(sv_backup_game(&cfg, &dg, v3, sizeof(v3), err, sizeof(err)) == SV_OK, "Backup v3");
     Sleep(50);
+    sv_write_entire_file(save_file, "LEVEL_40_BRONZE", 15);
     char v4[32] = "";
     CHECK(sv_backup_game(&cfg, &dg, v4, sizeof(v4), err, sizeof(err)) == SV_OK, "Backup v4");
 
@@ -360,6 +363,90 @@ static void test_backup_restore_pin_export(const char *root) {
     sv_backup_groups_free(groups, gcnt);
     free(dg.paths);
     sv_launcher_free(&li);
+}
+
+static void test_backup_dedup_skips_unchanged(const char *root) {
+    printf("--- test_backup_dedup_skips_unchanged ---\n");
+    char game_dir[SV_MAX_PATH], save_dir[SV_MAX_PATH], save_file[SV_MAX_PATH];
+    sv_path_join(game_dir, sizeof(game_dir), root, "DedupGame");
+    sv_path_join(save_dir, sizeof(save_dir), game_dir, "Saves");
+    sv_ensure_dir(save_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "slot.dat");
+    sv_write_entire_file(save_file, "DEDUP_PAYLOAD_V1", 16);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "DedupBackups");
+    cfg.max_backups = 10;
+
+    SvDetectedGame dg = {0};
+    sv_strlcpy(dg.entry.id, "custom_dedup_1", sizeof(dg.entry.id));
+    sv_strlcpy(dg.entry.title, "Dedup Test", sizeof(dg.entry.title));
+    sv_strlcpy(dg.entry.install_folder, "DedupGame", sizeof(dg.entry.install_folder));
+    sv_strlcpy(dg.entry.install_path, game_dir, sizeof(dg.entry.install_path));
+    dg.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+    dg.path_count = 1;
+    sv_strlcpy(dg.paths[0].template_str, "Saves", sizeof(dg.paths[0].template_str));
+    sv_strlcpy(dg.paths[0].final_template, "Saves", sizeof(dg.paths[0].final_template));
+    sv_strlcpy(dg.paths[0].resolved, save_dir, sizeof(dg.paths[0].resolved));
+    dg.paths[0].type = SV_PATH_DIR;
+
+    char v1[32] = "", err[256] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v1, sizeof(v1), err, sizeof(err)) == SV_OK && v1[0], "First backup creates version");
+
+    // Unchanged content: second backup must be skipped and report the same version id.
+    char v2[32] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v2, sizeof(v2), err, sizeof(err)) == SV_OK, "Unchanged backup returns SV_OK");
+    CHECK(strcmp(v1, v2) == 0, "Unchanged backup returns latest version id");
+
+    SvBackupGameGroup *groups = nullptr;
+    size_t gcnt = 0;
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 1,
+          "No duplicate version created for unchanged content");
+    if (gcnt == 1 && groups[0].version_count == 1) {
+        CHECK(groups[0].versions[0].source_fingerprint[0] != '\0', "backup_info.json carries source_fingerprint");
+    }
+    sv_backup_groups_free(groups, gcnt);
+
+    // Changed content: new version created.
+    Sleep(50);
+    sv_write_entire_file(save_file, "DEDUP_PAYLOAD_V2", 16);
+    char v3[32] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v3, sizeof(v3), err, sizeof(err)) == SV_OK && strcmp(v3, v1) != 0,
+          "Changed content creates a new version");
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 2,
+          "Two versions after content change");
+    sv_backup_groups_free(groups, gcnt);
+
+    // Legacy backup_info.json without source_fingerprint must fall back to a normal backup.
+    char info_path[SV_MAX_PATH];
+    char gpath[SV_MAX_PATH], vpath[SV_MAX_PATH];
+    sv_path_join(gpath, sizeof(gpath), cfg.backup_dir, "custom_dedup_1");
+    sv_path_join(vpath, sizeof(vpath), gpath, v3);
+    sv_path_join(info_path, sizeof(info_path), vpath, "backup_info.json");
+    char *raw = nullptr;
+    CHECK(sv_read_entire_file(info_path, &raw, nullptr), "Read backup_info.json");
+    char *hit = strstr(raw, "\"source_fingerprint\"");
+    if (hit) {
+        char *q1 = strchr(hit + strlen("\"source_fingerprint\""), '"');
+        if (q1) {
+            char *q2 = strchr(q1 + 1, '"');
+            if (q2 && q2 > q1) {
+                memmove(q1 + 1, q2, strlen(q2) + 1); // empty the value, JSON stays valid
+                sv_write_entire_file(info_path, raw, strlen(raw));
+            }
+        }
+    }
+    free(raw);
+    char v4[32] = "";
+    CHECK(sv_backup_game(&cfg, &dg, v4, sizeof(v4), err, sizeof(err)) == SV_OK && v4[0] && strcmp(v4, v3) != 0,
+          "Legacy backup without fingerprint backs up normally");
+    CHECK(sv_list_backups(&cfg, &groups, &gcnt) && gcnt == 1 && groups[0].version_count == 3,
+          "Legacy fallback created third version");
+    sv_backup_groups_free(groups, gcnt);
+
+    sv_remove_tree(cfg.backup_dir);
+    free(dg.paths);
 }
 
 static void test_manifest_yaml_parser(const char *root) {
@@ -900,16 +987,33 @@ static void test_agent_e2e_game_exit_backup(const char *root) {
     wchar_t *wexe = sv_utf8_to_wide(dummy_exe);
     wchar_t cmd[SV_MAX_PATH + 64];
     _snwprintf(cmd, SV_MAX_PATH + 64, L"\"%ls\" --dummy-game 1400", wexe);
-    free(wexe);
     STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE };
     PROCESS_INFORMATION pi = {0};
     BOOL spawned = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CHECK(spawned != FALSE, "Spawned dummy game process");
     if (spawned) {
+        PROCESS_INFORMATION second = {0};
+        _snwprintf(cmd, SV_MAX_PATH + 64, L"\"%ls\" --dummy-game 3500", wexe);
+        BOOL overlapping = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                         nullptr, nullptr, &si, &second);
+        CHECK(overlapping, "Spawned overlapping process for the same game");
         WaitForSingleObject(pi.hProcess, 8000);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        if (overlapping) {
+            Sleep(900);
+            SvBackupGameGroup *early = nullptr;
+            size_t early_count = 0;
+            sv_list_backups(&cfg, &early, &early_count);
+            CHECK(early_count == 0 && sv_agent_query_status(&st) && st.active_games == 1,
+                  "First process exit leaves the game active without creating a backup");
+            sv_backup_groups_free(early, early_count);
+            WaitForSingleObject(second.hProcess, 8000);
+            CloseHandle(second.hThread);
+            CloseHandle(second.hProcess);
+        }
     }
+    free(wexe);
 
     // Wait up to 4s for agent settle + auto backup + cloud upload
     SvBackupGameGroup *groups = nullptr;
@@ -1061,7 +1165,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
     CHECK(sv_config_save(&def_cfg, scfg_path), "Save scheduled config");
     SvConfig loaded = {0};
     CHECK(sv_config_load(&loaded, scfg_path) &&
-          loaded.scheduled_sync_enabled == true &&
+          loaded.scheduled_sync_enabled == false &&
           loaded.scheduled_type == SV_SCHED_TYPE_DAILY_AT &&
           loaded.scheduled_interval_min == 30 &&
           loaded.scheduled_hour == 21 &&
@@ -1069,7 +1173,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
           loaded.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR &&
           loaded.scheduled_anchor_unix == 1796149000ULL &&
           loaded.last_scheduled_run_unix == 1796150000ULL,
-          "Load scheduled config preserves enabled, type, interval, HH:MM, action, anchor, last_run");
+          "Load scheduled config forces scheduled_sync_enabled=false while preserving metadata");
 
     // Clamping test
     char sclamp_path[SV_MAX_PATH];
@@ -1304,50 +1408,17 @@ static void test_scheduled_sync_and_progress(const char *root) {
     bool launched = sv_agent_launch_if_needed();
     CHECK(launched, "Launch isolated gamesaver_agent.exe for scheduled E2E");
     if (launched) {
-        bool agent_ran_sched = false;
-        uint64_t first_run_ts = 0;
-        for (int i = 0; i < 60; ++i) {
-            SvAgentStatus ast = {0};
-            if (sv_agent_query_status(&ast) && ast.connected && !ast.sched_running && ast.last_scheduled_run_unix > 0) {
-                agent_ran_sched = true;
-                first_run_ts = ast.last_scheduled_run_unix;
-                break;
-            }
-            Sleep(100);
-        }
-        CHECK(agent_ran_sched, "Background agent automatically ran due scheduled backup+upload");
+        // Blind periodic scheduled sync is intentionally disabled; verify agent stays idle without blind backup.
+        Sleep(1200);
         SvBackupGameGroup *bg = nullptr;
         size_t bgc = 0;
-        CHECK(sv_list_backups(&acfg, &bg, &bgc) && bgc == 1 && bg[0].version_count == 1,
-              "Agent scheduled run produced local backup");
+        CHECK(sv_list_backups(&acfg, &bg, &bgc) && bgc == 0,
+              "Background agent does not run blind periodic scheduled backups");
         sv_backup_groups_free(bg, bgc);
-        SvConfig reloaded_acfg;
-        CHECK(sv_config_load(&reloaded_acfg, nullptr) && reloaded_acfg.last_scheduled_run_unix > 0,
-              "Agent persisted last_scheduled_run_unix to config.json");
 
-        // Trigger explicit RUN_SCHED command when interval has not elapsed
-        Sleep(1100);
-        sv_write_entire_file(save_file, "SCHED_SAVE_V2", 13);
         char reply[64] = "";
         CHECK(sv_agent_send_cmd("RUN_SCHED", reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0,
-              "Agent accepts RUN_SCHED IPC command");
-        bool run_sched_done = false;
-        for (int i = 0; i < 60; ++i) {
-            SvAgentStatus ast = {0};
-            if (sv_agent_query_status(&ast) && ast.connected && !ast.sched_running &&
-                ast.last_scheduled_run_unix >= first_run_ts) {
-                SvBackupGameGroup *bg2 = nullptr;
-                size_t bgc2 = 0;
-                if (sv_list_backups(&acfg, &bg2, &bgc2) && bgc2 == 1 && bg2[0].version_count == 2) {
-                    run_sched_done = true;
-                    sv_backup_groups_free(bg2, bgc2);
-                    break;
-                }
-                sv_backup_groups_free(bg2, bgc2);
-            }
-            Sleep(100);
-        }
-        CHECK(run_sched_done, "Agent RUN_SCHED executed forced scheduled backup+upload immediately");
+              "Agent safely acknowledges legacy RUN_SCHED IPC command");
 
         sv_agent_send_cmd("QUIT", nullptr, 0);
         Sleep(250);
@@ -1587,6 +1658,110 @@ static void test_retention_pruning_local_and_cloud(const char *root) {
     WSACleanup();
 }
 
+static void test_pack_cache_zip_reuse(const char *root) {
+    printf("--- test_pack_cache_zip_reuse ---\n");
+    char rroot[SV_MAX_PATH], cache_dir[SV_MAX_PATH];
+    sv_path_join(rroot, sizeof(rroot), root, "PackCacheTest");
+    sv_ensure_dir(rroot);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), rroot, "Backups");
+    const char *gid = "steam_888001";
+    const char *vid = "2026-12-02_09-30-00";
+    make_synthetic_backup_ver(&cfg, gid, "Cache Game", vid, "CACHE_PAYLOAD_V1");
+
+    SvBackupVersion ver;
+    memset(&ver, 0, sizeof(ver));
+    sv_strlcpy(ver.game_id, gid, sizeof(ver.game_id));
+    sv_strlcpy(ver.version_id, vid, sizeof(ver.version_id));
+    sv_path_join(ver.full_path, sizeof(ver.full_path), cfg.backup_dir, gid);
+    sv_path_join(ver.full_path, sizeof(ver.full_path), ver.full_path, vid);
+    sv_path_join(cache_dir, sizeof(cache_dir), rroot, "PackCache");
+
+    char zip1[SV_MAX_PATH] = "";
+    uint64_t bytes1 = 0;
+    bool reused1 = true;
+    bool ok1 = sv_pack_version_zip_cached(&ver, cache_dir, zip1, sizeof(zip1), &bytes1, &reused1);
+    CHECK(ok1 && !reused1 && bytes1 > 0 && sv_file_exists(zip1),
+          "Pack cache: first call packs a fresh archive into the cache");
+
+    uint64_t expect = 0;
+    bool exp_ok = sv_pack_cache_expected_zip_size(&ver, cache_dir, &expect);
+    CHECK(exp_ok && expect == bytes1, "Pack cache: expected zip size matches the cached archive");
+
+    char zip2[SV_MAX_PATH] = "";
+    uint64_t bytes2 = 0;
+    bool reused2 = false;
+    bool ok2 = sv_pack_version_zip_cached(&ver, cache_dir, zip2, sizeof(zip2), &bytes2, &reused2);
+    CHECK(ok2 && reused2, "Pack cache: unchanged source reuses the cached archive");
+    CHECK(bytes2 == bytes1 && strcmp(zip1, zip2) == 0,
+          "Pack cache: reuse resolves to the same cache path and byte size");
+
+    char src_save[SV_MAX_PATH], src_dir[SV_MAX_PATH];
+    sv_path_join(src_dir, sizeof(src_dir), ver.full_path, "path1");
+    sv_path_join(src_save, sizeof(src_save), src_dir, "save.bin");
+    sv_write_entire_file(src_save, "CACHE_PAYLOAD_V2_CHANGED", 24);
+    char zip3[SV_MAX_PATH] = "";
+    uint64_t bytes3 = 0;
+    bool reused3 = true;
+    bool ok3 = sv_pack_version_zip_cached(&ver, cache_dir, zip3, sizeof(zip3), &bytes3, &reused3);
+    CHECK(ok3 && !reused3, "Pack cache: changed source content forces a repack");
+
+    uint64_t freed = sv_pack_cache_trim(cache_dir, 0);
+    CHECK(freed > 0 && !sv_file_exists(zip3), "Pack cache: trim with a zero budget evicts cached archives");
+}
+
+static void test_backup_ex2_noise_and_cloud_auto_route(const char *root) {
+    printf("--- test_backup_ex2_noise_and_cloud_auto_route ---\n");
+    char game_dir[SV_MAX_PATH], save_dir[SV_MAX_PATH], sav_file[SV_MAX_PATH], log_file[SV_MAX_PATH];
+    sv_path_join(game_dir, sizeof(game_dir), root, "NoiseGame");
+    sv_path_join(save_dir, sizeof(save_dir), game_dir, "Saves");
+    sv_ensure_dir(save_dir);
+    sv_path_join(sav_file, sizeof(sav_file), save_dir, "slot0.sav");
+    sv_write_entire_file(sav_file, "REAL_SAVE_V1", 12);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "BackupsEx2");
+
+    SvDetectedGame dg = {0};
+    sv_strlcpy(dg.entry.id, "custom_noise_1", sizeof(dg.entry.id));
+    sv_strlcpy(dg.entry.title, "Noise Test", sizeof(dg.entry.title));
+    dg.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+    dg.path_count = 1;
+    sv_strlcpy(dg.paths[0].template_str, "{{p|game}}\\Saves", sizeof(dg.paths[0].template_str));
+    sv_strlcpy(dg.paths[0].final_template, "{{p|game}}\\Saves", sizeof(dg.paths[0].final_template));
+    sv_strlcpy(dg.paths[0].resolved, save_dir, sizeof(dg.paths[0].resolved));
+    dg.paths[0].type = SV_PATH_DIR;
+
+    char v1[32] = "", v2[32] = "", v3[32] = "", err[256] = "";
+    bool created1 = false, created2 = true, created3 = false;
+    SvStatus st1 = sv_backup_game_ex2(&cfg, &dg, v1, sizeof(v1), nullptr, nullptr, 0, 1, &created1, true, err, sizeof(err));
+    CHECK(st1 == SV_OK && created1, "sv_backup_game_ex2 creates first backup with out_created=true");
+
+    // Add volatile noise (.log) — should NOT trigger a new backup
+    sv_path_join(log_file, sizeof(log_file), save_dir, "engine_debug.log");
+    sv_write_entire_file(log_file, "NOISE_ONLY_LOG", 14);
+    SvStatus st2 = sv_backup_game_ex2(&cfg, &dg, v2, sizeof(v2), nullptr, nullptr, 0, 1, &created2, true, err, sizeof(err));
+    CHECK(st2 == SV_OK && !created2, "sv_backup_game_ex2 ignores volatile .log noise and sets out_created=false");
+
+    // Modify actual .sav file — MUST trigger a new backup
+    Sleep(1100);
+    sv_write_entire_file(sav_file, "REAL_SAVE_V2_CHANGED", 20);
+    SvStatus st3 = sv_backup_game_ex2(&cfg, &dg, v3, sizeof(v3), nullptr, nullptr, 0, 1, &created3, true, err, sizeof(err));
+    CHECK(st3 == SV_OK && created3 && strcmp(v1, v3) != 0, "sv_backup_game_ex2 creates new backup when .sav changes");
+    free(dg.paths);
+
+    // Verify cloud auto-route respects force_api_mode vs local sync folder
+    SvConfig rcfg;
+    sv_config_defaults(&rcfg);
+    rcfg.gdrive.force_api_mode = true;
+    rcfg.gdrive.use_local_sync = true;
+    sv_cloud_auto_resolve_modes(&rcfg);
+    CHECK(!rcfg.gdrive.use_local_sync, "sv_cloud_auto_resolve_modes honors force_api_mode=true");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && strcmp(argv[1], "--dummy-game") == 0) {
@@ -1608,6 +1783,11 @@ int main(int argc, char **argv) {
     sv_path_join(isolated_appdata, sizeof(isolated_appdata), root, "IsolatedAppData");
     sv_ensure_dir(isolated_appdata);
     SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", isolated_appdata);
+    /* Isolate the machine-wide cloud work-slot mutexes so a live GameSaver instance
+       sleeping through a long cloud operation cannot block this suite. */
+    char slot_ns[128];
+    snprintf(slot_ns, sizeof(slot_ns), "Local\\GameSaverTest.%lu", (unsigned long)GetTickCount());
+    SetEnvironmentVariableA("GAMESAVER_SLOT_NAMESPACE", slot_ns);
     printf("Game Saver C23 Test Suite (temp=%s)\n", root);
 
     test_util_and_dpapi();
@@ -1616,6 +1796,7 @@ int main(int argc, char **argv) {
     test_game_sorting(root);
     test_placeholders_glob_and_reg(root);
     test_backup_restore_pin_export(root);
+    test_backup_dedup_skips_unchanged(root);
     test_manifest_yaml_parser(root);
     test_poster_resolution(root);
     test_webdav_sync_roundtrip(root);
@@ -1624,6 +1805,8 @@ int main(int argc, char **argv) {
     test_scheduled_sync_and_progress(root);
     test_uninstalled_save_equal_treatment(root);
     test_retention_pruning_local_and_cloud(root);
+    test_pack_cache_zip_reuse(root);
+    test_backup_ex2_noise_and_cloud_auto_route(root);
 
     sv_remove_tree(root);
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);

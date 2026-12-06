@@ -116,6 +116,8 @@ typedef enum HitAction {
     ACT_TOGGLE_OD,
     ACT_QUICK_OD,
     ACT_PICK_OD_DIR,
+    ACT_OPEN_OD_DIR,
+    ACT_TOGGLE_OD_FORCE_API,
     ACT_DISCONNECT_OD,
     ACT_AUTH_OD,
     ACT_TEST_OD,
@@ -124,6 +126,8 @@ typedef enum HitAction {
     ACT_TOGGLE_GD,
     ACT_QUICK_GD,
     ACT_PICK_GD_DIR,
+    ACT_OPEN_GD_DIR,
+    ACT_TOGGLE_GD_FORCE_API,
     ACT_DISCONNECT_GD,
     ACT_IMPORT_GD_JSON,
     ACT_AUTH_GD,
@@ -463,7 +467,7 @@ static void get_edit_text_utf8(EditId id, char *out, size_t cap) {
 }
 
 static int clamp_conc_ui(int v) {
-    return (v < 1) ? 1 : (v > 16 ? 16 : v);
+    return (v < 1) ? 1 : (v > 32 ? 32 : v);
 }
 
 static bool is_numeric_edit(EditId id) {
@@ -1213,6 +1217,7 @@ typedef struct ParallelBackupCtx {
     size_t count;
     volatile LONG next_idx;
     volatile LONG ok_count;
+    volatile LONG created_count;
     volatile LONG done_count;
 } ParallelBackupCtx;
 
@@ -1237,11 +1242,14 @@ static DWORD WINAPI parallel_backup_worker(LPVOID param) {
         if (idx < 0 || (size_t)idx >= ctx->count) break;
         LONG prev_done = InterlockedCompareExchange(&ctx->done_count, 0, 0);
         char ver[32] = "", err[256] = "";
-        if (sv_backup_game_ex(ctx->cfg, &ctx->games[idx], ver, sizeof(ver),
-                              parallel_backup_prog_adapter, ctx,
-                              (int)prev_done, (int)ctx->count,
-                              err, sizeof(err)) == SV_OK) {
+        bool created = false;
+        if (sv_backup_game_ex2(ctx->cfg, &ctx->games[idx], ver, sizeof(ver),
+                               parallel_backup_prog_adapter, ctx,
+                               (int)prev_done, (int)ctx->count,
+                               &created, true,
+                               err, sizeof(err)) == SV_OK) {
             InterlockedIncrement(&ctx->ok_count);
+            if (created) InterlockedIncrement(&ctx->created_count);
         }
         LONG done = InterlockedIncrement(&ctx->done_count);
         const SvGameEntry *e = &ctx->games[idx].entry;
@@ -1312,11 +1320,9 @@ static DWORD WINAPI async_worker_thread(LPVOID param) {
             else if (sv_strcasecmp(pl, "Xbox") == 0) ++n_xbox;
             else ++n_other;
         }
-        SV_LOG_INFO("扫描", "%s完成: 检测到 %zu 款 (Steam=%d, Epic=%d, EA=%d, Ubisoft=%d, Rockstar=%d, Xbox=%d, 其他=%d)",
-                    deep ? "全库深度扫描" : "快速扫描", res->new_det_cnt,
-                    n_steam, n_epic, n_ea, n_ubi, n_rsg, n_xbox, n_other);
-        snprintf(res->msg, sizeof(res->msg), "%s完成，检测到 %zu 款游戏存档",
-                 deep ? "全库深度扫描" : "快速扫描", res->new_det_cnt);
+        SV_LOG_INFO("扫描", "扫描完成: 检测到 %zu 款 (Steam=%d, Epic=%d, EA=%d, Ubisoft=%d, Rockstar=%d, Xbox=%d, 其他=%d)",
+                    res->new_det_cnt, n_steam, n_epic, n_ea, n_ubi, n_rsg, n_xbox, n_other);
+        snprintf(res->msg, sizeof(res->msg), "扫描完成，检测到 %zu 款游戏存档", res->new_det_cnt);
     } else if (job->task == WTASK_UPDATE_DB) {
         char appdata[SV_MAX_PATH], yaml_path[SV_MAX_PATH];
         sv_get_appdata_dir(appdata, sizeof(appdata));
@@ -1339,22 +1345,29 @@ static DWORD WINAPI async_worker_thread(LPVOID param) {
         }
     } else if (job->task == WTASK_BACKUP_ONE && job->has_single_game) {
         char ver[32] = "", err[256] = "";
-        SvStatus st = sv_backup_game_ex(&job->cfg, &job->single_game, ver, sizeof(ver),
-                                        ui_worker_progress_cb, nullptr, 0, 1, err, sizeof(err));
+        bool created = false;
+        SvStatus st = sv_backup_game_ex2(&job->cfg, &job->single_game, ver, sizeof(ver),
+                                         ui_worker_progress_cb, nullptr, 0, 1,
+                                         &created, false, err, sizeof(err));
         if (st == SV_OK) {
-            int up = 0, down = 0;
-            if (job->cfg.auto_sync_after_backup &&
-                (job->cfg.webdav.enabled || job->cfg.onedrive.enabled || job->cfg.gdrive.enabled)) {
-                sv_cloud_sync_game_ex(&job->cfg, SV_CLOUD_NONE, job->cfg.sync_mode,
-                                      job->single_game.entry.id, ui_worker_progress_cb, nullptr,
-                                      &up, &down, err, sizeof(err));
+            if (!created) {
+                res->ok = true;
+                sv_strlcpy(res->msg, "存档无变化，已跳过重复备份", sizeof(res->msg));
+            } else {
+                int up = 0, down = 0;
+                if (job->cfg.auto_sync_after_backup &&
+                    (job->cfg.webdav.enabled || job->cfg.onedrive.enabled || job->cfg.gdrive.enabled)) {
+                    sv_cloud_sync_game_ex(&job->cfg, SV_CLOUD_NONE, job->cfg.sync_mode,
+                                          job->single_game.entry.id, ui_worker_progress_cb, nullptr,
+                                          &up, &down, err, sizeof(err));
+                }
+                char disp_ver[32];
+                sv_format_version_display(ver, disp_ver, sizeof(disp_ver));
+                res->ok = true;
+                res->reload_backups = true;
+                if (up > 0) snprintf(res->msg, sizeof(res->msg), "备份完成 (%s) 并已同步云端", disp_ver);
+                else snprintf(res->msg, sizeof(res->msg), "备份完成: %s", disp_ver);
             }
-            char disp_ver[32];
-            sv_format_version_display(ver, disp_ver, sizeof(disp_ver));
-            res->ok = true;
-            res->reload_backups = true;
-            if (up > 0) snprintf(res->msg, sizeof(res->msg), "备份完成 (%s) 并已同步云端", disp_ver);
-            else snprintf(res->msg, sizeof(res->msg), "备份完成: %s", disp_ver);
         } else {
             sv_strlcpy(res->msg, err[0] ? err : "备份失败", sizeof(res->msg));
         }
@@ -1365,26 +1378,30 @@ static DWORD WINAPI async_worker_thread(LPVOID param) {
             .count = job->batch_count,
             .next_idx = 0,
             .ok_count = 0,
+            .created_count = 0,
             .done_count = 0,
         };
         int conc = job->cfg.local_backup_concurrency;
         if (conc < 1) conc = 1;
-        if (conc > 16) conc = 16;
+        if (conc > 32) conc = 32;
         size_t nw = job->batch_count < (size_t)conc ? job->batch_count : (size_t)conc;
         if (nw == 1) {
             parallel_backup_worker(&bctx);
         } else if (nw > 1) {
-            HANDLE hs[16] = {0};
+            HANDLE hs[32] = {0};
             for (size_t i = 0; i < nw; ++i) hs[i] = CreateThread(nullptr, 0, parallel_backup_worker, &bctx, 0, nullptr);
             for (size_t i = 0; i < nw; ++i) {
                 if (hs[i]) { WaitForSingleObject(hs[i], INFINITE); CloseHandle(hs[i]); }
             }
         }
-        SV_LOG_INFO("备份", "批量本地备份完成: %ld/%zu 款成功 (并发=%zu)", bctx.ok_count, job->batch_count, nw);
+        LONG skipped_count = bctx.ok_count - bctx.created_count;
+        if (skipped_count < 0) skipped_count = 0;
+        SV_LOG_INFO("备份", "批量并行备份完成: 新建 %ld 款, 无变化跳过 %ld 款 (总计 %zu 款, 并发=%zu)",
+                    bctx.created_count, skipped_count, job->batch_count, nw);
         int up = 0, down = 0;
         SvStatus sync_st = SV_OK;
         char sync_err[256] = "";
-        bool has_cloud = job->cfg.auto_sync_after_backup &&
+        bool has_cloud = bctx.created_count > 0 && job->cfg.auto_sync_after_backup &&
                          (job->cfg.webdav.enabled || job->cfg.onedrive.enabled || job->cfg.gdrive.enabled);
         if (has_cloud) {
             sync_st = sv_cloud_sync_all_ex(&job->cfg, SV_CLOUD_NONE, job->cfg.sync_mode,
@@ -1392,13 +1409,18 @@ static DWORD WINAPI async_worker_thread(LPVOID param) {
                                            &up, &down, sync_err, sizeof(sync_err));
         }
         res->ok = bctx.ok_count > 0 && (!has_cloud || sync_st == SV_OK);
-        res->reload_backups = true;
-        if (has_cloud && sync_st != SV_OK) {
-            snprintf(res->msg, sizeof(res->msg), "已备份 %ld 款，但云同步异常: %.120s", bctx.ok_count, sync_err[0] ? sync_err : "请检查云端设置");
+        res->reload_backups = (bctx.created_count > 0);
+        if (bctx.created_count == 0) {
+            snprintf(res->msg, sizeof(res->msg), "检查完成：%ld 款游戏存档均无变化，无需重复备份", skipped_count);
+        } else if (has_cloud && sync_st != SV_OK) {
+            snprintf(res->msg, sizeof(res->msg), "新建 %ld 款备份（跳过 %ld 款无变化），但云同步异常: %.110s",
+                     bctx.created_count, skipped_count, sync_err[0] ? sync_err : "请检查云端设置");
         } else if (has_cloud) {
-            snprintf(res->msg, sizeof(res->msg), "并行备份完成: %ld 款成功（云同步上传 %d, 下载 %d）", bctx.ok_count, up, down);
+            snprintf(res->msg, sizeof(res->msg), "并行备份完成：新建 %ld 款（跳过 %ld 款），云同步上传 %d",
+                     bctx.created_count, skipped_count, up);
         } else {
-            snprintf(res->msg, sizeof(res->msg), "并行备份完成: %ld 款成功（并发 %zu）", bctx.ok_count, nw);
+            snprintf(res->msg, sizeof(res->msg), "并行备份完成：新建 %ld 款（跳过 %ld 款，并发 %zu）",
+                     bctx.created_count, skipped_count, nw);
         }
     } else if (job->task == WTASK_RESTORE_ONE && job->has_restore_ver) {
         bool conflict = false;
@@ -1644,7 +1666,7 @@ static void start_simple_task(WorkerTask task, const char *busy_msg) {
     spawn_worker_job(job, busy_msg);
 }
 
-static const char *active_cloud_label(const SvConfig *cfg) {
+[[maybe_unused]] static const char *active_cloud_label(const SvConfig *cfg) {
     if (!cfg) return "未启用";
     static const SvCloudProvider kAll[3] = {SV_CLOUD_WEBDAV, SV_CLOUD_ONEDRIVE, SV_CLOUD_GDRIVE};
     SvCloudProvider chosen = SV_CLOUD_NONE;
@@ -2100,22 +2122,16 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                   (int)g_app.cfg.view_mode, true);
 
     float ty = cy + 42.0f;
-    float search_w = fminf(280.0f, cw - 346.0f);
+    float search_w = fminf(260.0f, cw - 446.0f);
+    if (search_w < 140.0f) search_w = 140.0f;
     draw_textbox(pal, EDIT_SEARCH, cx, ty, search_w, 32, "搜索游戏名称...", true);
     float bx = cx + search_w + 10.0f;
-    draw_button(pal, bx, ty, 96, 32, "扫描刷新", false, false, ACT_SCAN_FAST, 0, nullptr);
-    draw_button(pal, bx + 104, ty, 102, 32, "更新游戏库", false, false, ACT_UPDATE_DB, 0, nullptr);
+    draw_button(pal, bx, ty, 90, 32, "扫描刷新", false, false, ACT_SCAN_FAST, 0, nullptr);
+    draw_button(pal, bx + 98, ty, 98, 32, "更新游戏库", false, false, ACT_UPDATE_DB, 0, nullptr);
+    draw_button(pal, bx + 204, ty, 94, 32, "打开备份夹", false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
     draw_button(pal, rx - 116, ty, 116, 32, "一键全部备份", true, false, ACT_BACKUP_ALL, 0, nullptr);
 
-    float path_y = ty + 42;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "本机备份位置：", cx, path_y, 108, 32,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    float path_x = cx + 110, path_w = cw - 324;
-    draw_textbox(pal, EDIT_BACKUP_DIR, path_x, path_y, path_w, 32, "输入或选择本机备份存储文件夹...", true);
-    draw_button(pal, rx - 204, path_y, 98, 32, "选择文件夹", false, false, ACT_BROWSE_BACKUP_DIR, 0, nullptr);
-    draw_button(pal, rx - 98, path_y, 98, 32, "打开备份夹", false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
-
-    float filter_y = path_y + 42.0f;
+    float filter_y = ty + 42.0f;
     ui_draw_text(&g_app.ren, g_app.ren.tf_body, "排序方式：", cx, filter_y, 76, 28,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     static const DropdownItem kSortItems[] = {
@@ -2584,164 +2600,173 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
     float y = cy + 44.0f - g_app.scroll_y[TAB_CLOUD];
     float half_w = (cw - 56) * 0.5f;
 
-    // 0A. Multi-Cloud Backup ("多重备份") & Cloud Concurrency Strip
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 72, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 72, 8.0f, pal->card_border, 1.0f);
+    // 0. Cloud Routing & Multi-Cloud Policy Strip (concise, zero duplicate controls)
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 70, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 70, 8.0f, pal->card_border, 1.0f);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "多重备份", cx + 14, y + 10, 68, 26,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "多重云备份", cx + 14, y + 10, 84, 26,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 84, y + 13, g_app.cfg.redundant_cloud_backup, ACT_TOGGLE_REDUNDANT_CLOUD, 0, nullptr);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "备份到多个网盘（默认关）", cx + 132, y + 10, 210, 26,
+    draw_toggle(pal, cx + 100, y + 13, g_app.cfg.redundant_cloud_backup, ACT_TOGGLE_REDUNDANT_CLOUD, 0, nullptr);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "同时同步到多个已启用网盘", cx + 148, y + 10, 210, 26,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    bool cloud_conc_vis = (y + 36.0f > cy + 40.0f && y + 10.0f < cy + ch);
-    draw_concurrency_input(pal, cx + cw - 262.0f, y + 10.0f, "上传并发:", 62.0f, EDIT_UPLOAD_CONC, cloud_conc_vis);
-    draw_concurrency_input(pal, cx + cw - 134.0f, y + 10.0f, "下载并发:", 62.0f, EDIT_DOWNLOAD_CONC, cloud_conc_vis);
+    char route_pill[96];
+    snprintf(route_pill, sizeof(route_pill), "已启用 %d/3 · 仅在游戏退出且存档变化后同步", enabled_clouds);
+    draw_badge(pal, cx + cw - 294, y + 12, 274, 22, route_pill, pal->accent, pal->badge_bg);
 
     char mc_msg[256];
-    if (g_app.cfg.redundant_cloud_backup) {
-        snprintf(mc_msg, sizeof(mc_msg),
-                 "多重备份已开启：当前已启用 %d/3 个网盘，每款游戏保留最新 %d 个备份（超出自动删除旧版）",
-                 enabled_clouds, g_app.cfg.max_backups);
-    } else {
-        snprintf(mc_msg, sizeof(mc_msg),
-                 "当前为单网盘模式（多重备份：关）：主网盘 [%s]，每款保留最新 %d 个备份；开启「多重备份」可同步至多网盘",
-                 active_cloud_label(&g_app.cfg), g_app.cfg.max_backups);
-    }
+    snprintf(mc_msg, sizeof(mc_msg),
+             "智能路由：检测到本机谷歌/微软云盘客户端时自动交由同步文件夹托管；未安装客户端时自动使用内置 OAuth API（并发数在「后台设置」调整）");
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, mc_msg, cx + 14, y + 40, cw - 36, 22,
-                 g_app.cfg.redundant_cloud_backup ? pal->accent : pal->text_secondary,
-                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    y += 84.0f;
+                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    y += 82.0f;
 
-    // 0B. Scheduled Sync & Upload Backup Card ("定时同步 / 上传备份")
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 114, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 114, 8.0f, pal->card_border, 1.0f);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "定时同步 / 上传备份", cx + 14, y + 10, 146, 26,
+    // 1. Google Drive Card (Auto Client Folder Delegation -> OAuth API Fallback)
+    bool gd_local = g_app.cfg.gdrive.use_local_sync && g_app.cfg.gdrive.local_sync_dir[0];
+    float gd_h = g_app.gd_show_advanced ? 196.0f : 122.0f;
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_border, 1.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "Google Drive", cx + 16, y + 12, 132, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 162, y + 13, g_app.cfg.scheduled_sync_enabled, ACT_TOGGLE_SCHED_ENABLED, 0, nullptr);
-
-    bool sched_running = (InterlockedCompareExchange(&g_app.sched_worker_busy, 0, 0) != 0) ||
-                         (g_app.agent_status.connected && g_app.agent_status.sched_running);
-    char sched_badge[64];
-    if (sched_running) {
-        sv_strlcpy(sched_badge, "定时执行中...", sizeof(sched_badge));
-    } else if (g_app.cfg.scheduled_sync_enabled) {
-        if (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT) {
-            snprintf(sched_badge, sizeof(sched_badge), "已开启 · 每日 %02d:%02d",
-                     g_app.cfg.scheduled_hour, g_app.cfg.scheduled_minute);
-        } else {
-            snprintf(sched_badge, sizeof(sched_badge), "已开启 · 每 %d 分钟",
-                     g_app.cfg.scheduled_interval_min);
-        }
+    if (gd_local) {
+        draw_badge(pal, cx + 150, y + 14, 178, 20, "客户端托管 · 本地同步夹", pal->success,
+                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
+    } else if (g_app.cfg.gdrive.account_email[0]) {
+        draw_badge(pal, cx + 150, y + 14, 220, 20, g_app.cfg.gdrive.account_email, pal->success,
+                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
+        draw_button(pal, cx + 378, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_GD, 0, nullptr);
+    } else if (g_app.local_gd_available) {
+        draw_badge(pal, cx + 150, y + 14, 220, 20, "检测到本机客户端 (自动托管)", pal->accent, pal->badge_bg);
     } else {
-        sv_strlcpy(sched_badge, "未开启", sizeof(sched_badge));
+        draw_badge(pal, cx + 150, y + 14, 178, 20, "未检测到客户端 · OAuth API", pal->text_secondary, pal->ctrl_bg);
     }
-    D2D1_COLOR_F sb_fg = sched_running ? pal->accent : (g_app.cfg.scheduled_sync_enabled ? pal->success : pal->text_tertiary);
-    D2D1_COLOR_F sb_bg = sched_running
-                             ? pal->badge_bg
-                             : (g_app.cfg.scheduled_sync_enabled
-                                    ? (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f }
-                                    : pal->ctrl_bg);
-    draw_badge(pal, cx + 212, y + 12, 168, 22, sched_badge, sb_fg, sb_bg);
-    draw_button(pal, cx + cw - 128, y + 10, 108, 26, "立即执行一次", false, false, ACT_RUN_SCHED_NOW, 0, nullptr);
+    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.gdrive.enabled, ACT_TOGGLE_GD, 0, nullptr);
 
-    bool sched_row2_vis = (y + 70.0f > cy + 40.0f && y + 44.0f < cy + ch);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "定时模式:", cx + 14, y + 44, 62, 26,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kSchedActionItems[] = {
-        {"备份并上传", SV_SCHED_BACKUP_AND_UPLOAD},
-        {"仅上传备份", SV_SCHED_CLOUD_UPLOAD_ONLY},
-        {"双向同步", SV_SCHED_CLOUD_SYNC_BIDIR},
-    };
-    draw_dropdown(pal, DD_SCHED_ACTION, cx + 78, y + 44, 120, 26, nullptr,
-                  kSchedActionItems, (int)(sizeof(kSchedActionItems) / sizeof(kSchedActionItems[0])),
-                  (int)g_app.cfg.scheduled_action, sched_row2_vis);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "触发方式:", cx + 208, y + 44, 62, 26,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kSchedTypeItems[] = {
-        {"按时间间隔", SV_SCHED_TYPE_INTERVAL},
-        {"每日时间点", SV_SCHED_TYPE_DAILY_AT},
-    };
-    draw_dropdown(pal, DD_SCHED_TYPE, cx + 272, y + 44, 118, 26, nullptr,
-                  kSchedTypeItems, (int)(sizeof(kSchedTypeItems) / sizeof(kSchedTypeItems[0])),
-                  (int)g_app.cfg.scheduled_type, sched_row2_vis);
-
-    float rx_card = cx + cw - 20.0f;
-    if (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT) {
-        static const DropdownItem kTimePresetItems[] = {
-            {"00:00", 0}, {"08:00", 480}, {"12:00", 720}, {"18:00", 1080},
-            {"21:00", 1260}, {"22:00", 1320}, {"23:00", 1380},
-        };
-        int cur_hm = g_app.cfg.scheduled_hour * 60 + g_app.cfg.scheduled_minute;
-        char tp_lbl[32] = "常用时间";
-        for (int i = 0; i < (int)(sizeof(kTimePresetItems) / sizeof(kTimePresetItems[0])); ++i) {
-            if (kTimePresetItems[i].value == cur_hm) {
-                snprintf(tp_lbl, sizeof(tp_lbl), "预设 %s", kTimePresetItems[i].label);
-                break;
-            }
-        }
-        draw_dropdown(pal, DD_SCHED_TIME_PRESET, rx_card - 258.0f, y + 44.0f, 110.0f, 26.0f,
-                      tp_lbl, kTimePresetItems, (int)(sizeof(kTimePresetItems) / sizeof(kTimePresetItems[0])),
-                      cur_hm, sched_row2_vis);
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "时间点:", rx_card - 138.0f, y + 44.0f, 48.0f, 26.0f,
-                     pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_SCHED_HOUR, rx_card - 88.0f, y + 44.0f, 38.0f, 26.0f, "22", sched_row2_vis);
-        ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, ":", rx_card - 50.0f, y + 44.0f, 12.0f, 26.0f,
-                     pal->text_primary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_SCHED_MIN, rx_card - 38.0f, y + 44.0f, 38.0f, 26.0f, "00", sched_row2_vis);
+    char gd_sub[SV_MAX_PATH + 128];
+    if (gd_local) {
+        char gd_target[SV_MAX_PATH] = "";
+        sv_path_join(gd_target, sizeof(gd_target), g_app.cfg.gdrive.local_sync_dir,
+                     g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "GameSaver");
+        snprintf(gd_sub, sizeof(gd_sub), "同步目录：%s（由 Google Drive 客户端自动后台上传，无 API 配额限制）", gd_target);
+    } else if (g_app.cfg.gdrive.account_email[0]) {
+        snprintf(gd_sub, sizeof(gd_sub), "当前通过内置 OAuth API 同步（远程目录：%s）",
+                 g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "game_saver");
     } else {
-        static const DropdownItem kIntervalPresetItems[] = {
-            {"每 15 分钟", 15}, {"每 30 分钟", 30}, {"每 1 小时", 60},
-            {"每 3 小时", 180}, {"每 6 小时", 360}, {"每 12 小时", 720}, {"每 24 小时", 1440},
-        };
-        const char *preset_lbl = "自定义间隔";
-        for (int i = 0; i < (int)(sizeof(kIntervalPresetItems) / sizeof(kIntervalPresetItems[0])); ++i) {
-            if (kIntervalPresetItems[i].value == g_app.cfg.scheduled_interval_min) {
-                preset_lbl = kIntervalPresetItems[i].label;
-                break;
-            }
-        }
-        draw_dropdown(pal, DD_SCHED_PRESET, rx_card - 250.0f, y + 44.0f, 114.0f, 26.0f,
-                      preset_lbl, kIntervalPresetItems, (int)(sizeof(kIntervalPresetItems) / sizeof(kIntervalPresetItems[0])),
-                      g_app.cfg.scheduled_interval_min, sched_row2_vis);
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "间隔(分):", rx_card - 126.0f, y + 44.0f, 62.0f, 26.0f,
-                     pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_SCHED_INTERVAL, rx_card - 62.0f, y + 44.0f, 62.0f, 26.0f, "60", sched_row2_vis);
+        sv_strlcpy(gd_sub, "未检测到本机 Google Drive 客户端：可点击「浏览器一键登录」通过 OAuth API 同步，或手动指定同步文件夹", sizeof(gd_sub));
     }
-
-    const char *sched_hint = (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT)
-                                 ? "24小时制 (00:00 ~ 23:59)，到达设定时间点自动执行"
-                                 : "可从下拉快选常用间隔，或直接输入分钟数 (1 ~ 1440)";
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sched_hint, cx + 14.0f, y + 78.0f, 304.0f, 22.0f,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, gd_sub, cx + 16, y + 40, cw - 40, 18,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    char last_buf[32] = "", next_buf[32] = "", sched_time_str[160] = "";
-    uint64_t next_u = g_app.cfg.scheduled_sync_enabled
-                          ? sv_schedule_next_run_unix(&g_app.cfg, sv_now_unix_sec())
-                          : 0;
-    if (g_app.cfg.last_scheduled_run_unix > 0) {
-        sv_format_time_ms(g_app.cfg.last_scheduled_run_unix * 1000ULL, last_buf, sizeof(last_buf));
-        if (next_u > 0) {
-            sv_format_time_ms(next_u * 1000ULL, next_buf, sizeof(next_buf));
-            snprintf(sched_time_str, sizeof(sched_time_str), "上次: %s · 下次: %s", last_buf, next_buf);
-        } else {
-            snprintf(sched_time_str, sizeof(sched_time_str), "上次执行: %s", last_buf);
-        }
-    } else if (next_u > 0) {
-        sv_format_time_ms(next_u * 1000ULL, next_buf, sizeof(next_buf));
-        snprintf(sched_time_str, sizeof(sched_time_str), "尚未执行 · 下次: %s", next_buf);
+    if (gd_local) {
+        draw_button(pal, cx + 16, y + 70, 128, 30, "打开同步文件夹", true, false, ACT_OPEN_GD_DIR, 0, nullptr);
+        draw_button(pal, cx + 152, y + 70, 108, 30, "更改同步目录", false, false, ACT_PICK_GD_DIR, 0, nullptr);
+        draw_button(pal, cx + 268, y + 70, 82, 30, "测试状态", false, false, ACT_TEST_GD, 0, nullptr);
+        draw_button(pal, cx + 358, y + 70, 82, 30,
+                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
+                    false, false, ACT_SYNC_GD, 0, nullptr);
     } else {
-        sv_strlcpy(sched_time_str, "上次执行: 尚未执行", sizeof(sched_time_str));
+        draw_button(pal, cx + 16, y + 70, 198, 30, "浏览器一键登录 Google Drive", true, false, ACT_QUICK_GD, 0, nullptr);
+        draw_button(pal, cx + 222, y + 70, 96, 30, "绑定本地目录", false, false, ACT_PICK_GD_DIR, 0, nullptr);
+        draw_button(pal, cx + 326, y + 70, 82, 30, "导入 JSON", false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
+        draw_button(pal, cx + 416, y + 70, 56, 30, "测试", false, false, ACT_TEST_GD, 0, nullptr);
+        draw_button(pal, cx + 480, y + 70, 56, 30,
+                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "备份" : "同步",
+                    false, false, ACT_SYNC_GD, 0, nullptr);
     }
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sched_time_str, cx + 320.0f, y + 78.0f, cw - 340.0f, 22.0f,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    y += 126.0f;
+    draw_button(pal, cx + cw - 134, y + 70, 110, 30,
+                g_app.gd_show_advanced ? "收起高级 ▲" : "高级选项 ▼",
+                false, false, ACT_TOGGLE_GD_ADV, 0, nullptr);
 
-    // 1. WebDAV Card
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 176, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 176, 8.0f, pal->card_border, 1.0f);
+    if (g_app.gd_show_advanced) {
+        float gw1 = (cw - 320.0f) * 0.52f;
+        float gw2 = (cw - 320.0f) * 0.48f;
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Google Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 112, 280, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_textbox(pal, EDIT_GD_CID, cx + 16, y + 132, gw1, 30, "留空使用内置浏览器登录", y + 162 > cy + 40 && y + 132 < cy + ch);
+
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Client Secret", cx + 24 + gw1, y + 112, 160, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_textbox(pal, EDIT_GD_SECRET, cx + 24 + gw1, y + 132, gw2, 30, "留空使用内置配置", y + 162 > cy + 40 && y + 132 < cy + ch);
+
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 270, y + 112, 100, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_textbox(pal, EDIT_GD_FOLDER, cx + cw - 270, y + 132, 100, 30, "GameSaver", y + 162 > cy + 40 && y + 132 < cy + ch);
+
+        draw_button(pal, cx + cw - 160, y + 132, 136, 30,
+                    g_app.cfg.gdrive.force_api_mode ? "恢复自动客户端托管" : "强制使用 OAuth API",
+                    false, false, ACT_TOGGLE_GD_FORCE_API, 0, nullptr);
+    }
+    y += gd_h + 14.0f;
+
+    // 2. OneDrive Card (Auto Client Folder Delegation -> OAuth API Fallback)
+    bool od_local = g_app.cfg.onedrive.use_local_sync && g_app.cfg.onedrive.local_sync_dir[0];
+    float od_h = g_app.od_show_advanced ? 196.0f : 122.0f;
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_border, 1.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "OneDrive", cx + 16, y + 12, 104, 24,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (od_local) {
+        draw_badge(pal, cx + 124, y + 14, 178, 20, "客户端托管 · 本地同步夹", pal->success,
+                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
+    } else if (g_app.cfg.onedrive.account_email[0]) {
+        draw_badge(pal, cx + 124, y + 14, 220, 20, g_app.cfg.onedrive.account_email, pal->success,
+                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
+        draw_button(pal, cx + 352, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_OD, 0, nullptr);
+    } else if (g_app.local_od_available) {
+        draw_badge(pal, cx + 124, y + 14, 220, 20, "检测到本机客户端 (自动托管)", pal->accent, pal->badge_bg);
+    } else {
+        draw_badge(pal, cx + 124, y + 14, 178, 20, "未检测到客户端 · OAuth API", pal->text_secondary, pal->ctrl_bg);
+    }
+    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.onedrive.enabled, ACT_TOGGLE_OD, 0, nullptr);
+
+    char od_sub[SV_MAX_PATH + 128];
+    if (od_local) {
+        char od_target[SV_MAX_PATH] = "";
+        sv_path_join(od_target, sizeof(od_target), g_app.cfg.onedrive.local_sync_dir,
+                     g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "GameSaver");
+        snprintf(od_sub, sizeof(od_sub), "同步目录：%s（由 OneDrive 客户端自动后台上传）", od_target);
+    } else if (g_app.cfg.onedrive.account_email[0]) {
+        snprintf(od_sub, sizeof(od_sub), "未安装本机 OneDrive 客户端，已自动通过内置 OAuth API 同步（远程目录：%s）",
+                 g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "game_saver");
+    } else {
+        sv_strlcpy(od_sub, "未检测到本机 OneDrive 客户端：点击「浏览器一键登录 OneDrive」通过内置 OAuth API 同步，或绑定本地目录", sizeof(od_sub));
+    }
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, od_sub, cx + 16, y + 40, cw - 40, 18,
+                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    if (od_local) {
+        draw_button(pal, cx + 16, y + 70, 128, 30, "打开同步文件夹", true, false, ACT_OPEN_OD_DIR, 0, nullptr);
+        draw_button(pal, cx + 152, y + 70, 108, 30, "更改同步目录", false, false, ACT_PICK_OD_DIR, 0, nullptr);
+        draw_button(pal, cx + 268, y + 70, 82, 30, "测试状态", false, false, ACT_TEST_OD, 0, nullptr);
+        draw_button(pal, cx + 358, y + 70, 82, 30,
+                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
+                    false, false, ACT_SYNC_OD, 0, nullptr);
+    } else {
+        draw_button(pal, cx + 16, y + 70, 174, 30, "浏览器一键登录 OneDrive", true, false, ACT_QUICK_OD, 0, nullptr);
+        draw_button(pal, cx + 198, y + 70, 104, 30, "绑定本地目录", false, false, ACT_PICK_OD_DIR, 0, nullptr);
+        draw_button(pal, cx + 310, y + 70, 78, 30, "测试连接", false, false, ACT_TEST_OD, 0, nullptr);
+        draw_button(pal, cx + 396, y + 70, 78, 30,
+                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
+                    false, false, ACT_SYNC_OD, 0, nullptr);
+    }
+    draw_button(pal, cx + cw - 134, y + 70, 110, 30,
+                g_app.od_show_advanced ? "收起高级 ▲" : "高级选项 ▼",
+                false, false, ACT_TOGGLE_OD_ADV, 0, nullptr);
+
+    if (g_app.od_show_advanced) {
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Azure 应用 Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 112, 320, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_textbox(pal, EDIT_OD_CID, cx + 16, y + 132, cw - 360, 30, "留空自动使用内置浏览器 OAuth 登录", y + 162 > cy + 40 && y + 132 < cy + ch);
+
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 330, y + 112, 120, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw_textbox(pal, EDIT_OD_FOLDER, cx + cw - 330, y + 132, 150, 30, "game_saver", y + 162 > cy + 40 && y + 132 < cy + ch);
+
+        draw_button(pal, cx + cw - 170, y + 132, 146, 30,
+                    g_app.cfg.onedrive.force_api_mode ? "恢复自动客户端托管" : "强制使用 OAuth API",
+                    false, false, ACT_TOGGLE_OD_FORCE_API, 0, nullptr);
+    }
+    y += od_h + 14.0f;
+
+    // 3. WebDAV Card
+    float wd_h = 176.0f;
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, wd_h, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, wd_h, 8.0f, pal->card_border, 1.0f);
     ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "WebDAV (坚果云 / Nextcloud / Alist / NAS)", cx + 16, y + 12, 400, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.webdav.enabled, ACT_TOGGLE_WD, 0, nullptr);
@@ -2759,102 +2784,10 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
     draw_button(pal, cx + cw - 104, y + 122, 80, 30,
                 g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
                 true, false, ACT_SYNC_WD, 0, nullptr);
-    y += 192.0f;
-
-    // 2. OneDrive Card (Browser 1-Click OAuth Login + Optional Local Dir / Custom Client)
-    float od_h = g_app.od_show_advanced ? 188.0f : 122.0f;
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "OneDrive", cx + 16, y + 12, 120, 24,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (g_app.cfg.onedrive.account_email[0]) {
-        draw_badge(pal, cx + 120, y + 14, 210, 20, g_app.cfg.onedrive.account_email, pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-        draw_button(pal, cx + 338, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_OD, 0, nullptr);
-    } else if (g_app.local_od_available) {
-        char det[192];
-        snprintf(det, sizeof(det), "已安装本机 OneDrive (%s)", g_app.local_od_email[0] ? g_app.local_od_email : "支持浏览器或本地同步");
-        draw_badge(pal, cx + 120, y + 14, 290, 20, det, pal->accent, pal->badge_bg);
-    }
-    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.onedrive.enabled, ACT_TOGGLE_OD, 0, nullptr);
-
-    const char *od_sub = g_app.cfg.onedrive.use_local_sync
-                             ? "当前模式: 本机 OneDrive 目录同步；也可点击「浏览器一键登录 OneDrive」直接云端授权"
-                             : "点击「浏览器一键登录 OneDrive」直接在浏览器中登录微软账号并授权，无需配置任何参数";
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, od_sub, cx + 16, y + 40, cw - 40, 18,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    draw_button(pal, cx + 16, y + 70, 174, 30, "浏览器一键登录 OneDrive", true, false, ACT_QUICK_OD, 0, nullptr);
-    draw_button(pal, cx + 198, y + 70, 104, 30, "绑定本地目录", false, false, ACT_PICK_OD_DIR, 0, nullptr);
-    draw_button(pal, cx + 310, y + 70, 78, 30, "测试连接", false, false, ACT_TEST_OD, 0, nullptr);
-    draw_button(pal, cx + 396, y + 70, 78, 30,
-                g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
-                false, false, ACT_SYNC_OD, 0, nullptr);
-    draw_button(pal, cx + cw - 154, y + 70, 130, 30,
-                g_app.od_show_advanced ? "收起高级 API ▲" : "高级 API 配置 ▼",
-                false, false, ACT_TOGGLE_OD_ADV, 0, nullptr);
-
-    if (g_app.od_show_advanced) {
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Azure 应用 Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 114, 320, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_OD_CID, cx + 16, y + 134, cw - 360, 30, "留空自动使用内置浏览器 OAuth 登录", y + 164 > cy + 40 && y + 134 < cy + ch);
-
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 330, y + 114, 120, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_OD_FOLDER, cx + cw - 330, y + 134, 150, 30, "game_saver", y + 164 > cy + 40 && y + 134 < cy + ch);
-
-        draw_button(pal, cx + cw - 170, y + 134, 146, 30, "浏览器 OAuth 授权", false, false, ACT_AUTH_OD, 0, nullptr);
-    }
-    y += od_h + 16.0f;
-
-    // 3. Google Drive Card (Browser 1-Click OAuth Login + Optional Local Dir / Custom JSON)
-    float gd_h = g_app.gd_show_advanced ? 188.0f : 122.0f;
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "Google Drive", cx + 16, y + 12, 150, 24,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (g_app.cfg.gdrive.account_email[0]) {
-        draw_badge(pal, cx + 150, y + 14, 210, 20, g_app.cfg.gdrive.account_email, pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-        draw_button(pal, cx + 368, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_GD, 0, nullptr);
-    } else if (g_app.local_gd_available) {
-        draw_badge(pal, cx + 150, y + 14, 250, 20, "已挂载本机 Google Drive", pal->accent, pal->badge_bg);
-    }
-    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.gdrive.enabled, ACT_TOGGLE_GD, 0, nullptr);
-
-    const char *gd_sub = g_app.cfg.gdrive.use_local_sync
-                             ? "当前模式: 本机 Google Drive 目录同步；也可点击「浏览器一键登录 Google Drive」"
-                             : "点击「浏览器一键登录 Google Drive」直接在浏览器中登入 Google 账号授权同步，无需手动填写参数";
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, gd_sub, cx + 16, y + 40, cw - 40, 18,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    draw_button(pal, cx + 16, y + 70, 206, 30, "浏览器一键登录 Google Drive", true, false, ACT_QUICK_GD, 0, nullptr);
-    draw_button(pal, cx + 228, y + 70, 96, 30, "绑定本地目录", false, false, ACT_PICK_GD_DIR, 0, nullptr);
-    draw_button(pal, cx + 330, y + 70, 82, 30, "导入 JSON", false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
-    draw_button(pal, cx + 418, y + 70, 56, 30, "测试", false, false, ACT_TEST_GD, 0, nullptr);
-    draw_button(pal, cx + 480, y + 70, 56, 30,
-                g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "备份" : "同步",
-                false, false, ACT_SYNC_GD, 0, nullptr);
-    draw_button(pal, cx + cw - 134, y + 70, 110, 30,
-                g_app.gd_show_advanced ? "收起高级 ▲" : "高级 API ▼",
-                false, false, ACT_TOGGLE_GD_ADV, 0, nullptr);
-
-    if (g_app.gd_show_advanced) {
-        float gw1 = (cw - 320.0f) * 0.52f;
-        float gw2 = (cw - 320.0f) * 0.48f;
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Google Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 114, 280, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_CID, cx + 16, y + 134, gw1, 30, "留空使用内置浏览器登录", y + 164 > cy + 40 && y + 134 < cy + ch);
-
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Client Secret", cx + 24 + gw1, y + 114, 160, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_SECRET, cx + 24 + gw1, y + 134, gw2, 30, "留空使用内置配置", y + 164 > cy + 40 && y + 134 < cy + ch);
-
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 270, y + 114, 100, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_FOLDER, cx + cw - 270, y + 134, 100, 30, "game_saver", y + 164 > cy + 40 && y + 134 < cy + ch);
-
-        draw_button(pal, cx + cw - 160, y + 134, 136, 30, "浏览器 OAuth 授权", false, false, ACT_AUTH_GD, 0, nullptr);
-    }
 
     ui_pop_clip(&g_app.ren);
     clip_hits_range(cloud_hit_start, cx, cy + 40.0f, cw, ch - 40.0f);
-    g_app.content_h[TAB_CLOUD] = (y + gd_h + g_app.scroll_y[TAB_CLOUD]) - (cy + 46.0f) + 24.0f;
+    g_app.content_h[TAB_CLOUD] = (y + wd_h + g_app.scroll_y[TAB_CLOUD]) - (cy + 46.0f) + 24.0f;
 }
 
 static void draw_tab_logs(const UiPalette *pal, float cx, float cy, float cw, float ch) {
@@ -2952,9 +2885,9 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
 
     float y = cy + 46.0f - g_app.scroll_y[TAB_SETTINGS];
 
-    // 1. Agent Status Card
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 186, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 186, 8.0f, pal->card_border, 1.0f);
+    // 1. Agent Status Card (full logs live in "运行日志" tab)
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 110, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 110, 8.0f, pal->card_border, 1.0f);
     ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "超轻量后台自动运行进程 (gamesaver_agent.exe)", cx + 16, y + 12, 410, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -2969,7 +2902,7 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
                  g_app.agent_status.watched_games,
                  g_app.agent_status.active_list[0] ? g_app.agent_status.active_list : "无");
     } else {
-        sv_strlcpy(info, "后台自动运行进程未启动。开启后将在游戏退出瞬间自动备份并同步到云端（仅占 ~1.5 MB 内存）。", sizeof(info));
+        sv_strlcpy(info, "后台自动运行进程未启动。开启后仅在游戏正常退出且存档发生变化时自动备份并同步（不盲目定时轮询）。", sizeof(info));
     }
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, info, cx + 16, y + 40, cw - 40, 20,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2980,13 +2913,7 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
         draw_button(pal, cx + 166, y + 66, 122, 30, g_app.agent_status.paused ? "恢复自动运行" : "暂停自动运行",
                     false, false, ACT_AGENT_PAUSE_RESUME, 0, nullptr);
     }
-
-    ui_fill_round_rect(&g_app.ren, cx + 16, y + 104, cw - 40, 68, 5.0f, pal->ctrl_bg);
-    const char *logs = (g_app.agent_status.connected && g_app.agent_status.recent_logs[0])
-                           ? g_app.agent_status.recent_logs : "暂无后台活动日志";
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, logs, cx + 24, y + 108, cw - 56, 60,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    y += 202.0f;
+    y += 124.0f;
 
     // 2. General & Theme Settings Card
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 254, 8.0f, pal->card_bg);
@@ -3029,7 +2956,7 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
     // 3. Concurrency Thread Settings Card (Multi-cloud lives in Cloud Sync tab)
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 84, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 84, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "并发线程设置 (1 ~ 16 并发)", cx + 16, y + 12, 360, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "并行加速设置 (1 ~ 32 并发，默认 12)", cx + 16, y + 12, 360, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     bool set_conc_vis = (y + 70.0f > cy + 40.0f && y + 44.0f < cy + ch);
@@ -3859,6 +3786,8 @@ static void execute_hit(const HitBox *hb) {
             notify_agent_reload_async();
             break;
         case ACT_QUICK_OD:
+            g_app.cfg.onedrive.force_api_mode = true;
+            g_app.cfg.onedrive.use_local_sync = false;
             sv_config_save(&g_app.cfg, nullptr);
             start_simple_task(WTASK_QUICK_OD, "正在打开浏览器，请登录微软账号授权 OneDrive...");
             break;
@@ -3867,7 +3796,10 @@ static void execute_hit(const HitBox *hb) {
             if (pick_folder_dialog(g_app.hwnd, L"选择本机 OneDrive 同步目录", dir, sizeof(dir))) {
                 char msg[256] = "";
                 SvStatus st = sv_onedrive_bind_local_dir(&g_app.cfg.onedrive, dir, msg, sizeof(msg));
-                if (st == SV_OK) set_cloud_provider_enabled(SV_CLOUD_ONEDRIVE, true);
+                if (st == SV_OK) {
+                    g_app.cfg.onedrive.force_api_mode = false;
+                    set_cloud_provider_enabled(SV_CLOUD_ONEDRIVE, true);
+                }
                 sv_config_save(&g_app.cfg, nullptr);
                 notify_agent_reload_async();
                 sync_edits_from_state();
@@ -3875,6 +3807,26 @@ static void execute_hit(const HitBox *hb) {
             }
             break;
         }
+        case ACT_OPEN_OD_DIR: {
+            char target[SV_MAX_PATH] = "";
+            sv_path_join(target, sizeof(target), g_app.cfg.onedrive.local_sync_dir,
+                         g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "GameSaver");
+            sv_ensure_dir(target);
+            wchar_t *wp = sv_utf8_to_wide(target);
+            if (!wp || (INT_PTR)ShellExecuteW(g_app.hwnd, L"open", wp, nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                show_toast(2, "无法打开 OneDrive 同步文件夹");
+            free(wp);
+            break;
+        }
+        case ACT_TOGGLE_OD_FORCE_API:
+            g_app.cfg.onedrive.force_api_mode = !g_app.cfg.onedrive.force_api_mode;
+            if (g_app.cfg.onedrive.force_api_mode) g_app.cfg.onedrive.use_local_sync = false;
+            sv_cloud_auto_resolve_modes(&g_app.cfg);
+            sv_config_save(&g_app.cfg, nullptr);
+            notify_agent_reload_async();
+            sync_edits_from_state();
+            show_toast(0, g_app.cfg.onedrive.use_local_sync ? "OneDrive 已切换为客户端同步文件夹托管" : "OneDrive 已切换为内置 OAuth API 模式");
+            break;
         case ACT_DISCONNECT_OD:
             memset(&g_app.cfg.onedrive, 0, sizeof(g_app.cfg.onedrive));
             sv_strlcpy(g_app.cfg.onedrive.remote_folder, "game_saver", sizeof(g_app.cfg.onedrive.remote_folder));
@@ -3913,6 +3865,8 @@ static void execute_hit(const HitBox *hb) {
             notify_agent_reload_async();
             break;
         case ACT_QUICK_GD:
+            g_app.cfg.gdrive.force_api_mode = true;
+            g_app.cfg.gdrive.use_local_sync = false;
             sv_config_save(&g_app.cfg, nullptr);
             start_simple_task(WTASK_QUICK_GD, "正在打开浏览器，请登入 Google 账号授权云端同步...");
             break;
@@ -3921,7 +3875,10 @@ static void execute_hit(const HitBox *hb) {
             if (pick_folder_dialog(g_app.hwnd, L"选择本机 Google Drive 同步目录", dir, sizeof(dir))) {
                 char msg[256] = "";
                 SvStatus st = sv_gdrive_bind_local_dir(&g_app.cfg.gdrive, dir, msg, sizeof(msg));
-                if (st == SV_OK) set_cloud_provider_enabled(SV_CLOUD_GDRIVE, true);
+                if (st == SV_OK) {
+                    g_app.cfg.gdrive.force_api_mode = false;
+                    set_cloud_provider_enabled(SV_CLOUD_GDRIVE, true);
+                }
                 sv_config_save(&g_app.cfg, nullptr);
                 notify_agent_reload_async();
                 sync_edits_from_state();
@@ -3929,6 +3886,26 @@ static void execute_hit(const HitBox *hb) {
             }
             break;
         }
+        case ACT_OPEN_GD_DIR: {
+            char target[SV_MAX_PATH] = "";
+            sv_path_join(target, sizeof(target), g_app.cfg.gdrive.local_sync_dir,
+                         g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "GameSaver");
+            sv_ensure_dir(target);
+            wchar_t *wp = sv_utf8_to_wide(target);
+            if (!wp || (INT_PTR)ShellExecuteW(g_app.hwnd, L"open", wp, nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                show_toast(2, "无法打开 Google Drive 同步文件夹");
+            free(wp);
+            break;
+        }
+        case ACT_TOGGLE_GD_FORCE_API:
+            g_app.cfg.gdrive.force_api_mode = !g_app.cfg.gdrive.force_api_mode;
+            if (g_app.cfg.gdrive.force_api_mode) g_app.cfg.gdrive.use_local_sync = false;
+            sv_cloud_auto_resolve_modes(&g_app.cfg);
+            sv_config_save(&g_app.cfg, nullptr);
+            notify_agent_reload_async();
+            sync_edits_from_state();
+            show_toast(0, g_app.cfg.gdrive.use_local_sync ? "Google Drive 已切换为客户端同步文件夹托管" : "Google Drive 已切换为内置 OAuth API 模式");
+            break;
         case ACT_DISCONNECT_GD:
             memset(&g_app.cfg.gdrive, 0, sizeof(g_app.cfg.gdrive));
             sv_strlcpy(g_app.cfg.gdrive.remote_folder, "game_saver", sizeof(g_app.cfg.gdrive.remote_folder));

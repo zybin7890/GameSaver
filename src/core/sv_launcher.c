@@ -808,6 +808,32 @@ static void detect_ea_gog_bnet_xbox_rstar(SvLauncherInfo *info, const char *loca
     enum_fixed_drive_roots(info, "Program Files\\Rockstar Games", "Rockstar Games", &info->rockstar_app_dirs, false);
 }
 
+static void index_registered_installs(SvLauncherInfo *info) {
+    const char *const roots[] = {
+        "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); ++i) {
+        SvStrList keys;
+        sv_strlist_init(&keys);
+        sv_reg_enum_subkeys(roots[i], &keys);
+        for (size_t j = 0; j < keys.count; ++j) {
+            char key[SV_MAX_PATH], path[SV_MAX_PATH], title[SV_MAX_NAME];
+            sv_path_join(key, sizeof(key), roots[i], keys.items[j]);
+            if (!sv_reg_read_str(key, "InstallLocation", path, sizeof(path)) ||
+                !sv_reg_read_str(key, "DisplayName", title, sizeof(title))) continue;
+            sv_path_normalize_win(path);
+            const char *name = strrchr(path, '\\');
+            if (!name || !name[1] || sv_strcasecmp(name + 1, title) ||
+                sv_strlist_contains_ci(&info->installed_folders, title) || !sv_dir_exists(path)) continue;
+            sv_strlist_push(&info->installed_folders, title);
+            sv_strlist_push(&info->installed_paths, path);
+        }
+        sv_strlist_free(&keys);
+    }
+}
+
 void sv_launcher_detect(SvLauncherInfo *info) {
     if (!info) return;
     sv_launcher_free(info);
@@ -876,6 +902,7 @@ void sv_launcher_detect(SvLauncherInfo *info) {
             }
         }
     }
+    index_registered_installs(info);
 }
 
 static bool path_matches_list(const SvStrList *list, const char *install_path) {

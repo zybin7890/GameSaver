@@ -12,6 +12,15 @@ SvStatus sv_backup_game_ex(const SvConfig *cfg, const SvDetectedGame *game,
                            int games_done_so_far, int games_total,
                            char *err_buf, size_t err_cap);
 
+SvStatus sv_backup_game_ex2(const SvConfig *cfg, const SvDetectedGame *game,
+                            char *out_version_id, size_t version_cap,
+                            SvProgressFn prog_fn, void *prog_ctx,
+                            int games_done_so_far, int games_total,
+                            bool *out_created, bool quiet_unchanged,
+                            char *err_buf, size_t err_cap);
+
+bool sv_dir_write_stable(const char *path);
+
 bool sv_list_backups(const SvConfig *cfg, SvBackupGameGroup **out_groups, size_t *out_count);
 void sv_backup_groups_free(SvBackupGameGroup *groups, size_t count);
 
@@ -40,6 +49,18 @@ SvStatus sv_import_archive(SvConfig *cfg, const char *zip_path, bool import_conf
 
 // Single-version ZIP packing/unpacking for cloud sync providers
 bool sv_pack_version_zip(const SvBackupVersion *ver, const char *out_zip_path);
+
+// Re-usable version ZIP cache for cloud sync uploads. sv_pack_version_zip_cached packs
+// into cache_dir and re-uses the previous archive when the source version tree is
+// unchanged (matching size/mtime/file count). out_zip receives the archive path.
+bool sv_pack_version_zip_cached(const SvBackupVersion *ver, const char *cache_dir,
+                                char *out_zip, size_t out_cap,
+                                uint64_t *out_zip_bytes, bool *out_reused);
+// Byte size of the cached archive for this version, if a valid cache entry exists.
+bool sv_pack_cache_expected_zip_size(const SvBackupVersion *ver, const char *cache_dir,
+                                     uint64_t *out_zip_bytes);
+// Delete oldest cache archives until the cache is at most max_bytes; returns bytes freed.
+uint64_t sv_pack_cache_trim(const char *cache_dir, uint64_t max_bytes);
 bool sv_unpack_version_zip(const char *zip_path, const char *backup_dir, const char *game_id, const char *version_id);
 
 // Version ordering & retention pruning (keeps newest cfg->max_backups unpinned versions + any pinned)

@@ -1,4 +1,5 @@
 #include "sv_config.h"
+#include "sv_cloud.h"
 #include "cJSON.h"
 
 #include <shlobj.h>
@@ -27,6 +28,8 @@ static void get_default_monitor_prefs_path(char *out, size_t cap) {
 void sv_config_defaults(SvConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
+    sv_strlist_init(&cfg->install_override_ids);
+    sv_strlist_init(&cfg->install_override_paths);
     char appdata[SV_MAX_PATH];
     sv_get_appdata_dir(appdata, sizeof(appdata));
     sv_path_join(cfg->backup_dir, sizeof(cfg->backup_dir), appdata, "Backups");
@@ -63,9 +66,12 @@ void sv_config_defaults(SvConfig *cfg) {
     cfg->scheduled_action = SV_SCHED_BACKUP_AND_UPLOAD;
     cfg->scheduled_anchor_unix = 0;
     cfg->last_scheduled_run_unix = 0;
-    cfg->local_backup_concurrency = 2;
-    cfg->cloud_upload_concurrency = 2;
-    cfg->cloud_download_concurrency = 2;
+    cfg->monitor_settle_ms = 3500;
+    cfg->local_backup_concurrency = 12;
+    cfg->cloud_upload_concurrency = 12;
+    cfg->cloud_download_concurrency = 12;
+    cfg->hash_algo = SV_HASH_SHA256;
+    cfg->verify_on_restore = true;
     sv_strlcpy(cfg->onedrive.remote_folder, "game_saver", sizeof(cfg->onedrive.remote_folder));
     sv_strlcpy(cfg->gdrive.remote_folder, "game_saver", sizeof(cfg->gdrive.remote_folder));
 }
@@ -164,9 +170,8 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "redundant_cloud_backup")) && cJSON_IsBool(it)) {
         cfg->redundant_cloud_backup = cJSON_IsTrue(it);
     }
-    if ((it = cJSON_GetObjectItemCaseSensitive(root, "scheduled_sync_enabled")) && cJSON_IsBool(it)) {
-        cfg->scheduled_sync_enabled = cJSON_IsTrue(it);
-    }
+    // Scheduled blind periodic backup/sync is permanently disabled; backups run on game exit when saves change.
+    cfg->scheduled_sync_enabled = false;
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "scheduled_type")) && cJSON_IsNumber(it)) {
         cfg->scheduled_type = (it->valueint == SV_SCHED_TYPE_DAILY_AT) ? SV_SCHED_TYPE_DAILY_AT : SV_SCHED_TYPE_INTERVAL;
     }
@@ -196,15 +201,25 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
     }
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "local_backup_concurrency")) && cJSON_IsNumber(it)) {
         int v = it->valueint;
-        cfg->local_backup_concurrency = (v < 1) ? 1 : (v > 16 ? 16 : v);
+        cfg->local_backup_concurrency = (v < 1) ? 1 : (v > 32 ? 32 : v);
     }
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "cloud_upload_concurrency")) && cJSON_IsNumber(it)) {
         int v = it->valueint;
-        cfg->cloud_upload_concurrency = (v < 1) ? 1 : (v > 16 ? 16 : v);
+        cfg->cloud_upload_concurrency = (v < 1) ? 1 : (v > 32 ? 32 : v);
     }
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "cloud_download_concurrency")) && cJSON_IsNumber(it)) {
         int v = it->valueint;
-        cfg->cloud_download_concurrency = (v < 1) ? 1 : (v > 16 ? 16 : v);
+        cfg->cloud_download_concurrency = (v < 1) ? 1 : (v > 32 ? 32 : v);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "hash_algo"))) {
+        if (cJSON_IsString(it) && it->valuestring) {
+            cfg->hash_algo = sv_hash_algo_from_id(it->valuestring);
+        } else if (cJSON_IsNumber(it) && it->valueint >= SV_HASH_NONE && it->valueint <= SV_HASH_SHA512) {
+            cfg->hash_algo = (SvHashAlgo)it->valueint;
+        }
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "verify_on_restore")) && cJSON_IsBool(it)) {
+        cfg->verify_on_restore = cJSON_IsTrue(it);
     }
 
     const cJSON *wd = cJSON_GetObjectItemCaseSensitive(root, "webdav");
@@ -222,6 +237,8 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
         if (cJSON_IsBool(en)) cfg->onedrive.enabled = cJSON_IsTrue(en);
         const cJSON *ul = cJSON_GetObjectItemCaseSensitive(od, "use_local_sync");
         if (cJSON_IsBool(ul)) cfg->onedrive.use_local_sync = cJSON_IsTrue(ul);
+        const cJSON *fa = cJSON_GetObjectItemCaseSensitive(od, "force_api_mode");
+        if (cJSON_IsBool(fa)) cfg->onedrive.force_api_mode = cJSON_IsTrue(fa);
         json_get_str(od, "local_sync_dir", cfg->onedrive.local_sync_dir, sizeof(cfg->onedrive.local_sync_dir));
         json_get_str(od, "client_id", cfg->onedrive.client_id, sizeof(cfg->onedrive.client_id));
         json_get_str(od, "remote_folder", cfg->onedrive.remote_folder, sizeof(cfg->onedrive.remote_folder));
@@ -239,6 +256,8 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
         if (cJSON_IsBool(en)) cfg->gdrive.enabled = cJSON_IsTrue(en);
         const cJSON *ul = cJSON_GetObjectItemCaseSensitive(gd, "use_local_sync");
         if (cJSON_IsBool(ul)) cfg->gdrive.use_local_sync = cJSON_IsTrue(ul);
+        const cJSON *fa = cJSON_GetObjectItemCaseSensitive(gd, "force_api_mode");
+        if (cJSON_IsBool(fa)) cfg->gdrive.force_api_mode = cJSON_IsTrue(fa);
         json_get_str(gd, "local_sync_dir", cfg->gdrive.local_sync_dir, sizeof(cfg->gdrive.local_sync_dir));
         json_get_str(gd, "client_id", cfg->gdrive.client_id, sizeof(cfg->gdrive.client_id));
         json_get_str(gd, "remote_folder", cfg->gdrive.remote_folder, sizeof(cfg->gdrive.remote_folder));
@@ -249,9 +268,20 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
         json_get_secret(gd, "access_token_dpapi", "access_token", cfg->gdrive.access_token, sizeof(cfg->gdrive.access_token));
         json_get_secret(gd, "refresh_token_dpapi", "refresh_token", cfg->gdrive.refresh_token, sizeof(cfg->gdrive.refresh_token));
     }
+    const cJSON *ov = cJSON_GetObjectItemCaseSensitive(root, "install_path_overrides");
+    if (cJSON_IsObject(ov)) {
+        const cJSON *child = nullptr;
+        cJSON_ArrayForEach(child, ov) {
+            if (!child->string || !child->string[0] || !cJSON_IsString(child) || !child->valuestring[0]) continue;
+            sv_strlist_push(&cfg->install_override_ids, child->string);
+            sv_strlist_push(&cfg->install_override_paths, child->valuestring);
+        }
+    }
+
     normalize_cfg_remote_folder(&cfg->onedrive);
     normalize_cfg_remote_folder(&cfg->gdrive);
     cfg->include_uninstalled = true;
+    sv_cloud_auto_resolve_modes(cfg);
     return true;
 }
 
@@ -270,6 +300,11 @@ static void add_secret_field(cJSON *obj, const char *dpapi_key, const char *plai
 
 static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_secrets) {
     cJSON *root = cJSON_CreateObject();
+    if (cfg->install_override_ids.count > 0 && cfg->install_override_ids.count == cfg->install_override_paths.count) {
+        cJSON *ov = cJSON_AddObjectToObject(root, "install_path_overrides");
+        for (size_t i = 0; i < cfg->install_override_ids.count; ++i)
+            cJSON_AddStringToObject(ov, cfg->install_override_ids.items[i], cfg->install_override_paths.items[i]);
+    }
     cJSON_AddStringToObject(root, "backup_dir", cfg->backup_dir);
     cJSON_AddStringToObject(root, "export_dir", cfg->export_dir);
     cJSON_AddStringToObject(root, "db_path", cfg->db_path);
@@ -300,6 +335,8 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON_AddNumberToObject(root, "local_backup_concurrency", cfg->local_backup_concurrency);
     cJSON_AddNumberToObject(root, "cloud_upload_concurrency", cfg->cloud_upload_concurrency);
     cJSON_AddNumberToObject(root, "cloud_download_concurrency", cfg->cloud_download_concurrency);
+    cJSON_AddStringToObject(root, "hash_algo", sv_hash_algo_id(cfg->hash_algo));
+    cJSON_AddBoolToObject(root, "verify_on_restore", cfg->verify_on_restore);
 
     cJSON *wd = cJSON_AddObjectToObject(root, "webdav");
     cJSON_AddBoolToObject(wd, "enabled", cfg->webdav.enabled);
@@ -310,6 +347,7 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON *od = cJSON_AddObjectToObject(root, "onedrive");
     cJSON_AddBoolToObject(od, "enabled", cfg->onedrive.enabled);
     cJSON_AddBoolToObject(od, "use_local_sync", cfg->onedrive.use_local_sync);
+    cJSON_AddBoolToObject(od, "force_api_mode", cfg->onedrive.force_api_mode);
     cJSON_AddStringToObject(od, "local_sync_dir", cfg->onedrive.local_sync_dir);
     cJSON_AddStringToObject(od, "client_id", cfg->onedrive.client_id);
     cJSON_AddStringToObject(od, "remote_folder", cfg->onedrive.remote_folder);
@@ -322,6 +360,7 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON *gd = cJSON_AddObjectToObject(root, "gdrive");
     cJSON_AddBoolToObject(gd, "enabled", cfg->gdrive.enabled);
     cJSON_AddBoolToObject(gd, "use_local_sync", cfg->gdrive.use_local_sync);
+    cJSON_AddBoolToObject(gd, "force_api_mode", cfg->gdrive.force_api_mode);
     cJSON_AddStringToObject(gd, "local_sync_dir", cfg->gdrive.local_sync_dir);
     cJSON_AddStringToObject(gd, "client_id", cfg->gdrive.client_id);
     cJSON_AddStringToObject(gd, "remote_folder", cfg->gdrive.remote_folder);

@@ -33,6 +33,7 @@ typedef enum SvStatus {
     SV_ERR_NOT_FOUND = -6,
     SV_ERR_CONFLICT = -7,
     SV_ERR_CANCELLED = -8,
+    SV_ERR_QUOTA = -9,
 } SvStatus;
 
 typedef enum SvPathType {
@@ -159,15 +160,29 @@ typedef struct SvBackupPathMeta {
     SvPathType type;
 } SvBackupPathMeta;
 
+typedef enum SvHashAlgo {
+    SV_HASH_NONE   = 0,
+    SV_HASH_CRC32  = 1,
+    SV_HASH_XXH64  = 2,
+    SV_HASH_MD5    = 3,
+    SV_HASH_SHA1   = 4,
+    SV_HASH_SHA256 = 5,
+    SV_HASH_SHA512 = 6,
+} SvHashAlgo;
+
 typedef struct SvBackupVersion {
     char game_id[SV_MAX_ID];
     char game_title[SV_MAX_NAME];
     char version_id[32];          // "YYYY-MM-DD_HH-mm-ss"
     char full_path[SV_MAX_PATH];
     char note[256];
+    char source_fingerprint[65];  // Hex fingerprint of source save content ("" for legacy backups)
     uint64_t size_bytes;
     uint64_t created_ms;
     bool is_permanent;
+    SvHashAlgo hash_algo;         // SV_HASH_NONE for legacy backups without checksum
+    char checksum[132];           // Hex digest of the whole version tree
+    int verify_state;             // Session only: 0 = unchecked, 1 = OK, -1 = mismatch
     SvBackupPathMeta *paths;
     size_t path_count;
 } SvBackupVersion;
@@ -225,7 +240,8 @@ typedef struct SvWebDavConfig {
 
 typedef struct SvOAuthCloudConfig {
     bool enabled;
-    bool use_local_sync;          // 1-click bound to local OneDrive / Google Drive desktop folder
+    bool use_local_sync;          // Auto-delegated to installed OneDrive / Google Drive desktop folder
+    bool force_api_mode;          // Explicit opt-out of local desktop folder delegation (force OAuth API)
     char local_sync_dir[SV_MAX_PATH];
     char client_id[256];
     char client_secret[256];      // Optional (required for Google Drive Desktop OAuth, not needed for OneDrive PKCE)
@@ -264,12 +280,16 @@ typedef struct SvConfig {
     SvScheduleAction scheduled_action;
     uint64_t scheduled_anchor_unix; // Unix sec when schedule was enabled/edited
     uint64_t last_scheduled_run_unix;
-    int local_backup_concurrency; // 1..16 (default 2)
-    int cloud_upload_concurrency; // 1..16 (default 2)
-    int cloud_download_concurrency; // 1..16 (default 2)
+    int local_backup_concurrency;   // 1..32 (default 12)
+    int cloud_upload_concurrency;   // 1..32 (default 12)
+    int cloud_download_concurrency; // 1..32 (default 12)
+    SvHashAlgo hash_algo;         // Checksum algorithm for new backups (default SHA-256)
+    bool verify_on_restore;       // Verify checksum before restoring (default true)
     SvWebDavConfig webdav;
     SvOAuthCloudConfig onedrive;
     SvOAuthCloudConfig gdrive;
+    SvStrList install_override_ids;    // game ids with user-specified install paths (custom/non-standard installs)
+    SvStrList install_override_paths;  // absolute install paths, parallel to install_override_ids
 } SvConfig;
 
 void sv_strlist_init(SvStrList *list);
@@ -325,6 +345,11 @@ void sv_glob_expand(const char *pattern, SvStrList *out_paths);
 bool sv_sha256_bytes(const void *data, size_t len, uint8_t out_hash[32]);
 void sv_bytes_to_hex(const uint8_t *bytes, size_t len, char *out_hex);
 bool sv_sha256_file_hex(const char *path, char out_hex[65]);
+const char *sv_hash_algo_id(SvHashAlgo algo);
+const char *sv_hash_algo_label(SvHashAlgo algo);
+SvHashAlgo sv_hash_algo_from_id(const char *id);
+bool sv_hash_bytes_hex(SvHashAlgo algo, const void *data, size_t len, char *out_hex, size_t hex_cap);
+bool sv_hash_file_hex(SvHashAlgo algo, const char *path, char *out_hex, size_t hex_cap);
 char *sv_base64_encode(const uint8_t *data, size_t len, bool url_safe);
 bool sv_base64_decode(const char *b64, uint8_t **out_data, size_t *out_len);
 void sv_url_encode(const char *in, char *out, size_t cap);

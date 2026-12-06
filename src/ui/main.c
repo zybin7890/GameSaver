@@ -1,12 +1,24 @@
 #include "ui_app.h"
+#include "sv_agent_ipc.h"
 
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
 
 static float g_dpi_scale = 1.0f;
+static UINT g_msg_activate = 0;
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_msg_activate != 0 && msg == g_msg_activate) {
+        if (IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else if (!IsWindowVisible(hwnd)) {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        return 0;
+    }
     switch (msg) {
         case WM_CREATE:
             g_dpi_scale = (float)GetDpiForWindow(hwnd) / 96.0f;
@@ -136,14 +148,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    HANDLE hMutex = CreateMutexA(nullptr, TRUE, "Local\\GameSaverMainUIMutex");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    g_msg_activate = RegisterWindowMessageW(L"GameSaver.ActivateMainWindow");
+
+    char mutex_name[160];
+    sv_agent_scoped_name("Local\\GameSaverMainUIMutex", mutex_name, sizeof(mutex_name));
+    HANDLE hMutex = CreateMutexA(nullptr, TRUE, mutex_name);
+    DWORD merr = GetLastError();
+    if (merr == ERROR_ALREADY_EXISTS || (!hMutex && merr == ERROR_ACCESS_DENIED)) {
         HWND prev = FindWindowW(L"GameSaverMainWindowClass", nullptr);
         if (prev) {
-            ShowWindow(prev, SW_RESTORE);
-            SetForegroundWindow(prev);
+            AllowSetForegroundWindow(ASFW_ANY);
+            if (g_msg_activate != 0) {
+                PostMessageW(prev, g_msg_activate, 0, 0);
+            } else {
+                if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
+                SetForegroundWindow(prev);
+            }
         }
         if (hMutex) CloseHandle(hMutex);
+        CoUninitialize();
         return 0;
     }
 

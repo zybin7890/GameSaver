@@ -333,6 +333,8 @@ static void convert_ludusavi_tpl_to_sv(const char *src, char *out, size_t cap) {
         {"<winDir>", "{{p|windir}}"},
         {"<home>", "{{p|userprofile}}"},
         {"<base>", "{{p|game}}"},
+        {"<root>/savegames/", "{{p|uplay}}/savegames/"},
+        {"<root>\\savegames\\", "{{p|uplay}}\\savegames\\"},
         {"<root>/<game>", "{{p|game}}"},
         {"<game>", "{{p|game}}"},
         {"<storeUserId>", "{{p|uid}}"},
@@ -934,6 +936,40 @@ bool sv_resolve_restore_path(const char *templated_path, const char *install_fol
     return true;
 }
 
+static void correct_horizon6_templates(SvGameEntry *entry) {
+    if (strcmp(entry->id, "steam_2483190") != 0) return;
+    SvStrList *paths = &entry->win_templates;
+    // This shared root exists even before an account has any local progress.
+    for (size_t i = 0; i < paths->count; ++i) {
+        if (sv_strcasecmp(paths->items[i], "{{p|localappdata}}\\ForzaHorizon6\\LocalStorage_Shared") == 0) {
+            free(paths->items[i]);
+            memmove(paths->items + i, paths->items + i + 1, (paths->count - i - 1) * sizeof(*paths->items));
+            --paths->count;
+            break;
+        }
+    }
+    sv_strlist_push_unique_ci(paths, "{{p|steam}}\\userdata\\{{p|uid}}\\2483190\\remote");
+    sv_strlist_push_unique_ci(paths, "{{p|localappdata}}\\Microsoft\\GameSaves\\pgs\\u_{{p|uid}}_16D460");
+    char drive[8], pattern[128];
+    DWORD n = GetEnvironmentVariableA("SystemDrive", drive, sizeof(drive));
+    if (n > 0 && n < sizeof(drive)) {
+        snprintf(pattern, sizeof(pattern), "%s\\XboxGames\\GameSave\\pgs\\u_{{p|uid}}_16D460", drive);
+        sv_strlist_push_unique_ci(paths, pattern);
+    }
+}
+
+// True when child resolves into the same filesystem tree as parent: backing up
+// the parent already captures it, and keeping both inflates the archive
+// (e.g. Cities: Skylines II stored its Saves folder twice, 448 MB each).
+static bool resolved_path_nested(const SvResolvedPath *child, const SvResolvedPath *parent) {
+    if (child->type == SV_PATH_REG || parent->type == SV_PATH_REG) return false;
+    size_t plen = strlen(parent->resolved);
+    size_t clen = strlen(child->resolved);
+    if (plen == 0 || plen > clen) return false;
+    if (sv_strncasecmp(child->resolved, parent->resolved, plen) != 0) return false;
+    return clen == plen || child->resolved[plen] == '\\' || child->resolved[plen] == '/';
+}
+
 static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo *launcher, const SvConfig *cfg,
                                     const SvStrList *mon_enabled, const SvStrList *mon_disabled,
                                     SvDetectedGame *out) {
@@ -943,12 +979,43 @@ static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo
     sv_strlist_init(&out->entry.reg_templates);
     sv_strlist_init(&out->entry.exe_names);
     for (size_t i = 0; i < src->win_templates.count; ++i) sv_strlist_push(&out->entry.win_templates, src->win_templates.items[i]);
+    if (!src->is_custom && strcmp(src->id, "steam_2488620") == 0) {
+        sv_strlist_push_unique_ci(&out->entry.win_templates, "{{p|steam}}\\userdata\\{{p|uid}}\\2488620\\remote");
+    }
+    if (!src->is_custom && strcmp(src->id, "steam_2440510") == 0) {
+        sv_strlcpy(out->entry.zh_cn, "极限竞速（仅本地设置，生涯进度由服务器保存）", sizeof(out->entry.zh_cn));
+    }
     for (size_t i = 0; i < src->reg_templates.count; ++i) sv_strlist_push(&out->entry.reg_templates, src->reg_templates.items[i]);
     for (size_t i = 0; i < src->exe_names.count; ++i) sv_strlist_push(&out->entry.exe_names, src->exe_names.items[i]);
+    correct_horizon6_templates(&out->entry);
+    if (!strcmp(src->id, "steam_2369390")) {
+        sv_strlist_push_unique_ci(&out->entry.win_templates, "{{p|uplay}}\\savegames\\{{p|uid}}\\5266\\*.save");
+    }
+
+    // User-specified install path overrides (config.json install_path_overrides): highest priority,
+    // covers custom/non-standard installs the launcher scan cannot find (e.g. games outside steamapps\common).
+    if (cfg && cfg->install_override_ids.count == cfg->install_override_paths.count) {
+        for (size_t oi = 0; oi < cfg->install_override_ids.count; ++oi) {
+            if (sv_strcasecmp(cfg->install_override_ids.items[oi], out->entry.id) == 0) {
+                sv_path_normalize_win(cfg->install_override_paths.items[oi]);
+                if (sv_dir_exists(cfg->install_override_paths.items[oi])) {
+                    sv_strlcpy(out->entry.install_path, cfg->install_override_paths.items[oi],
+                               sizeof(out->entry.install_path));
+                    out->entry.is_installed = true;
+                }
+                break;
+            }
+        }
+    }
 
     if (!out->entry.install_path[0] && launcher) {
         out->entry.is_installed = sv_launcher_find_install(launcher, out->entry.install_folder, out->entry.steam_id,
                                                            out->entry.install_path, sizeof(out->entry.install_path));
+        if (!out->entry.is_installed && !out->entry.is_custom &&
+            sv_launcher_find_install(launcher, out->entry.title, nullptr, out->entry.install_path, sizeof(out->entry.install_path))) {
+            out->entry.is_installed = true;
+            sv_strlcpy(out->entry.install_folder, out->entry.title, sizeof(out->entry.install_folder));
+        }
     } else {
         out->entry.is_installed = sv_dir_exists(out->entry.install_path);
     }
@@ -1017,6 +1084,25 @@ static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo
             }
             free(sub);
         }
+    }
+
+    // Drop resolved paths nested inside another resolved path (or exact duplicates):
+    // the parent path already backs them up. Keeps the earliest template order.
+    if (all_cnt > 1) {
+        size_t kept = 0;
+        for (size_t i = 0; i < all_cnt; ++i) {
+            bool drop = false;
+            for (size_t j = 0; j < all_cnt && !drop; ++j) {
+                if (i == j) continue;
+                if (strcmp(all[i].resolved, all[j].resolved) == 0) drop = j < i;
+                else drop = resolved_path_nested(&all[i], &all[j]);
+            }
+            if (!drop) {
+                if (kept != i) all[kept] = all[i];
+                ++kept;
+            }
+        }
+        all_cnt = kept;
     }
 
     if (all_cnt == 0) {
