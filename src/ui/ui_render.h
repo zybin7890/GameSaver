@@ -90,6 +90,8 @@ void ui_draw_circle_stroke(UiRenderer *r, float cx, float cy, float rad, D2D1_CO
 void ui_draw_ring_progress(UiRenderer *r, float cx, float cy, float rad, float stroke, float progress,
                            D2D1_COLOR_F track_col, D2D1_COLOR_F arc_col);
 void ui_draw_server_vector(UiRenderer *r, float cx, float cy, D2D1_COLOR_F col);
+void ui_draw_gdrive_logo(UiRenderer *r, float cx, float cy, float size, float alpha);
+void ui_draw_onedrive_logo(UiRenderer *r, float cx, float cy, float size, float alpha);
 void ui_draw_text(UiRenderer *r, IDWriteTextFormat *tf, const char *utf8, float x, float y, float w, float h,
                   D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT valign);
 void ui_draw_icon(UiRenderer *r, wchar_t glyph, float x, float y, float w, float h, D2D1_COLOR_F col);

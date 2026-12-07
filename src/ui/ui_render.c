@@ -633,6 +633,176 @@ void ui_draw_server_vector(UiRenderer *r, float cx, float cy, D2D1_COLOR_F col) 
     }
 }
 
+static void svg_skip_sep(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n' || **p == ',') ++(*p);
+}
+
+static bool svg_read_num(const char **p, float *out) {
+    svg_skip_sep(p);
+    if (!**p) return false;
+    char *end = nullptr;
+    float v = strtof(*p, &end);
+    if (end == *p) return false;
+    *p = end;
+    *out = v;
+    return true;
+}
+
+static bool svg_read_flag(const char **p, int *out) {
+    svg_skip_sep(p);
+    if (**p == '0' || **p == '1') {
+        *out = (**p - '0');
+        ++(*p);
+        return true;
+    }
+    return false;
+}
+
+static void ui_fill_svg_path(UiRenderer *r, const char *d, float ox, float oy, float scale, D2D1_COLOR_F col) {
+    if (!r || !r->d2d_ctx || !r->d2d_factory || !d || !d[0]) return;
+    ID2D1Factory *base_fac = (ID2D1Factory *)r->d2d_factory;
+    ID2D1PathGeometry *geo = nullptr;
+    if (FAILED(ID2D1Factory_CreatePathGeometry(base_fac, &geo)) || !geo) return;
+    ID2D1GeometrySink *sink = nullptr;
+    if (SUCCEEDED(ID2D1PathGeometry_Open(geo, &sink)) && sink) {
+        ID2D1GeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
+        const char *p = d;
+        float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+        bool fig_open = false;
+        char cmd = 0;
+
+        for (;;) {
+            svg_skip_sep(&p);
+            if (!*p) break;
+            if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
+                cmd = *p++;
+            }
+            if (cmd == 'Z' || cmd == 'z') {
+                if (fig_open) {
+                    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+                    fig_open = false;
+                }
+                cx = sx;
+                cy = sy;
+                cmd = 0;
+                continue;
+            }
+            if (cmd == 'M' || cmd == 'm') {
+                float x = 0.0f, y = 0.0f;
+                if (!svg_read_num(&p, &x) || !svg_read_num(&p, &y)) break;
+                if (cmd == 'm') { x += cx; y += cy; }
+                if (fig_open) ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+                D2D1_POINT_2F pt = { ox + x * scale, oy + y * scale };
+                ID2D1GeometrySink_BeginFigure(sink, pt, D2D1_FIGURE_BEGIN_FILLED);
+                cx = sx = x;
+                cy = sy = y;
+                fig_open = true;
+                cmd = (cmd == 'M') ? 'L' : 'l';
+            } else if (cmd == 'L' || cmd == 'l') {
+                float x = 0.0f, y = 0.0f;
+                if (!svg_read_num(&p, &x) || !svg_read_num(&p, &y)) break;
+                if (cmd == 'l') { x += cx; y += cy; }
+                D2D1_POINT_2F pt = { ox + x * scale, oy + y * scale };
+                ID2D1GeometrySink_AddLine(sink, pt);
+                cx = x; cy = y;
+            } else if (cmd == 'H' || cmd == 'h') {
+                float x = 0.0f;
+                if (!svg_read_num(&p, &x)) break;
+                if (cmd == 'h') x += cx;
+                D2D1_POINT_2F pt = { ox + x * scale, oy + cy * scale };
+                ID2D1GeometrySink_AddLine(sink, pt);
+                cx = x;
+            } else if (cmd == 'V' || cmd == 'v') {
+                float y = 0.0f;
+                if (!svg_read_num(&p, &y)) break;
+                if (cmd == 'v') y += cy;
+                D2D1_POINT_2F pt = { ox + cx * scale, oy + y * scale };
+                ID2D1GeometrySink_AddLine(sink, pt);
+                cy = y;
+            } else if (cmd == 'C' || cmd == 'c') {
+                float x1 = 0, y1 = 0, x2 = 0, y2 = 0, x = 0, y = 0;
+                if (!svg_read_num(&p, &x1) || !svg_read_num(&p, &y1) ||
+                    !svg_read_num(&p, &x2) || !svg_read_num(&p, &y2) ||
+                    !svg_read_num(&p, &x)  || !svg_read_num(&p, &y)) break;
+                if (cmd == 'c') {
+                    x1 += cx; y1 += cy;
+                    x2 += cx; y2 += cy;
+                    x  += cx; y  += cy;
+                }
+                D2D1_BEZIER_SEGMENT bz = {
+                    .point1 = { ox + x1 * scale, oy + y1 * scale },
+                    .point2 = { ox + x2 * scale, oy + y2 * scale },
+                    .point3 = { ox + x  * scale, oy + y  * scale },
+                };
+                ID2D1GeometrySink_AddBezier(sink, &bz);
+                cx = x; cy = y;
+            } else if (cmd == 'A' || cmd == 'a') {
+                float rx = 0, ry = 0, rot = 0, x = 0, y = 0;
+                int large = 0, sweep = 0;
+                if (!svg_read_num(&p, &rx) || !svg_read_num(&p, &ry) || !svg_read_num(&p, &rot) ||
+                    !svg_read_flag(&p, &large) || !svg_read_flag(&p, &sweep) ||
+                    !svg_read_num(&p, &x) || !svg_read_num(&p, &y)) break;
+                if (cmd == 'a') { x += cx; y += cy; }
+                D2D1_ARC_SEGMENT arc = {
+                    .point = { ox + x * scale, oy + y * scale },
+                    .size = { fabsf(rx) * scale, fabsf(ry) * scale },
+                    .rotationAngle = rot,
+                    .sweepDirection = sweep ? D2D1_SWEEP_DIRECTION_CLOCKWISE : D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    .arcSize = large ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL,
+                };
+                ID2D1GeometrySink_AddArc(sink, &arc);
+                cx = x; cy = y;
+            } else {
+                break;
+            }
+        }
+        if (fig_open) {
+            ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+        }
+        ID2D1GeometrySink_Close(sink);
+        SAFE_RELEASE(sink);
+
+        ID2D1SolidColorBrush_SetColor(r->brush, &col);
+        ID2D1RenderTarget_FillGeometry((ID2D1RenderTarget *)r->d2d_ctx, (ID2D1Geometry *)geo,
+                                       (ID2D1Brush *)r->brush, nullptr);
+    }
+    SAFE_RELEASE(geo);
+}
+
+void ui_draw_gdrive_logo(UiRenderer *r, float cx, float cy, float size, float alpha) {
+    // Official Google Drive (2020+) 6-facet multicolor vector logo (viewBox 0 0 87.3 78)
+    float scale = size / 87.3f;
+    float ox = cx - size * 0.5f;
+    float oy = cy - (78.0f * scale) * 0.5f;
+    ui_fill_svg_path(r, "m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3L27.5 53H0c0 1.55.4 3.1 1.2 4.5z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.000f, 0.400f, 0.855f, alpha }); // #0066DA
+    ui_fill_svg_path(r, "M43.65 25 29.9 1.2c-1.35.8-2.5 1.9-3.3 3.3l-25.4 44A9.06 9.06 0 0 0 0 53h27.5z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.000f, 0.675f, 0.278f, alpha }); // #00AC47
+    ui_fill_svg_path(r, "M73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75L86.1 57.5c.8-1.4 1.2-2.95 1.2-4.5H59.798l5.852 11.5z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.918f, 0.263f, 0.208f, alpha }); // #EA4335
+    ui_fill_svg_path(r, "M43.65 25 57.4 1.2C56.05.4 54.5 0 52.9 0H34.4c-1.6 0-3.15.45-4.5 1.2z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.000f, 0.514f, 0.176f, alpha }); // #00832D
+    ui_fill_svg_path(r, "M59.8 53H27.5L13.75 76.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.149f, 0.518f, 0.988f, alpha }); // #2684FC
+    ui_fill_svg_path(r, "m73.4 26.5-12.7-22c-.8-1.4-1.95-2.5-3.3-3.3L43.65 25 59.8 53h27.45c0-1.55-.4-3.1-1.2-4.5z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 1.000f, 0.729f, 0.000f, alpha }); // #FFBA00
+}
+
+void ui_draw_onedrive_logo(UiRenderer *r, float cx, float cy, float size, float alpha) {
+    // Official Microsoft OneDrive (Fluent) 4-layer vector cloud logo (viewBox 0 0 256 165)
+    float scale = size / 256.0f;
+    float ox = cx - size * 0.5f;
+    float oy = cy - (165.0f * scale) * 0.5f;
+    ui_fill_svg_path(r, "m154.66 110.682 52.842-50.534c-10.976-42.8-54.57-68.597-97.37-57.62a80 80 0 0 0-46.952 33.51c.817-.02 91.48 74.644 91.48 74.644",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.012f, 0.392f, 0.722f, alpha }); // #0364B8
+    ui_fill_svg_path(r, "m97.618 45.552-.002.009a63.7 63.7 0 0 0-33.619-9.543c-.274 0-.544.017-.818.02C27.852 36.476-.432 65.47.005 100.798a63.97 63.97 0 0 0 11.493 35.798l79.165-9.915 60.694-48.94z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.000f, 0.471f, 0.831f, alpha }); // #0078D4
+    ui_fill_svg_path(r, "M207.502 60.148a53 53 0 0 0-3.51-.131 51.8 51.8 0 0 0-20.61 4.254l-.002-.005-32.022 13.475 35.302 43.607 63.11 15.341c13.62-25.283 4.164-56.82-21.12-70.44a52 52 0 0 0-21.148-6.1",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.078f, 0.565f, 0.875f, alpha }); // #1490DF
+    ui_fill_svg_path(r, "M11.498 136.596a63.91 63.91 0 0 0 52.5 27.417h139.994a51.99 51.99 0 0 0 45.778-27.323l-98.413-58.95z",
+                     ox, oy, scale, (D2D1_COLOR_F){ 0.157f, 0.659f, 0.918f, alpha }); // #28A8EA
+}
+
 void ui_draw_text(UiRenderer *r, IDWriteTextFormat *tf, const char *utf8, float x, float y, float w, float h,
                   D2D1_COLOR_F col, DWRITE_TEXT_ALIGNMENT align, DWRITE_PARAGRAPH_ALIGNMENT valign) {
     if (!tf || !utf8 || !utf8[0]) return;

@@ -3052,19 +3052,9 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
                                (D2D1_COLOR_F){ pal->warning.r, pal->warning.g, pal->warning.b, 0.16f });
                 }
 
-                char sz[32], desc[256];
+                char sz[32];
                 sv_format_size(v->size_bytes, sz, sizeof(sz));
-                // Friendly path label (never leak raw {{p|...}} template tokens)
-                char clean_path[180] = "";
-                if (v->path_count > 0 && v->paths && v->paths[0].template_str[0]) {
-                    const char *t0 = v->paths[0].template_str;
-                    if (sv_strncasecmp(t0, "{{p|appdata}}", 13) == 0) snprintf(clean_path, sizeof(clean_path), "%%APPDATA%%%s", t0 + 13);
-                    else if (sv_strncasecmp(t0, "{{p|localappdata}}", 18) == 0) snprintf(clean_path, sizeof(clean_path), "%%LOCALAPPDATA%%%s", t0 + 18);
-                    else if (sv_strncasecmp(t0, "{{p|userprofile}}", 17) == 0) snprintf(clean_path, sizeof(clean_path), "~%s", t0 + 17);
-                    else sv_strlcpy(clean_path, t0, sizeof(clean_path));
-                }
-                snprintf(desc, sizeof(desc), "%s  ·  %zu  ·  %s", sz, v->path_count, clean_path);
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, desc, right_x + 14, vy + 36, fmaxf(120.0f, bx - right_x - 24.0f), 20,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sz, right_x + 14, vy + 36, fmaxf(120.0f, bx - right_x - 24.0f), 20,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
                 float cur_bx = bx;
@@ -3152,7 +3142,7 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_SAVE_PATH), cx + 16, y + 100, 380, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     float w_bdir = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_BROWSE_DIR), 22.0f, 84.0f);
     float w_bfil = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_BROWSE_FILE), 22.0f, 76.0f);
-    draw_textbox(pal, EDIT_CUSTOM_PATH, cx + 16, y + 120, cw - w_bdir - w_bfil - 58.0f, 30, "{{p|appdata}}\\MyGame\\Saves", y + 150 > clip_top && y + 120 < clip_bot);
+    draw_textbox(pal, EDIT_CUSTOM_PATH, cx + 16, y + 120, cw - w_bdir - w_bfil - 58.0f, 30, "%APPDATA%\\MyGame\\Saves", y + 150 > clip_top && y + 120 < clip_bot);
     draw_button(pal, cx + cw - w_bdir - w_bfil - 32.0f, y + 120, w_bdir, 30, sv_tr(STR_CUST_BROWSE_DIR), false, false, ACT_BROWSE_CUSTOM_DIR, 0, nullptr);
     draw_button(pal, cx + cw - w_bfil - 24.0f, y + 120, w_bfil, 30, sv_tr(STR_CUST_BROWSE_FILE), false, false, ACT_BROWSE_CUSTOM_FILE, 0, nullptr);
 
@@ -3198,7 +3188,14 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
         ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, cg->title, cx + 14, y + 6, 300, 20,
                      pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         const char *p0 = cg->win_templates.count > 0 ? cg->win_templates.items[0] : (cg->reg_templates.count > 0 ? cg->reg_templates.items[0] : "");
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, p0, cx + 14, y + 28, cw - 130, 18,
+        char disp_p0[SV_MAX_PATH];
+        if (sv_strncasecmp(p0, "{{p|userprofile/documents}}", 27) == 0) snprintf(disp_p0, sizeof(disp_p0), "~\\Documents%s", p0 + 27);
+        else if (sv_strncasecmp(p0, "{{p|userprofile/appdata/locallow}}", 34) == 0) snprintf(disp_p0, sizeof(disp_p0), "~\\AppData\\LocalLow%s", p0 + 34);
+        else if (sv_strncasecmp(p0, "{{p|userprofile}}", 17) == 0) snprintf(disp_p0, sizeof(disp_p0), "~%s", p0 + 17);
+        else if (sv_strncasecmp(p0, "{{p|appdata}}", 13) == 0) snprintf(disp_p0, sizeof(disp_p0), "%%APPDATA%%%s", p0 + 13);
+        else if (sv_strncasecmp(p0, "{{p|localappdata}}", 18) == 0) snprintf(disp_p0, sizeof(disp_p0), "%%LOCALAPPDATA%%%s", p0 + 18);
+        else sv_strlcpy(disp_p0, p0, sizeof(disp_p0));
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, disp_p0, cx + 14, y + 28, cw - 130, 18,
                      pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         float w_del = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_DELETE), 20.0f, 68.0f);
         draw_button(pal, cx + cw - w_del - 22.0f, y + 12, w_del, 28, sv_tr(STR_HIST_DELETE), false, true, ACT_DEL_CUSTOM_GAME, (int)i, nullptr);
@@ -3218,19 +3215,37 @@ static void draw_cloud_shimmer(const UiPalette *pal, float x, float y, float w) 
     ui_fill_round_rect(&g_app.ren, sx, y, seg_w, 2.5f, 1.25f, pal->accent);
 }
 
-static void draw_provider_icon_box(float x, float y, bool enabled,
-                                   D2D1_COLOR_F c0, D2D1_COLOR_F c1,
-                                   wchar_t glyph, bool use_server_vec) {
-    D2D1_COLOR_F g0 = enabled ? c0 : (D2D1_COLOR_F){0.54f, 0.54f, 0.56f, 0.85f};
-    D2D1_COLOR_F g1 = enabled ? c1 : (D2D1_COLOR_F){0.39f, 0.39f, 0.41f, 0.85f};
-    ui_fill_linear_gradient_round_rect(&g_app.ren, x, y, 40.0f, 40.0f, 8.0f,
+typedef enum ProviderIconKind {
+    PROV_ICON_GDRIVE = 0,
+    PROV_ICON_ONEDRIVE = 1,
+    PROV_ICON_WEBDAV = 2,
+} ProviderIconKind;
+
+static void draw_provider_icon_box(float x, float y, bool enabled, ProviderIconKind kind) {
+    if (kind == PROV_ICON_GDRIVE || kind == PROV_ICON_ONEDRIVE) {
+        bool dark = ui_app_is_dark();
+        D2D1_COLOR_F tile_bg = dark
+            ? (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, enabled ? 0.085f : 0.045f }
+            : (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, enabled ? 0.96f : 0.72f };
+        D2D1_COLOR_F tile_brd = dark
+            ? (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, enabled ? 0.14f : 0.07f }
+            : (D2D1_COLOR_F){ 0.0f, 0.0f, 0.0f, enabled ? 0.09f : 0.05f };
+        ui_fill_round_rect(&g_app.ren, x, y, 40.0f, 40.0f, 9.0f, tile_bg);
+        ui_draw_round_rect(&g_app.ren, x, y, 40.0f, 40.0f, 9.0f, tile_brd, 1.0f);
+        float alpha = enabled ? 1.0f : 0.42f;
+        if (kind == PROV_ICON_GDRIVE) {
+            ui_draw_gdrive_logo(&g_app.ren, x + 20.0f, y + 20.0f, 24.0f, alpha);
+        } else {
+            ui_draw_onedrive_logo(&g_app.ren, x + 20.0f, y + 20.0f, 26.0f, alpha);
+        }
+        return;
+    }
+    D2D1_COLOR_F g0 = enabled ? (D2D1_COLOR_F){0.529f, 0.392f, 0.722f, 1.0f} : (D2D1_COLOR_F){0.54f, 0.54f, 0.56f, 0.85f};
+    D2D1_COLOR_F g1 = enabled ? (D2D1_COLOR_F){0.706f, 0.627f, 1.0f, 1.0f}   : (D2D1_COLOR_F){0.39f, 0.39f, 0.41f, 0.85f};
+    ui_fill_linear_gradient_round_rect(&g_app.ren, x, y, 40.0f, 40.0f, 9.0f,
                                        x, y, x + 40.0f, y + 40.0f, g0, g1);
     D2D1_COLOR_F white = {1.0f, 1.0f, 1.0f, enabled ? 0.98f : 0.78f};
-    if (use_server_vec) {
-        ui_draw_server_vector(&g_app.ren, x + 20.0f, y + 20.0f, white);
-    } else {
-        ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon_lg, glyph, x, y, 40.0f, 40.0f, white, 0.0f);
-    }
+    ui_draw_server_vector(&g_app.ren, x + 20.0f, y + 20.0f, white);
 }
 
 static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, float ch) {
@@ -3413,11 +3428,8 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
         ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
         if (g_app.cfg.gdrive.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
 
-        // Brand Icon (40x40 45deg Google Blue -> Green)
-        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.gdrive.enabled,
-                               (D2D1_COLOR_F){0.259f, 0.522f, 0.957f, 1.0f},
-                               (D2D1_COLOR_F){0.204f, 0.659f, 0.325f, 1.0f},
-                               0xE753, false);
+        // Official Google Drive multicolor vector brand icon
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.gdrive.enabled, PROV_ICON_GDRIVE);
 
         // Title + Status Pill
         ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "Google Drive", col_x, y + 17.0f, 118.0f, 22.0f,
@@ -3576,11 +3588,8 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
         ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
         if (g_app.cfg.onedrive.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
 
-        // Brand Icon (40x40 45deg Microsoft Blue -> Cyan)
-        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.onedrive.enabled,
-                               (D2D1_COLOR_F){0.0f, 0.471f, 0.831f, 1.0f},
-                               (D2D1_COLOR_F){0.157f, 0.659f, 0.918f, 1.0f},
-                               0xE753, false);
+        // Official Microsoft OneDrive layered vector brand icon
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.onedrive.enabled, PROV_ICON_ONEDRIVE);
 
         ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "OneDrive", col_x, y + 17.0f, 88.0f, 22.0f,
                      g_app.cfg.onedrive.enabled ? pal->text_primary : pal->text_secondary,
@@ -3724,11 +3733,8 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
         ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
         if (g_app.cfg.webdav.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
 
-        // Brand Icon (40x40 45deg Purple -> Lavender + Vector Server Rack)
-        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.webdav.enabled,
-                               (D2D1_COLOR_F){0.529f, 0.392f, 0.722f, 1.0f},
-                               (D2D1_COLOR_F){0.706f, 0.627f, 1.0f, 1.0f},
-                               0, true);
+        // WebDAV server-rack vector icon
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.webdav.enabled, PROV_ICON_WEBDAV);
 
         ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "WebDAV (rclone)", col_x, y + 17.0f, 144.0f, 22.0f,
                      g_app.cfg.webdav.enabled ? pal->text_primary : pal->text_secondary,
