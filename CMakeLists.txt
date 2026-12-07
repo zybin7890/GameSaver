@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GameSaver C RC)
+project(GameSaver VERSION 1.1.0 LANGUAGES C RC)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,13 +12,19 @@ add_link_options(-m64)
 set_source_files_properties(src/ui/savevault.rc src/agent/agent.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/savevault.ico")
 
-add_compile_definitions(_CRT_SECURE_NO_WARNINGS UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B)
+add_compile_definitions(
+    _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B
+    SV_APP_VERSION="${PROJECT_VERSION}"
+    SV_APP_VERSION_TAG="v${PROJECT_VERSION}"
+)
 
 add_library(sv_core STATIC
     third_party/cJSON.c
     third_party/miniz.c
     src/core/sv_util.c
     src/core/sv_log.c
+    src/core/sv_i18n.c
     src/core/sv_config.c
     src/core/sv_launcher.c
     src/core/sv_gamedb.c

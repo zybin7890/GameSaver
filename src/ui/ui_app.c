@@ -3,6 +3,7 @@
 #include "sv_cloud.h"
 #include "sv_config.h"
 #include "sv_http.h"
+#include "sv_i18n.h"
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_poster.h"
@@ -23,6 +24,7 @@ extern bool ui_pick_file_dialog(HWND owner, bool save_mode, const wchar_t *filte
 #define TIMER_CARET_BLINK 3
 #define TIMER_PROG_HIDE   4
 #define TIMER_SCHED_POLL  5
+#define TIMER_ANIM        6
 
 typedef enum EditId {
     EDIT_SEARCH = 2001,
@@ -47,6 +49,8 @@ typedef enum EditId {
     EDIT_LOCAL_CONC,
     EDIT_UPLOAD_CONC,
     EDIT_DOWNLOAD_CONC,
+    EDIT_LOG_DAYS,
+    EDIT_LOG_MB,
     EDIT_COUNT_BASE
 } EditId;
 
@@ -64,6 +68,7 @@ typedef enum DropdownId {
     DD_SCHED_TIME_PRESET,
     DD_LOG_FILTER,
     DD_THEME_MODE,
+    DD_LANGUAGE,
 } DropdownId;
 
 typedef struct DropdownItem {
@@ -107,6 +112,9 @@ typedef enum HitAction {
     ACT_TOGGLE_EXPORT_CFG,
     ACT_TOGGLE_EXPORT_SEC,
     ACT_TOGGLE_REDUNDANT_CLOUD,
+    ACT_SET_SYNC_MODE,
+    ACT_WEBDAV_PRESET,
+    ACT_TOGGLE_WD_PASS_VIS,
     ACT_TOGGLE_SCHED_ENABLED,
     ACT_RUN_SCHED_NOW,
     ACT_SYNC_ALL_NOW,
@@ -295,6 +303,74 @@ typedef struct AppState {
     char toast_msg[256];
     int toast_level; // 0=info, 1=success, 2=error
     bool toast_visible;
+    bool wd_pass_revealed;
+    bool win_active;
+    int nc_hover_ht;
+
+    // On-demand 60fps Direct2D animation state (0% CPU when settled)
+    struct {
+        bool timer_running;
+        double last_tick_s;
+        double qpc_freq;
+
+        float theme_dark_t;
+        float theme_dark_target;
+
+        float win_focus_t;
+        float win_focus_target;
+        float open_enter_t;
+        double open_enter_t0;
+        bool open_enter_active;
+
+        float nav_top;
+        float nav_bot;
+        float nav_top_from;
+        float nav_top_to;
+        float nav_bot_from;
+        float nav_bot_to;
+        double nav_t0;
+        bool nav_active;
+
+        float tab_enter_t;
+        double tab_enter_t0;
+        bool tab_enter_active;
+
+        float seg_pos;
+        float seg_vel;
+        float seg_target;
+
+        float hero_ring;
+        float hero_ring_from;
+        float hero_ring_to;
+        double hero_ring_t0;
+        bool hero_ring_active;
+
+        float card_en[3];
+        float card_en_vel[3];
+        float card_en_target[3];
+
+        float card_adv[2];
+        float card_adv_vel[2];
+        float card_adv_target[2];
+
+        float card_hov[3];
+        float card_hov_target[3];
+
+        float toggle_pos[16];
+        float toggle_vel[16];
+        float toggle_target[16];
+        bool toggle_init[16];
+
+        float focus_line_t;
+        double focus_t0;
+        bool focus_active;
+
+        float toast_t;
+        float toast_target;
+
+        float sync_spin_deg;
+        float sync_shimmer_phase;
+    } anim;
 } AppState;
 
 static AppState g_app;
@@ -302,6 +378,377 @@ static void sync_edits_from_state(void);
 static void notify_agent_reload_async(void);
 static void add_hit(float x, float y, float w, float h, HitAction act, int idx, const char *sarg);
 static bool is_hovered(float x, float y, float w, float h);
+
+// ======================================================================
+// On-demand 60fps Direct2D Animation Engine (QPC + Spring + Ease)
+// ======================================================================
+static double anim_now_s(void) {
+    if (g_app.anim.qpc_freq <= 0.0) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        g_app.anim.qpc_freq = (f.QuadPart > 0) ? (double)f.QuadPart : 10000000.0;
+    }
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / g_app.anim.qpc_freq;
+}
+
+static bool anim_system_enabled(void) {
+    BOOL en = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &en, 0);
+    return en != FALSE;
+}
+
+static float ui_btn_w(IDWriteTextFormat *tf, const char *text, float pad, float min_w) {
+    float tw = ui_measure_text_width(&g_app.ren, tf ? tf : g_app.ren.tf_body, text);
+    float w = ceilf(tw) + pad;
+    return w < min_w ? min_w : w;
+}
+
+static void apply_language_live(SvLang lang, bool save_cfg) {
+    sv_i18n_set_lang(lang);
+    sv_strlcpy(g_app.cfg.language, sv_i18n_code(lang), sizeof(g_app.cfg.language));
+    const wchar_t *font = L"Microsoft YaHei UI";
+    if (lang == SV_LANG_JA) font = L"Yu Gothic UI";
+    else if (lang == SV_LANG_KO) font = L"Malgun Gothic";
+    else if (lang == SV_LANG_EN || lang == SV_LANG_ES || lang == SV_LANG_RU) font = L"Segoe UI Variable";
+    ui_renderer_set_locale(&g_app.ren, sv_i18n_locale_w(lang), font);
+    if (save_cfg) {
+        sv_config_save(&g_app.cfg, nullptr);
+    }
+    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+}
+
+static float anim_ease_out_cubic(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+static float anim_ease_out_quint(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    float u = 1.0f - t;
+    return 1.0f - u * u * u * u * u;
+}
+
+static float anim_ease_in_out_cubic(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return (t < 0.5f) ? (4.0f * t * t * t) : (1.0f - powf(-2.0f * t + 2.0f, 3.0f) * 0.5f);
+}
+
+static void anim_kick(void) {
+    if (!g_app.hwnd) return;
+    if (!g_app.anim.timer_running) {
+        g_app.anim.last_tick_s = anim_now_s();
+        SetTimer(g_app.hwnd, TIMER_ANIM, 16, nullptr);
+        g_app.anim.timer_running = true;
+    }
+}
+
+static int anim_enabled_cloud_count(void) {
+    return (g_app.cfg.gdrive.enabled ? 1 : 0) +
+           (g_app.cfg.onedrive.enabled ? 1 : 0) +
+           (g_app.cfg.webdav.enabled ? 1 : 0);
+}
+
+static float anim_nav_item_y(int tab_idx) {
+    return 52.0f + (float)tab_idx * 40.0f;
+}
+
+static void anim_init_from_state(void) {
+    g_app.anim.last_tick_s = anim_now_s();
+    bool dark = ui_app_is_dark();
+    g_app.anim.theme_dark_t = dark ? 1.0f : 0.0f;
+    g_app.anim.theme_dark_target = g_app.anim.theme_dark_t;
+
+    float ny = anim_nav_item_y((int)g_app.tab);
+    g_app.anim.nav_top = ny + 10.0f;
+    g_app.anim.nav_bot = ny + 26.0f;
+    g_app.anim.nav_active = false;
+
+    g_app.anim.tab_enter_t = 1.0f;
+    g_app.anim.tab_enter_active = false;
+
+    g_app.anim.seg_pos = (g_app.cfg.sync_mode == SV_SYNC_BIDIRECTIONAL) ? 1.0f : 0.0f;
+    g_app.anim.seg_target = g_app.anim.seg_pos;
+    g_app.anim.seg_vel = 0.0f;
+
+    float ring = (float)anim_enabled_cloud_count() / 3.0f;
+    g_app.anim.hero_ring = ring;
+    g_app.anim.hero_ring_from = ring;
+    g_app.anim.hero_ring_to = ring;
+    g_app.anim.hero_ring_active = false;
+
+    g_app.anim.card_en[0] = g_app.anim.card_en_target[0] = g_app.cfg.gdrive.enabled ? 1.0f : 0.0f;
+    g_app.anim.card_en[1] = g_app.anim.card_en_target[1] = g_app.cfg.onedrive.enabled ? 1.0f : 0.0f;
+    g_app.anim.card_en[2] = g_app.anim.card_en_target[2] = g_app.cfg.webdav.enabled ? 1.0f : 0.0f;
+    g_app.anim.card_adv[0] = g_app.anim.card_adv_target[0] = g_app.gd_show_advanced ? 1.0f : 0.0f;
+    g_app.anim.card_adv[1] = g_app.anim.card_adv_target[1] = g_app.od_show_advanced ? 1.0f : 0.0f;
+
+    g_app.anim.focus_line_t = 1.0f;
+    g_app.anim.toast_t = 0.0f;
+    g_app.anim.toast_target = 0.0f;
+}
+
+static void anim_sync_cloud_targets(void) {
+    float next_ring = (float)anim_enabled_cloud_count() / 3.0f;
+    if (fabsf(next_ring - g_app.anim.hero_ring_to) > 0.001f) {
+        if (!anim_system_enabled()) {
+            g_app.anim.hero_ring = g_app.anim.hero_ring_to = next_ring;
+            g_app.anim.hero_ring_active = false;
+        } else {
+            g_app.anim.hero_ring_from = g_app.anim.hero_ring;
+            g_app.anim.hero_ring_to = next_ring;
+            g_app.anim.hero_ring_t0 = anim_now_s();
+            g_app.anim.hero_ring_active = true;
+            anim_kick();
+        }
+    }
+    float en_t[3] = {
+        g_app.cfg.gdrive.enabled ? 1.0f : 0.0f,
+        g_app.cfg.onedrive.enabled ? 1.0f : 0.0f,
+        g_app.cfg.webdav.enabled ? 1.0f : 0.0f,
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (fabsf(en_t[i] - g_app.anim.card_en_target[i]) > 0.001f) {
+            g_app.anim.card_en_target[i] = en_t[i];
+            if (!anim_system_enabled()) {
+                g_app.anim.card_en[i] = en_t[i];
+                g_app.anim.card_en_vel[i] = 0.0f;
+            } else {
+                anim_kick();
+            }
+        }
+    }
+    float adv_t[2] = {
+        g_app.gd_show_advanced ? 1.0f : 0.0f,
+        g_app.od_show_advanced ? 1.0f : 0.0f,
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (fabsf(adv_t[i] - g_app.anim.card_adv_target[i]) > 0.001f) {
+            g_app.anim.card_adv_target[i] = adv_t[i];
+            if (!anim_system_enabled()) {
+                g_app.anim.card_adv[i] = adv_t[i];
+                g_app.anim.card_adv_vel[i] = 0.0f;
+            } else {
+                anim_kick();
+            }
+        }
+    }
+    float seg_t = (g_app.cfg.sync_mode == SV_SYNC_BIDIRECTIONAL) ? 1.0f : 0.0f;
+    if (fabsf(seg_t - g_app.anim.seg_target) > 0.001f) {
+        g_app.anim.seg_target = seg_t;
+        if (!anim_system_enabled()) {
+            g_app.anim.seg_pos = seg_t;
+            g_app.anim.seg_vel = 0.0f;
+        } else {
+            anim_kick();
+        }
+    }
+}
+
+static void anim_start_nav_transition(int next_tab) {
+    float ny = anim_nav_item_y(next_tab);
+    float to_top = ny + 10.0f;
+    float to_bot = ny + 26.0f;
+    if (!anim_system_enabled()) {
+        g_app.anim.nav_top = to_top;
+        g_app.anim.nav_bot = to_bot;
+        g_app.anim.nav_active = false;
+        g_app.anim.tab_enter_t = 1.0f;
+        g_app.anim.tab_enter_active = false;
+        return;
+    }
+    g_app.anim.nav_top_from = g_app.anim.nav_top;
+    g_app.anim.nav_bot_from = g_app.anim.nav_bot;
+    g_app.anim.nav_top_to = to_top;
+    g_app.anim.nav_bot_to = to_bot;
+    g_app.anim.nav_t0 = anim_now_s();
+    g_app.anim.nav_active = true;
+
+    g_app.anim.tab_enter_t = 0.0f;
+    g_app.anim.tab_enter_t0 = g_app.anim.nav_t0;
+    g_app.anim.tab_enter_active = true;
+    anim_kick();
+}
+
+static int anim_toggle_slot_for_action(HitAction act) {
+    switch (act) {
+        case ACT_TOGGLE_REDUNDANT_CLOUD: return 0;
+        case ACT_TOGGLE_GD: return 1;
+        case ACT_TOGGLE_OD: return 2;
+        case ACT_TOGGLE_WD: return 3;
+        case ACT_TOGGLE_GD_FORCE_API: return 4;
+        case ACT_TOGGLE_OD_FORCE_API: return 5;
+        case ACT_TOGGLE_AUTOSTART: return 6;
+        case ACT_TOGGLE_AUTOSYNC: return 7;
+        case ACT_TOGGLE_NOTIFY: return 8;
+        case ACT_TOGGLE_ALL_ACCOUNTS: return 9;
+        case ACT_TOGGLE_SCHED_ENABLED: return 10;
+        case ACT_TOGGLE_EXPORT_CFG: return 11;
+        case ACT_TOGGLE_EXPORT_SEC: return 12;
+        default: return 15;
+    }
+}
+
+static bool anim_step_spring(float *val, float *vel, float target, float omega, float zeta, float dt) {
+    float x = *val - target;
+    float a = -omega * omega * x - 2.0f * zeta * omega * (*vel);
+    *vel += a * dt;
+    *val += (*vel) * dt;
+    if (fabsf(*val - target) < 0.001f && fabsf(*vel) < 0.008f) {
+        *val = target;
+        *vel = 0.0f;
+        return false;
+    }
+    return true;
+}
+
+static bool anim_step_linear(float *val, float target, float speed, float dt) {
+    float diff = target - *val;
+    if (fabsf(diff) <= 0.002f) {
+        *val = target;
+        return false;
+    }
+    float step = speed * dt;
+    if (fabsf(diff) <= step) {
+        *val = target;
+        return false;
+    }
+    *val += (diff > 0.0f ? step : -step);
+    return true;
+}
+
+static void anim_tick(void) {
+    double now = anim_now_s();
+    float dt = (float)(now - g_app.anim.last_tick_s);
+    g_app.anim.last_tick_s = now;
+    if (dt <= 0.0f || dt > 0.05f) dt = 1.0f / 60.0f;
+
+    bool any = false;
+
+    // 1. Theme crossfade (200ms) + Window focus/blur transition (150ms) + Cold-start open entrance (220ms)
+    if (anim_step_linear(&g_app.anim.theme_dark_t, g_app.anim.theme_dark_target, 5.0f, dt)) any = true;
+    if (anim_step_linear(&g_app.anim.win_focus_t, g_app.anim.win_focus_target, 6.7f, dt)) any = true;
+    if (g_app.anim.open_enter_active) {
+        double el = now - g_app.anim.open_enter_t0;
+        float p = (float)(el / 0.22);
+        if (p >= 1.0f) {
+            g_app.anim.open_enter_t = 1.0f;
+            g_app.anim.open_enter_active = false;
+        } else {
+            g_app.anim.open_enter_t = anim_ease_out_cubic(p);
+            any = true;
+        }
+    }
+
+    // 2. Nav indicator "stretch-slide" (leading 167ms, trailing delayed 83ms + 167ms)
+    if (g_app.anim.nav_active) {
+        double el = now - g_app.anim.nav_t0;
+        bool moving_down = (g_app.anim.nav_top_to >= g_app.anim.nav_top_from);
+        float p_lead = anim_ease_out_cubic((float)(el / 0.167));
+        float p_trail = anim_ease_out_cubic((float)((el - 0.083) / 0.167));
+        if (moving_down) {
+            g_app.anim.nav_bot = g_app.anim.nav_bot_from + (g_app.anim.nav_bot_to - g_app.anim.nav_bot_from) * p_lead;
+            g_app.anim.nav_top = g_app.anim.nav_top_from + (g_app.anim.nav_top_to - g_app.anim.nav_top_from) * p_trail;
+        } else {
+            g_app.anim.nav_top = g_app.anim.nav_top_from + (g_app.anim.nav_top_to - g_app.anim.nav_top_from) * p_lead;
+            g_app.anim.nav_bot = g_app.anim.nav_bot_from + (g_app.anim.nav_bot_to - g_app.anim.nav_bot_from) * p_trail;
+        }
+        if (el >= 0.255) {
+            g_app.anim.nav_top = g_app.anim.nav_top_to;
+            g_app.anim.nav_bot = g_app.anim.nav_bot_to;
+            g_app.anim.nav_active = false;
+        } else {
+            any = true;
+        }
+    }
+
+    // 3. Tab entrance lift (220ms ease_out_cubic)
+    if (g_app.anim.tab_enter_active) {
+        double el = now - g_app.anim.tab_enter_t0;
+        float p = (float)(el / 0.22);
+        if (p >= 1.0f) {
+            g_app.anim.tab_enter_t = 1.0f;
+            g_app.anim.tab_enter_active = false;
+        } else {
+            g_app.anim.tab_enter_t = anim_ease_out_cubic(p);
+            any = true;
+        }
+    }
+
+    // 4. Segmented control spring (omega=26, zeta=1.0)
+    if (anim_step_spring(&g_app.anim.seg_pos, &g_app.anim.seg_vel, g_app.anim.seg_target, 26.0f, 1.0f, dt)) any = true;
+
+    // 5. Hero ring progress sweep (400ms ease_out_quint)
+    if (g_app.anim.hero_ring_active) {
+        double el = now - g_app.anim.hero_ring_t0;
+        float p = (float)(el / 0.40);
+        if (p >= 1.0f) {
+            g_app.anim.hero_ring = g_app.anim.hero_ring_to;
+            g_app.anim.hero_ring_active = false;
+        } else {
+            g_app.anim.hero_ring = g_app.anim.hero_ring_from +
+                (g_app.anim.hero_ring_to - g_app.anim.hero_ring_from) * anim_ease_out_quint(p);
+            any = true;
+        }
+    }
+
+    // 6. Card enable/collapse & advanced accordion springs (omega=22, zeta=1.0)
+    for (int i = 0; i < 3; ++i) {
+        if (anim_step_spring(&g_app.anim.card_en[i], &g_app.anim.card_en_vel[i], g_app.anim.card_en_target[i], 22.0f, 1.0f, dt)) any = true;
+        float spd = (g_app.anim.card_hov_target[i] > g_app.anim.card_hov[i]) ? 10.0f : 6.0f;
+        if (anim_step_linear(&g_app.anim.card_hov[i], g_app.anim.card_hov_target[i], spd, dt)) any = true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (anim_step_spring(&g_app.anim.card_adv[i], &g_app.anim.card_adv_vel[i], g_app.anim.card_adv_target[i], 22.0f, 1.0f, dt)) any = true;
+    }
+
+    // 7. Toggle switch springs (omega=30, zeta=0.82 -> crisp ~2% overshoot)
+    for (int i = 0; i < 16; ++i) {
+        if (g_app.anim.toggle_init[i]) {
+            if (anim_step_spring(&g_app.anim.toggle_pos[i], &g_app.anim.toggle_vel[i], g_app.anim.toggle_target[i], 30.0f, 0.82f, dt)) {
+                any = true;
+            }
+        }
+    }
+
+    // 8. Focused textbox accent underline expand (167ms ease_out_cubic)
+    if (g_app.anim.focus_active) {
+        double el = now - g_app.anim.focus_t0;
+        float p = (float)(el / 0.167);
+        if (p >= 1.0f) {
+            g_app.anim.focus_line_t = 1.0f;
+            g_app.anim.focus_active = false;
+        } else {
+            g_app.anim.focus_line_t = anim_ease_out_cubic(p);
+            any = true;
+        }
+    }
+
+    // 9. Toast slide-in / fade-out
+    if (anim_step_linear(&g_app.anim.toast_t, g_app.anim.toast_target, 6.5f, dt)) any = true;
+    if (g_app.anim.toast_target <= 0.0f && g_app.anim.toast_t <= 0.01f) {
+        g_app.toast_visible = false;
+    }
+
+    // 10. Active worker spinner & top shimmer (ONLY while workers are running!)
+    if (InterlockedCompareExchange(&g_app.active_workers, 0, 0) > 0) {
+        g_app.anim.sync_spin_deg = fmodf(g_app.anim.sync_spin_deg + 360.0f * dt, 360.0f);
+        g_app.anim.sync_shimmer_phase = fmodf(g_app.anim.sync_shimmer_phase + dt / 1.4f, 1.0f);
+        any = true;
+    }
+
+    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+
+    if (!any && g_app.anim.timer_running) {
+        KillTimer(g_app.hwnd, TIMER_ANIM);
+        g_app.anim.timer_running = false;
+    }
+}
 
 // ======================================================================
 // Deep-copy helpers for safe multi-threaded worker snapshots
@@ -412,6 +859,9 @@ static void show_toast(int level, const char *msg) {
     g_app.toast_level = level;
     sv_strlcpy(g_app.toast_msg, msg ? msg : "", sizeof(g_app.toast_msg));
     g_app.toast_visible = true;
+    g_app.anim.toast_target = 1.0f;
+    if (!anim_system_enabled()) g_app.anim.toast_t = 1.0f;
+    else anim_kick();
     SetTimer(g_app.hwnd, TIMER_TOAST_HIDE, 4500, nullptr);
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
@@ -473,7 +923,8 @@ static int clamp_conc_ui(int v) {
 static bool is_numeric_edit(EditId id) {
     return id == EDIT_MAX_BACKUPS || id == EDIT_SCHED_INTERVAL ||
            id == EDIT_SCHED_HOUR || id == EDIT_SCHED_MIN ||
-           id == EDIT_LOCAL_CONC || id == EDIT_UPLOAD_CONC || id == EDIT_DOWNLOAD_CONC;
+           id == EDIT_LOCAL_CONC || id == EDIT_UPLOAD_CONC || id == EDIT_DOWNLOAD_CONC ||
+           id == EDIT_LOG_DAYS || id == EDIT_LOG_MB;
 }
 
 static void format_numeric_edit_from_cfg(EditId id) {
@@ -501,6 +952,8 @@ static void format_numeric_edit_from_cfg(EditId id) {
         case EDIT_LOCAL_CONC:     v = clamp_conc_ui(g_app.cfg.local_backup_concurrency); break;
         case EDIT_UPLOAD_CONC:    v = clamp_conc_ui(g_app.cfg.cloud_upload_concurrency); break;
         case EDIT_DOWNLOAD_CONC:  v = clamp_conc_ui(g_app.cfg.cloud_download_concurrency); break;
+        case EDIT_LOG_DAYS:       v = g_app.cfg.log_max_days < 1 ? 7 : g_app.cfg.log_max_days; break;
+        case EDIT_LOG_MB:         v = g_app.cfg.log_max_total_mb < 1 ? 10 : g_app.cfg.log_max_total_mb; break;
         default: return;
     }
     snprintf(buf, sizeof(buf), "%d", v);
@@ -597,6 +1050,32 @@ static void apply_edit_change(EditId id) {
                 }
             }
             break;
+        case EDIT_LOG_DAYS:
+            if (val[0]) {
+                int v = atoi(val);
+                if (v < 1) v = 1;
+                if (v > 90) v = 90;
+                if (v != g_app.cfg.log_max_days) {
+                    g_app.cfg.log_max_days = v;
+                    sv_log_set_retention(g_app.cfg.log_max_days, g_app.cfg.log_max_total_mb);
+                    sv_config_save(&g_app.cfg, nullptr);
+                    notify_agent_reload_async();
+                }
+            }
+            break;
+        case EDIT_LOG_MB:
+            if (val[0]) {
+                int v = atoi(val);
+                if (v < 1) v = 1;
+                if (v > 100) v = 100;
+                if (v != g_app.cfg.log_max_total_mb) {
+                    g_app.cfg.log_max_total_mb = v;
+                    sv_log_set_retention(g_app.cfg.log_max_days, g_app.cfg.log_max_total_mb);
+                    sv_config_save(&g_app.cfg, nullptr);
+                    notify_agent_reload_async();
+                }
+            }
+            break;
         default: break;
     }
 }
@@ -620,7 +1099,9 @@ static size_t edit_field_max_bytes(EditId id) {
         case EDIT_SCHED_MIN:
         case EDIT_LOCAL_CONC:
         case EDIT_UPLOAD_CONC:
-        case EDIT_DOWNLOAD_CONC:  return 2;
+        case EDIT_DOWNLOAD_CONC:
+        case EDIT_LOG_DAYS:       return 2;
+        case EDIT_LOG_MB:         return 3;
         default:                  return SV_MAX_PATH - 1;
     }
 }
@@ -653,22 +1134,32 @@ static void draw_textbox(const UiPalette *pal, EditId id, float x, float y, floa
     bool focused = (g_app.focused_edit == idx);
     bool hov = is_hovered(x, y, w, h);
     D2D1_COLOR_F bg = focused ? pal->card_hover : (hov ? pal->ctrl_hover : pal->ctrl_bg);
-    ui_fill_round_rect(&g_app.ren, x, y, w, h, 5.0f, bg);
-    ui_draw_round_rect(&g_app.ren, x, y, w, h, 5.0f, focused ? pal->accent : pal->ctrl_border, focused ? 1.2f : 1.0f);
+    ui_fill_round_rect(&g_app.ren, x, y, w, h, 4.0f, bg);
+    ui_draw_round_rect(&g_app.ren, x, y, w, h, 4.0f, pal->ctrl_border, 1.0f);
+    // Win11 Fluent bottom accent bar (subtle at rest, center-expanding 2px Accent when focused)
+    D2D1_COLOR_F rest_line = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.38f} : (D2D1_COLOR_F){0,0,0,0.36f};
+    ui_draw_line(&g_app.ren, x + 2.0f, y + h - 0.8f, x + w - 2.0f, y + h - 0.8f, rest_line, 1.0f);
     if (focused) {
-        ui_fill_round_rect(&g_app.ren, x + 2.0f, y + h - 2.0f, w - 4.0f, 2.0f, 1.0f, pal->accent);
+        float t = g_app.anim.focus_line_t;
+        float half = (w - 4.0f) * 0.5f * t;
+        float mid = x + w * 0.5f;
+        if (half > 1.0f) {
+            ui_fill_round_rect(&g_app.ren, mid - half, y + h - 2.0f, half * 2.0f, 2.0f, 1.0f, pal->accent);
+        }
     }
 
     const char *raw = g_app.edit_bufs[idx];
-    bool is_pwd = (id == EDIT_WD_PASS || id == EDIT_GD_SECRET);
+    bool is_wd_pass = (id == EDIT_WD_PASS);
+    bool is_pwd = (is_wd_pass && !g_app.wd_pass_revealed) || (id == EDIT_GD_SECRET);
     bool is_num = is_numeric_edit(id);
     DWRITE_TEXT_ALIGNMENT align = is_num ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING;
     IDWriteTextFormat *tf = is_num ? g_app.ren.tf_body_bold : g_app.ren.tf_body;
     float pad_x = is_num ? 4.0f : 10.0f;
+    float right_reserve = is_wd_pass ? 30.0f : 0.0f;
 
     if (!raw[0] && !focused) {
         if (placeholder && placeholder[0]) {
-            ui_draw_text(&g_app.ren, tf, placeholder, x + pad_x, y, w - pad_x * 2.0f, h,
+            ui_draw_text(&g_app.ren, tf, placeholder, x + pad_x, y, w - pad_x * 2.0f - right_reserve, h,
                          pal->text_tertiary, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
     } else {
@@ -680,7 +1171,7 @@ static void draw_textbox(const UiPalette *pal, EditId id, float x, float y, floa
         }
         // Keep trailing chars visible in narrow inputs when focused and long
         const char *view = disp;
-        size_t max_chars_est = (size_t)(w / 7.5f);
+        size_t max_chars_est = (size_t)((w - right_reserve) / 7.5f);
         size_t dlen = strlen(disp);
         if (focused && !is_num && max_chars_est > 8 && dlen > max_chars_est) {
             size_t tail = dlen - max_chars_est;
@@ -693,11 +1184,19 @@ static void draw_textbox(const UiPalette *pal, EditId id, float x, float y, floa
             view = with_caret;
         }
         ui_draw_text(&g_app.ren, tf, view,
-                     x + pad_x, y, w - pad_x * 2.0f, h,
+                     x + pad_x, y, w - pad_x * 2.0f - right_reserve, h,
                      pal->text_primary, align, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
-    add_hit(x, y, w, h, ACT_FOCUS_EDIT, (int)id, nullptr);
+    add_hit(x, y, w - right_reserve, h, ACT_FOCUS_EDIT, (int)id, nullptr);
+    if (is_wd_pass) {
+        float ex = x + w - 28.0f, ey = y + (h - 24.0f) * 0.5f;
+        bool ehov = is_hovered(ex, ey, 24.0f, 24.0f);
+        if (ehov) ui_fill_round_rect(&g_app.ren, ex, ey, 24.0f, 24.0f, 4.0f, pal->nav_hover);
+        ui_draw_icon(&g_app.ren, g_app.wd_pass_revealed ? 0xED1A : 0xE7B3, ex, ey, 24.0f, 24.0f,
+                     ehov ? pal->text_primary : pal->text_secondary);
+        add_hit(ex, ey, 24.0f, 24.0f, ACT_TOGGLE_WD_PASS_VIS, 0, nullptr);
+    }
 }
 
 static void refresh_local_cloud_detection(void) {
@@ -1621,6 +2120,7 @@ static bool spawn_worker_job(WorkerJob *job, const char *toast_msg) {
     }
     InterlockedIncrement(&g_app.active_workers);
     if (toast_msg && toast_msg[0]) show_toast(0, toast_msg);
+    if (anim_system_enabled()) anim_kick();
     HANDLE ht = CreateThread(nullptr, 0, async_worker_thread, job, 0, nullptr);
     if (!ht) {
         if (is_progress_task(job->task)) {
@@ -1847,36 +2347,110 @@ static bool is_hovered(float x, float y, float w, float h) {
     return g_app.mouse_x >= x && g_app.mouse_x <= x + w && g_app.mouse_y >= y && g_app.mouse_y <= y + h;
 }
 
+static void draw_button_ex(const UiPalette *pal, float x, float y, float w, float h, const char *label,
+                           wchar_t icon, float spin_deg, float accent_blend, bool subtle, bool danger,
+                           HitAction act, int idx, const char *sarg) {
+    bool hov = is_hovered(x, y, w, h);
+    bool press = hov && g_app.mouse_down;
+
+    D2D1_COLOR_F std_bg = subtle
+        ? (press ? pal->ctrl_press : (hov ? pal->nav_hover : (D2D1_COLOR_F){0,0,0,0}))
+        : (press ? pal->ctrl_press : (hov ? pal->ctrl_hover : pal->ctrl_bg));
+    D2D1_COLOR_F acc_bg = press ? pal->accent : (hov ? pal->accent_hover : pal->accent);
+    D2D1_COLOR_F bg = ui_lerp_color(std_bg, acc_bg, accent_blend);
+    if (danger && accent_blend < 0.5f && hov) {
+        bg = pal->danger_bg;
+    }
+
+    D2D1_COLOR_F std_fg = danger ? pal->danger : pal->text_primary;
+    D2D1_COLOR_F fg = ui_lerp_color(std_fg, pal->accent_text, accent_blend);
+
+    float bx = x, by = y, bw = w, bh = h;
+    if (press) {
+        bx += 0.8f; by += 0.6f; bw -= 1.6f; bh -= 1.2f;
+    }
+    if (bg.a > 0.001f) {
+        ui_fill_round_rect(&g_app.ren, bx, by, bw, bh, 4.0f, bg);
+    }
+    if (!subtle && accent_blend < 0.95f) {
+        D2D1_COLOR_F brd = pal->ctrl_border;
+        brd.a *= (1.0f - accent_blend);
+        if (brd.a > 0.005f) {
+            ui_draw_round_rect(&g_app.ren, bx, by, bw, bh, 4.0f, brd, 1.0f);
+        }
+    }
+    if (icon != 0) {
+        float icon_w = 18.0f;
+        float text_x = bx + 10.0f + icon_w + 4.0f;
+        ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, icon, bx + 10.0f, by, icon_w, bh, fg, spin_deg);
+        ui_draw_text(&g_app.ren, accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                     label, text_x, by, bw - (text_x - bx) - 8.0f, bh, fg,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        ui_draw_text(&g_app.ren, accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                     label, bx + 6.0f, by, bw - 12.0f, bh, fg,
+                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    add_hit(x, y, w, h, act, idx, sarg);
+}
+
 static void draw_button(const UiPalette *pal, float x, float y, float w, float h, const char *label,
                         bool accent, bool danger, HitAction act, int idx, const char *sarg) {
-    bool hov = is_hovered(x, y, w, h);
-    D2D1_COLOR_F bg = accent ? (hov ? pal->accent_hover : pal->accent) : (hov ? pal->ctrl_hover : pal->ctrl_bg);
-    D2D1_COLOR_F fg = accent ? pal->accent_text : (danger ? pal->danger : pal->text_primary);
-    if (danger && !accent && hov) bg = (D2D1_COLOR_F){ pal->danger.r, pal->danger.g, pal->danger.b, 0.14f };
-
-    ui_fill_round_rect(&g_app.ren, x, y, w, h, 5.0f, bg);
-    if (!accent) ui_draw_round_rect(&g_app.ren, x, y, w, h, 5.0f, pal->ctrl_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, label, x + 4, y, w - 8, h, fg,
-                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    add_hit(x, y, w, h, act, idx, sarg);
+    draw_button_ex(pal, x, y, w, h, label, 0, 0.0f, accent ? 1.0f : 0.0f, false, danger, act, idx, sarg);
 }
 
 static void draw_toggle(const UiPalette *pal, float x, float y, bool on, HitAction act, int idx, const char *sarg) {
     float w = 40.0f, h = 20.0f;
-    D2D1_COLOR_F bg = on ? pal->accent : pal->ctrl_bg;
+    int slot = anim_toggle_slot_for_action(act);
+    float target = on ? 1.0f : 0.0f;
+    if (!g_app.anim.toggle_init[slot]) {
+        g_app.anim.toggle_pos[slot] = target;
+        g_app.anim.toggle_target[slot] = target;
+        g_app.anim.toggle_vel[slot] = 0.0f;
+        g_app.anim.toggle_init[slot] = true;
+    } else if (fabsf(g_app.anim.toggle_target[slot] - target) > 0.001f) {
+        g_app.anim.toggle_target[slot] = target;
+        if (!anim_system_enabled()) {
+            g_app.anim.toggle_pos[slot] = target;
+            g_app.anim.toggle_vel[slot] = 0.0f;
+        } else {
+            anim_kick();
+        }
+    }
+    float t = g_app.anim.toggle_pos[slot];
+    float tc = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    bool hov = is_hovered(x, y, w, h);
+
+    D2D1_COLOR_F off_bg = hov ? pal->ctrl_hover : pal->ctrl_bg;
+    D2D1_COLOR_F on_bg = hov ? pal->accent_hover : pal->accent;
+    D2D1_COLOR_F bg = ui_lerp_color(off_bg, on_bg, tc);
     ui_fill_round_rect(&g_app.ren, x, y, w, h, 10.0f, bg);
-    if (!on) ui_draw_round_rect(&g_app.ren, x, y, w, h, 10.0f, pal->ctrl_border, 1.2f);
-    float knob_x = on ? (x + w - 10.0f) : (x + 10.0f);
-    D2D1_COLOR_F knob = on ? pal->accent_text : pal->text_secondary;
-    ui_fill_circle(&g_app.ren, knob_x, y + 10.0f, 6.0f, knob);
+    if (tc < 0.95f) {
+        D2D1_COLOR_F brd = pal->ctrl_border;
+        brd.a *= (1.0f - tc);
+        ui_draw_round_rect(&g_app.ren, x, y, w, h, 10.0f, brd, 1.1f);
+    }
+    float knob_x = (x + 10.0f) + (w - 20.0f) * t;
+    float knob_r = hov ? 6.6f : 5.8f;
+    D2D1_COLOR_F knob = ui_lerp_color(pal->text_secondary, pal->accent_text, tc);
+    ui_fill_circle(&g_app.ren, knob_x, y + 10.0f, knob_r, knob);
     add_hit(x, y, w, h, act, idx, sarg);
 }
 
 static void draw_badge(const UiPalette *pal, float x, float y, float w, float h, const char *text, D2D1_COLOR_F fg, D2D1_COLOR_F bg) {
     (void)pal;
-    ui_fill_round_rect(&g_app.ren, x, y, w, h, 4.0f, bg);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, text, x + 4, y, w - 8, h, fg,
+    ui_fill_round_rect(&g_app.ren, x, y, w, h, h * 0.5f, bg);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, text, x + 6, y, w - 12, h, fg,
                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+static void draw_status_pill(const UiPalette *pal, float x, float y, float w, float h, const char *text,
+                             D2D1_COLOR_F dot_col, D2D1_COLOR_F fg, D2D1_COLOR_F bg) {
+    (void)pal;
+    ui_fill_round_rect(&g_app.ren, x, y, w, h, h * 0.5f, bg);
+    ui_fill_circle(&g_app.ren, x + 10.0f, y + h * 0.5f, 3.0f, dot_col);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, text, x + 17.0f, y, w - 23.0f, h, fg,
+                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
 static void draw_concurrency_input(const UiPalette *pal, float x, float y, const char *label, float label_w,
@@ -2103,60 +2677,77 @@ static bool is_game_active_in_list(const char *active_list, const char *disp_nam
 }
 
 static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "游戏存档备份", cx, cy, 200, 32,
+    const char *title = sv_tr(STR_LIB_TITLE);
+    float title_w = ui_btn_w(g_app.ren.tf_title, title, 12.0f, 80.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, title, cx, cy, title_w, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float rx = cx + cw;
     char stat[128];
-    snprintf(stat, sizeof(stat), "已收录 %zu 款 · 检测到 %zu 款有存档", g_app.db.count, g_app.detected_count);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, stat, cx + 152, cy + 3, cw - 326, 28,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "视图：", rx - 152, cy + 2, 44, 28,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kViewItems[] = {
-        {"海报视图", SV_VIEW_GRID},
-        {"列表视图", SV_VIEW_LIST},
+    snprintf(stat, sizeof(stat), "%zu", g_app.detected_count);
+    draw_badge(pal, cx + title_w + 4.0f, cy + 7.0f, 44.0f, 18.0f, stat, pal->accent, pal->badge_bg);
+
+    const char *vlbl = sv_tr(STR_LIB_VIEW_LABEL);
+    float vlbl_w = ui_btn_w(g_app.ren.tf_caption, vlbl, 8.0f, 38.0f);
+    DropdownItem kViewItems[2] = {
+        {sv_tr(STR_LIB_VIEW_GRID), SV_VIEW_GRID},
+        {sv_tr(STR_LIB_VIEW_LIST), SV_VIEW_LIST},
     };
-    draw_dropdown(pal, DD_VIEW_MODE, rx - 106, cy + 2, 106, 28, nullptr,
-                  kViewItems, (int)(sizeof(kViewItems) / sizeof(kViewItems[0])),
-                  (int)g_app.cfg.view_mode, true);
+    float vdd_w = fmaxf(ui_btn_w(g_app.ren.tf_body, kViewItems[0].label, 38.0f, 108.0f),
+                        ui_btn_w(g_app.ren.tf_body, kViewItems[1].label, 38.0f, 108.0f));
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, vlbl, rx - vdd_w - vlbl_w - 4.0f, cy + 2, vlbl_w, 28,
+                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_dropdown(pal, DD_VIEW_MODE, rx - vdd_w, cy + 2, vdd_w, 28, nullptr,
+                  kViewItems, 2, (int)g_app.cfg.view_mode, true);
 
     float ty = cy + 42.0f;
-    float search_w = fminf(260.0f, cw - 446.0f);
-    if (search_w < 140.0f) search_w = 140.0f;
-    draw_textbox(pal, EDIT_SEARCH, cx, ty, search_w, 32, "搜索游戏名称...", true);
+    float w_scan = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_RESCAN), 24.0f, 84.0f);
+    float w_db   = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_UPDATE_DB), 24.0f, 88.0f);
+    float w_dir  = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_OPEN_BACKUP_DIR), 24.0f, 92.0f);
+    float w_all  = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_LIB_BACKUP_ALL), 28.0f, 106.0f);
+    float btns_total = w_scan + w_db + w_dir + w_all + 36.0f;
+    float search_w = fminf(260.0f, cw - btns_total - 10.0f);
+    if (search_w < 130.0f) search_w = 130.0f;
+    draw_textbox(pal, EDIT_SEARCH, cx, ty, search_w, 32, sv_tr(STR_LIB_SEARCH_HINT), true);
     float bx = cx + search_w + 10.0f;
-    draw_button(pal, bx, ty, 90, 32, "扫描刷新", false, false, ACT_SCAN_FAST, 0, nullptr);
-    draw_button(pal, bx + 98, ty, 98, 32, "更新游戏库", false, false, ACT_UPDATE_DB, 0, nullptr);
-    draw_button(pal, bx + 204, ty, 94, 32, "打开备份夹", false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
-    draw_button(pal, rx - 116, ty, 116, 32, "一键全部备份", true, false, ACT_BACKUP_ALL, 0, nullptr);
+    draw_button(pal, bx, ty, w_scan, 32, sv_tr(STR_LIB_RESCAN), false, false, ACT_SCAN_FAST, 0, nullptr);
+    bx += w_scan + 8.0f;
+    draw_button(pal, bx, ty, w_db, 32, sv_tr(STR_LIB_UPDATE_DB), false, false, ACT_UPDATE_DB, 0, nullptr);
+    bx += w_db + 8.0f;
+    draw_button(pal, bx, ty, w_dir, 32, sv_tr(STR_LIB_OPEN_BACKUP_DIR), false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
+    draw_button(pal, rx - w_all, ty, w_all, 32, sv_tr(STR_LIB_BACKUP_ALL), true, false, ACT_BACKUP_ALL, 0, nullptr);
 
     float filter_y = ty + 42.0f;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "排序方式：", cx, filter_y, 76, 28,
+    const char *slbl = sv_tr(STR_LIB_SORT_LABEL);
+    float slbl_w = ui_btn_w(g_app.ren.tf_body, slbl, 8.0f, 48.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, slbl, cx, filter_y, slbl_w, 28,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     static const DropdownItem kSortItems[] = {
-        {"名称 A → Z", SV_SORT_NAME_ASC},
-        {"名称 Z → A", SV_SORT_NAME_DESC},
-        {"存档时间 (最新优先)", SV_SORT_SAVE_TIME},
-        {"存档时间 (最早优先)", SV_SORT_SAVE_TIME_ASC},
-        {"备份时间 (最新优先)", SV_SORT_BACKUP_TIME},
-        {"备份时间 (最早优先)", SV_SORT_BACKUP_TIME_ASC},
-        {"存档大小 (从大到小)", SV_SORT_SIZE_DESC},
-        {"存档大小 (从小到大)", SV_SORT_SIZE_ASC},
+        {"A → Z", SV_SORT_NAME_ASC},
+        {"Z → A", SV_SORT_NAME_DESC},
+        {"Save Time (New)", SV_SORT_SAVE_TIME},
+        {"Save Time (Old)", SV_SORT_SAVE_TIME_ASC},
+        {"Backup Time (New)", SV_SORT_BACKUP_TIME},
+        {"Backup Time (Old)", SV_SORT_BACKUP_TIME_ASC},
+        {"Size (Desc)", SV_SORT_SIZE_DESC},
+        {"Size (Asc)", SV_SORT_SIZE_ASC},
     };
-    draw_dropdown(pal, DD_SORT_MODE, cx + 78, filter_y, 178, 28, nullptr,
+    float sort_x = cx + slbl_w + 4.0f;
+    draw_dropdown(pal, DD_SORT_MODE, sort_x, filter_y, 178, 28, nullptr,
                   kSortItems, (int)(sizeof(kSortItems) / sizeof(kSortItems[0])),
                   (int)g_app.cfg.sort_mode, true);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "平台筛选：", cx + 276, filter_y, 76, 28,
+    const char *plbl = sv_tr(STR_LIB_PLATFORM_LABEL);
+    float plbl_w = ui_btn_w(g_app.ren.tf_body, plbl, 8.0f, 56.0f);
+    float plat_lbl_x = sort_x + 194.0f;
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, plbl, plat_lbl_x, filter_y, plbl_w, 28,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kPlatItems[] = {
-        {"全部平台", 0}, {"Steam", 1}, {"Epic", 2}, {"EA", 3},
-        {"Ubisoft", 4}, {"Rockstar", 5}, {"Xbox", 6}, {"其他", 7},
+    DropdownItem kPlatItems[8] = {
+        {sv_tr(STR_LIB_ALL_PLATFORMS), 0}, {"Steam", 1}, {"Epic", 2}, {"EA", 3},
+        {"Ubisoft", 4}, {"Rockstar", 5}, {"Xbox", 6}, {"Other", 7},
     };
-    draw_dropdown(pal, DD_PLATFORM_FILTER, cx + 354, filter_y, 148, 28, nullptr,
-                  kPlatItems, (int)(sizeof(kPlatItems) / sizeof(kPlatItems[0])),
-                  g_app.platform_filter, true);
+    draw_dropdown(pal, DD_PLATFORM_FILTER, plat_lbl_x + plbl_w + 4.0f, filter_y, 152, 28, nullptr,
+                  kPlatItems, 8, g_app.platform_filter, true);
 
     float list_y = filter_y + 38.0f;
     float list_h = ch - (list_y - cy);
@@ -2229,9 +2820,9 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
             ui_draw_icon(&g_app.ren, 0xE8B7, act_x, y + 18, 30, 30, pal->text_primary);
             add_hit(act_x, y + 18, 30, 30, ACT_OPEN_SAVE_DIR, (int)i, nullptr);
 
-            draw_button(pal, act_x + 36, y + 18, 70, 30, "导出.zip", false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
-            draw_button(pal, act_x + 112, y + 18, 92, 30, "立即备份", true, false, ACT_BACKUP_ONE, (int)i, nullptr);
-            draw_button(pal, act_x + 210, y + 18, 70, 30, "还原", false, false, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
+            draw_button(pal, act_x + 36, y + 18, 70, 30, sv_tr(STR_LIB_EXPORT), false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
+            draw_button(pal, act_x + 112, y + 18, 92, 30, sv_tr(STR_LIB_BACKUP_NOW), true, false, ACT_BACKUP_ONE, (int)i, nullptr);
+            draw_button(pal, act_x + 210, y + 18, 70, 30, sv_tr(STR_LIB_RESTORE), false, false, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
         }
         g_app.content_h[TAB_BACKUP] = (float)shown * (row_h + row_gap) + 24.0f;
     } else {
@@ -2322,12 +2913,12 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
             float by = ty0 + 62.0f;
-            float export_w = 46.0f;
-            float sec_w = 46.0f;
-            float pri_w = tw - export_w - sec_w - 8.0f;
-            draw_button(pal, tx, by, pri_w, 28, "立即备份", true, false, ACT_BACKUP_ONE, (int)i, nullptr);
-            draw_button(pal, tx + pri_w + 4.0f, by, export_w, 28, "导出", false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
-            draw_button(pal, tx + pri_w + export_w + 8.0f, by, sec_w, 28, "还原", false, false,
+            float export_w = fminf(58.0f, ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_EXPORT), 12.0f, 44.0f));
+            float sec_w    = fminf(58.0f, ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_RESTORE), 12.0f, 44.0f));
+            float pri_w    = tw - export_w - sec_w - 8.0f;
+            draw_button(pal, tx, by, pri_w, 28, sv_tr(STR_LIB_BACKUP_NOW), true, false, ACT_BACKUP_ONE, (int)i, nullptr);
+            draw_button(pal, tx + pri_w + 4.0f, by, export_w, 28, sv_tr(STR_LIB_EXPORT), false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
+            draw_button(pal, tx + pri_w + export_w + 8.0f, by, sec_w, 28, sv_tr(STR_LIB_RESTORE), false, false,
                         ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
         }
         int rows = (shown + cols - 1) / cols;
@@ -2349,7 +2940,7 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
 }
 
 static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "备份时间线与还原", cx, cy, 300, 32,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, sv_tr(STR_HIST_TITLE), cx, cy, 420, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float top_y = cy + 44.0f;
@@ -2362,7 +2953,7 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
     ui_draw_round_rect(&g_app.ren, cx, top_y, left_w, body_h, 8.0f, pal->card_border, 1.0f);
 
     if (g_app.backup_group_count == 0) {
-        ui_draw_text(&g_app.ren, g_app.ren.tf_body, "暂无本地备份记录", cx + 12, top_y + 30, left_w - 24, 30,
+        ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_HIST_EMPTY), cx + 12, top_y + 30, left_w - 24, 30,
                      pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         return;
     }
@@ -2389,7 +2980,7 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
                          pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             char meta[64], sz[32];
             sv_format_size(g->total_size, sz, sizeof(sz));
-            snprintf(meta, sizeof(meta), "%zu 个版本 · %s", g->version_count, sz);
+            snprintf(meta, sizeof(meta), "%zu · %s", g->version_count, sz);
             ui_draw_text(&g_app.ren, g_app.ren.tf_caption, meta, cx + 56, gy + 29, left_w - 68, 18,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             add_hit(cx + 6, gy, left_w - 12, 54, ACT_SELECT_RESTORE_GAME, (int)i, nullptr);
@@ -2401,12 +2992,14 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
 
     if (g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int)g_app.backup_group_count) {
         const SvBackupGameGroup *g = &g_app.backups[g_app.selected_restore_group];
-        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, g->game_title, right_x, top_y, right_w - 376, 28,
+        // Game-level actions ONLY (removed redundant "还原选中版本")
+        float w_up  = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_UPLOAD_CLOUD), 24.0f, 100.0f);
+        float w_exp = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_EXPORT_ALL), 24.0f, 96.0f);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, g->game_title, right_x, top_y, right_w - w_up - w_exp - 20.0f, 28,
                      pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        draw_button(pal, right_x + right_w - 368, top_y, 104, 28, "导出游戏 .zip", false, false, ACT_EXPORT_GAME_BACKUPS_ZIP, g_app.selected_restore_group, g->game_id);
-        draw_button(pal, right_x + right_w - 258, top_y, 126, 28, "还原选中版本", true, false, ACT_RESTORE_SELECTED, 0, nullptr);
-        draw_button(pal, right_x + right_w - 124, top_y, 124, 28, "同步此游戏到云", false, false, ACT_SYNC_ONE_GAME, 0, g->game_id);
+        draw_button(pal, right_x + right_w - w_up - w_exp - 8.0f, top_y, w_exp, 28, sv_tr(STR_HIST_EXPORT_ALL), false, false, ACT_EXPORT_GAME_BACKUPS_ZIP, g_app.selected_restore_group, g->game_id);
+        draw_button(pal, right_x + right_w - w_up, top_y, w_up, 28, sv_tr(STR_HIST_UPLOAD_CLOUD), false, false, ACT_SYNC_ONE_GAME, 0, g->game_id);
 
         int ver_hit_start = g_app.hit_count;
         g_app.tab_viewport_h[TAB_RESTORE] = body_h - 38.0f;
@@ -2422,33 +3015,57 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
                                    vsel ? pal->nav_active : (vhov ? pal->card_hover : pal->card_bg));
                 ui_draw_round_rect(&g_app.ren, right_x, vy, right_w - 8, 70, 7.0f,
                                    vsel ? pal->accent : pal->card_border, vsel ? 1.5f : 1.0f);
-                add_hit(right_x, vy, right_w - 372, 70, ACT_SELECT_RESTORE_VER, (int)j, nullptr);
+
+                const char *pin_lbl = v->is_permanent ? sv_tr(STR_HIST_UNPIN) : sv_tr(STR_HIST_PIN);
+                const char *dir_lbl = sv_tr(STR_HIST_OPEN_DIR);
+                const char *zip_lbl = sv_tr(STR_HIST_EXPORT_ZIP);
+                const char *rst_lbl = sv_tr(STR_HIST_RESTORE_BTN);
+                const char *del_lbl = sv_tr(STR_HIST_DELETE);
+
+                float w_del = ui_btn_w(g_app.ren.tf_body, del_lbl, 18.0f, 52.0f);
+                float w_rst = ui_btn_w(g_app.ren.tf_body_bold, rst_lbl, 22.0f, 68.0f);
+                float w_zip = ui_btn_w(g_app.ren.tf_body, zip_lbl, 18.0f, 56.0f);
+                float w_dir = ui_btn_w(g_app.ren.tf_body, dir_lbl, 18.0f, 64.0f);
+                float w_pin = ui_btn_w(g_app.ren.tf_body, pin_lbl, 18.0f, 56.0f);
+                float all_bw = w_pin + w_dir + w_zip + w_rst + w_del + 24.0f;
+                float bx = right_x + right_w - 14.0f - all_bw;
+                add_hit(right_x, vy, fmaxf(120.0f, bx - right_x - 8.0f), 70, ACT_SELECT_RESTORE_VER, (int)j, nullptr);
 
                 char disp_time[32];
                 sv_format_version_display(v->version_id, disp_time, sizeof(disp_time));
-                ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_time, right_x + 14, vy + 10, 190, 22,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_time, right_x + 14, vy + 10, 186, 22,
                              pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 if (v->is_permanent) {
-                    draw_badge(pal, right_x + 206, vy + 11, 68, 20, "永久保留", pal->warning,
+                    float pw = ui_btn_w(g_app.ren.tf_caption_bold, sv_tr(STR_HIST_PIN), 16.0f, 46.0f);
+                    draw_badge(pal, right_x + 202, vy + 11, pw, 20, sv_tr(STR_HIST_PIN), pal->warning,
                                (D2D1_COLOR_F){ pal->warning.r, pal->warning.g, pal->warning.b, 0.16f });
-                } else if (vsel) {
-                    draw_badge(pal, right_x + 206, vy + 11, 56, 20, "已选中", pal->accent, pal->badge_bg);
                 }
 
                 char sz[32], desc[256];
                 sv_format_size(v->size_bytes, sz, sizeof(sz));
-                const char *tpl0 = (v->path_count > 0 && v->paths) ? v->paths[0].template_str : "";
-                snprintf(desc, sizeof(desc), "大小: %s  ·  %zu 组路径  ·  %.160s", sz, v->path_count, tpl0);
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, desc, right_x + 14, vy + 36, right_w - 384, 20,
+                // Friendly path label (never leak raw {{p|...}} template tokens)
+                char clean_path[180] = "";
+                if (v->path_count > 0 && v->paths && v->paths[0].template_str[0]) {
+                    const char *t0 = v->paths[0].template_str;
+                    if (sv_strncasecmp(t0, "{{p|appdata}}", 13) == 0) snprintf(clean_path, sizeof(clean_path), "%%APPDATA%%%s", t0 + 13);
+                    else if (sv_strncasecmp(t0, "{{p|localappdata}}", 18) == 0) snprintf(clean_path, sizeof(clean_path), "%%LOCALAPPDATA%%%s", t0 + 18);
+                    else if (sv_strncasecmp(t0, "{{p|userprofile}}", 17) == 0) snprintf(clean_path, sizeof(clean_path), "~%s", t0 + 17);
+                    else sv_strlcpy(clean_path, t0, sizeof(clean_path));
+                }
+                snprintf(desc, sizeof(desc), "%s  ·  %zu  ·  %s", sz, v->path_count, clean_path);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, desc, right_x + 14, vy + 36, fmaxf(120.0f, bx - right_x - 24.0f), 20,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-                float bx = right_x + right_w - 362;
-                draw_button(pal, bx, vy + 20, 66, 30, v->is_permanent ? "取消固定" : "永久固定",
-                            false, false, ACT_PIN_VERSION, (int)j, nullptr);
-                draw_button(pal, bx + 72, vy + 20, 64, 30, "打开目录", false, false, ACT_OPEN_BACKUP_DIR, (int)j, nullptr);
-                draw_button(pal, bx + 142, vy + 20, 64, 30, "导出ZIP", false, false, ACT_EXPORT_VERSION_ZIP, (int)j, nullptr);
-                draw_button(pal, bx + 212, vy + 20, 82, 30, "还原此存档", true, false, ACT_RESTORE_VERSION, (int)j, nullptr);
-                draw_button(pal, bx + 300, vy + 20, 52, 30, "删除", false, true, ACT_DEL_VERSION, (int)j, nullptr);
+                float cur_bx = bx;
+                draw_button(pal, cur_bx, vy + 20, w_pin, 30, pin_lbl, false, false, ACT_PIN_VERSION, (int)j, nullptr);
+                cur_bx += w_pin + 6.0f;
+                draw_button(pal, cur_bx, vy + 20, w_dir, 30, dir_lbl, false, false, ACT_OPEN_BACKUP_DIR, (int)j, nullptr);
+                cur_bx += w_dir + 6.0f;
+                draw_button(pal, cur_bx, vy + 20, w_zip, 30, zip_lbl, false, false, ACT_EXPORT_VERSION_ZIP, (int)j, nullptr);
+                cur_bx += w_zip + 6.0f;
+                draw_button(pal, cur_bx, vy + 20, w_rst, 30, rst_lbl, true, false, ACT_RESTORE_VERSION, (int)j, nullptr);
+                cur_bx += w_rst + 6.0f;
+                draw_button(pal, cur_bx, vy + 20, w_del, 30, del_lbl, false, true, ACT_DEL_VERSION, (int)j, nullptr);
             }
             vy += 78.0f;
         }
@@ -2459,7 +3076,7 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
 }
 
 static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "自定义游戏与导出/导入", cx, cy, 340, 32,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, sv_tr(STR_CUST_TITLE), cx, cy, 380, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float y = cy + 44.0f - g_app.scroll_y[TAB_CUSTOM];
@@ -2469,38 +3086,37 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
     int custom_hit_start = g_app.hit_count;
     ui_push_clip(&g_app.ren, cx, clip_top, cw, ch - 38.0f);
 
-    // Card 1: Export & Import
+    // Card 1: Export & Import (plaintext credential export removed per security audit)
+    g_app.export_include_sec = false;
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 118, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 118, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "导出 / 导入存档与配置 (.zip / .svb 标准压缩归档)", cx + 16, y + 12, 480, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_CUST_EXPORT_CARD), cx + 16, y + 12, 480, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "包含应用配置 config.json", cx + 16, y + 48, 180, 22,
+    float cfg_lbl_w = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_INC_CONFIG), 12.0f, 160.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_CUST_INC_CONFIG), cx + 16, y + 48, cfg_lbl_w, 22,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 200, y + 49, g_app.export_include_cfg, ACT_TOGGLE_EXPORT_CFG, 0, nullptr);
+    draw_toggle(pal, cx + 24.0f + cfg_lbl_w, y + 49, g_app.export_include_cfg, ACT_TOGGLE_EXPORT_CFG, 0, nullptr);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "包含云盘账号凭证", cx + 265, y + 48, 150, 22,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 415, y + 49, g_app.export_include_sec, ACT_TOGGLE_EXPORT_SEC, 0, nullptr);
-
-    draw_button(pal, cx + 16, y + 78, 210, 30, "导出全部存档压缩包 (.zip)", true, false, ACT_EXPORT_ARCHIVE, 0, nullptr);
-    draw_button(pal, cx + 236, y + 78, 200, 30, "导入存档压缩包 (.zip/.svb)", false, false, ACT_IMPORT_ARCHIVE, 0, nullptr);
+    float w_eall = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CUST_EXPORT_ALL_BTN), 28.0f, 180.0f);
+    float w_imp  = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_IMPORT_BTN), 28.0f, 170.0f);
+    draw_button(pal, cx + 16, y + 78, w_eall, 30, sv_tr(STR_CUST_EXPORT_ALL_BTN), true, false, ACT_EXPORT_ARCHIVE, 0, nullptr);
+    draw_button(pal, cx + 26.0f + w_eall, y + 78, w_imp, 30, sv_tr(STR_CUST_IMPORT_BTN), false, false, ACT_IMPORT_ARCHIVE, 0, nullptr);
     y += 134.0f;
 
     // Precompute wrapped quick-path chips height so card never clips
     static const struct { const char *label; const char *tpl; float w; } chips[] = {
         {"+ AppData", "{{p|appdata}}", 92.0f},
         {"+ LocalAppData", "{{p|localappdata}}", 116.0f},
-        {"+ 我的文档", "{{p|userprofile/documents}}", 92.0f},
+        {"+ Documents", "{{p|userprofile/documents}}", 102.0f},
         {"+ LocalLow", "{{p|userprofile/appdata/locallow}}", 94.0f},
-        {"+ Steam目录", "{{p|steam}}", 98.0f},
-        {"+ 账号UID", "{{p|uid}}", 86.0f},
-        {"+ 游戏目录", "{{p|game}}", 92.0f},
+        {"+ Steam", "{{p|steam}}", 84.0f},
+        {"+ UID", "{{p|uid}}", 74.0f},
     };
     float chip_max_x = cx + cw - 24.0f;
     float test_cx = cx + 16.0f;
     int chip_rows = 1;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (test_cx + chips[i].w > chip_max_x && test_cx > cx + 16.0f) {
             test_cx = cx + 16.0f;
             ++chip_rows;
@@ -2512,24 +3128,26 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
 
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, card2_h, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, card2_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "添加自定义游戏存档规则 (支持常用目录快捷插入与自定义海报)", cx + 16, y + 12, 580, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_CUST_ADD_CARD), cx + 16, y + 12, 580, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float half_w = (cw - 56) * 0.5f;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "游戏名称", cx + 16, y + 42, 120, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_CUSTOM_TITLE, cx + 16, y + 62, half_w, 30, "例如：黑神话：悟空", y + 92 > clip_top && y + 62 < clip_bot);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_GAME_NAME), cx + 16, y + 42, half_w, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_textbox(pal, EDIT_CUSTOM_TITLE, cx + 16, y + 62, half_w, 30, "Black Myth: Wukong", y + 92 > clip_top && y + 62 < clip_bot);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "进程名 (.exe，用于后台自动运行识别)", cx + 32 + half_w, y + 42, 260, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_CUSTOM_EXE, cx + 32 + half_w, y + 62, half_w, 30, "例如：b1-Win64-Shipping.exe", y + 92 > clip_top && y + 62 < clip_bot);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_PROC_NAME), cx + 32 + half_w, y + 42, half_w, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_textbox(pal, EDIT_CUSTOM_EXE, cx + 32 + half_w, y + 62, half_w, 30, "b1-Win64-Shipping.exe", y + 92 > clip_top && y + 62 < clip_bot);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "存档文件或目录路径 (可含通配符/快捷目录)", cx + 16, y + 100, 320, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_CUSTOM_PATH, cx + 16, y + 120, cw - 230, 30, "例如：{{p|appdata}}\\MyGame\\Saves", y + 150 > clip_top && y + 120 < clip_bot);
-    draw_button(pal, cx + cw - 204, y + 120, 90, 30, "选文件夹", false, false, ACT_BROWSE_CUSTOM_DIR, 0, nullptr);
-    draw_button(pal, cx + cw - 106, y + 120, 82, 30, "选文件", false, false, ACT_BROWSE_CUSTOM_FILE, 0, nullptr);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_SAVE_PATH), cx + 16, y + 100, 380, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    float w_bdir = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_BROWSE_DIR), 22.0f, 84.0f);
+    float w_bfil = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_BROWSE_FILE), 22.0f, 76.0f);
+    draw_textbox(pal, EDIT_CUSTOM_PATH, cx + 16, y + 120, cw - w_bdir - w_bfil - 58.0f, 30, "{{p|appdata}}\\MyGame\\Saves", y + 150 > clip_top && y + 120 < clip_bot);
+    draw_button(pal, cx + cw - w_bdir - w_bfil - 32.0f, y + 120, w_bdir, 30, sv_tr(STR_CUST_BROWSE_DIR), false, false, ACT_BROWSE_CUSTOM_DIR, 0, nullptr);
+    draw_button(pal, cx + cw - w_bfil - 24.0f, y + 120, w_bfil, 30, sv_tr(STR_CUST_BROWSE_FILE), false, false, ACT_BROWSE_CUSTOM_FILE, 0, nullptr);
 
     float chip_x = cx + 16.0f;
     float chip_y = y + 158.0f;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (chip_x + chips[i].w > chip_max_x && chip_x > cx + 16.0f) {
             chip_x = cx + 16.0f;
             chip_y += 30.0f;
@@ -2540,18 +3158,28 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
     }
 
     float y2 = y + 190.0f + extra_chip_h;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "游戏海报图片路径 (可选, 支持 JPG/PNG/WebP/BMP)", cx + 16, y2, 360, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_CUSTOM_POSTER, cx + 16, y2 + 20, cw - 180, 30, "留空则自动匹配或在线下载封面", y2 + 50 > clip_top && y2 + 20 < clip_bot);
-    draw_button(pal, cx + cw - 154, y2 + 20, 130, 30, "选择海报图片...", false, false, ACT_BROWSE_CUSTOM_POSTER, 0, nullptr);
+    float w_post = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CUST_BROWSE_POSTER), 24.0f, 118.0f);
+    float w_save = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CUST_SAVE_BTN), 24.0f, 118.0f);
+    float right_col_w = fmaxf(w_post, w_save);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_POSTER_PATH), cx + 16, y2, 380, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_textbox(pal, EDIT_CUSTOM_POSTER, cx + 16, y2 + 20, cw - right_col_w - 50.0f, 30, "JPG / PNG / WebP", y2 + 50 > clip_top && y2 + 20 < clip_bot);
+    draw_button(pal, cx + cw - right_col_w - 24.0f, y2 + 20, right_col_w, 30, sv_tr(STR_CUST_BROWSE_POSTER), false, false, ACT_BROWSE_CUSTOM_POSTER, 0, nullptr);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "注册表存档键 (可选, 如 HKEY_CURRENT_USER\\Software\\...)", cx + 16, y2 + 56, 380, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_CUSTOM_REG, cx + 16, y2 + 74, cw - 180, 30, "可选：HKEY_CURRENT_USER\\Software\\...", y2 + 104 > clip_top && y2 + 74 < clip_bot);
-    draw_button(pal, cx + cw - 154, y2 + 74, 130, 30, "保存自定义游戏", true, false, ACT_ADD_CUSTOM_GAME, 0, nullptr);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_REG_PATH), cx + 16, y2 + 56, 380, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_textbox(pal, EDIT_CUSTOM_REG, cx + 16, y2 + 74, cw - right_col_w - 50.0f, 30, "HKEY_CURRENT_USER\\Software\\...", y2 + 104 > clip_top && y2 + 74 < clip_bot);
+    draw_button(pal, cx + cw - right_col_w - 24.0f, y2 + 74, right_col_w, 30, sv_tr(STR_CUST_SAVE_BTN), true, false, ACT_ADD_CUSTOM_GAME, 0, nullptr);
     y += card2_h + 16.0f;
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "已添加的自定义游戏", cx, y, 220, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_CUST_LIST_TITLE), cx, y, 280, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     y += 30.0f;
+    if (g_app.custom_count == 0) {
+        ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 56, 7.0f, pal->card_bg);
+        ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 56, 7.0f, pal->card_border, 1.0f);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CUST_EMPTY_HINT), cx + 16, y + 12, cw - 40, 32,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        y += 64.0f;
+    }
     for (size_t i = 0; i < g_app.custom_count; ++i) {
         const SvGameEntry *cg = &g_app.custom_games[i];
         ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 54, 7.0f, pal->card_bg);
@@ -2561,7 +3189,8 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
         const char *p0 = cg->win_templates.count > 0 ? cg->win_templates.items[0] : (cg->reg_templates.count > 0 ? cg->reg_templates.items[0] : "");
         ui_draw_text(&g_app.ren, g_app.ren.tf_caption, p0, cx + 14, y + 28, cw - 130, 18,
                      pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_button(pal, cx + cw - 94, y + 12, 72, 28, "删除", false, true, ACT_DEL_CUSTOM_GAME, (int)i, nullptr);
+        float w_del = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_DELETE), 20.0f, 68.0f);
+        draw_button(pal, cx + cw - w_del - 22.0f, y + 12, w_del, 28, sv_tr(STR_HIST_DELETE), false, true, ACT_DEL_CUSTOM_GAME, (int)i, nullptr);
         y += 62.0f;
     }
 
@@ -2570,251 +3199,656 @@ static void draw_tab_custom(const UiPalette *pal, float cx, float cy, float cw, 
     g_app.content_h[TAB_CUSTOM] = (y + g_app.scroll_y[TAB_CUSTOM]) - (cy + 44.0f) + 20.0f;
 }
 
+static void draw_cloud_shimmer(const UiPalette *pal, float x, float y, float w) {
+    if (InterlockedCompareExchange(&g_app.active_workers, 0, 0) <= 0) return;
+    float p = anim_ease_in_out_cubic(g_app.anim.sync_shimmer_phase);
+    float seg_w = w * 0.30f;
+    float sx = x + (w - seg_w) * p;
+    ui_fill_round_rect(&g_app.ren, sx, y, seg_w, 2.5f, 1.25f, pal->accent);
+}
+
+static void draw_provider_icon_box(float x, float y, bool enabled,
+                                   D2D1_COLOR_F c0, D2D1_COLOR_F c1,
+                                   wchar_t glyph, bool use_server_vec) {
+    D2D1_COLOR_F g0 = enabled ? c0 : (D2D1_COLOR_F){0.54f, 0.54f, 0.56f, 0.85f};
+    D2D1_COLOR_F g1 = enabled ? c1 : (D2D1_COLOR_F){0.39f, 0.39f, 0.41f, 0.85f};
+    ui_fill_linear_gradient_round_rect(&g_app.ren, x, y, 40.0f, 40.0f, 8.0f,
+                                       x, y, x + 40.0f, y + 40.0f, g0, g1);
+    D2D1_COLOR_F white = {1.0f, 1.0f, 1.0f, enabled ? 0.98f : 0.78f};
+    if (use_server_vec) {
+        ui_draw_server_vector(&g_app.ren, x + 20.0f, y + 20.0f, white);
+    } else {
+        ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon_lg, glyph, x, y, 40.0f, 40.0f, white, 0.0f);
+    }
+}
+
 static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "云端同步", cx, cy, 110, 32,
+    anim_sync_cloud_targets();
+
+    // Centered max-width 880px container (Win11 Fluent spacious layout)
+    float max_w = 880.0f;
+    float bx = cx;
+    float bw = cw - 8.0f;
+    if (bw > max_w) {
+        bx = cx + (bw - max_w) * 0.5f;
+        bw = max_w;
+    }
+
+    bool busy = (InterlockedCompareExchange(&g_app.active_workers, 0, 0) > 0);
+    int enabled_clouds = anim_enabled_cloud_count();
+
+    // ------------------------------------------------------------------
+    // 1. Page Header: Title + Segmented Mode Control + Single Primary CTA
+    // ------------------------------------------------------------------
+    ui_draw_text(&g_app.ren, g_app.ren.tf_page_title, sv_tr(STR_CLOUD_TITLE), bx, cy, 320.0f, 38.0f,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "传输模式：", cx + 114, cy + 2, 68, 28,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kSyncModeItems[] = {
-        {"备份 (仅上传)", SV_SYNC_INCREMENTAL},
-        {"同步 (双向)", SV_SYNC_BIDIRECTIONAL},
-    };
-    draw_dropdown(pal, DD_SYNC_MODE, cx + 184, cy + 2, 148, 28, nullptr,
-                  kSyncModeItems, (int)(sizeof(kSyncModeItems) / sizeof(kSyncModeItems[0])),
-                  (int)g_app.cfg.sync_mode, true);
-
-    int enabled_clouds = (g_app.cfg.webdav.enabled ? 1 : 0) +
-                         (g_app.cfg.onedrive.enabled ? 1 : 0) +
-                         (g_app.cfg.gdrive.enabled ? 1 : 0);
     const char *top_act_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL)
-                                  ? ((g_app.cfg.redundant_cloud_backup && enabled_clouds >= 2) ? "立即多重备份" : "立即备份")
-                                  : ((g_app.cfg.redundant_cloud_backup && enabled_clouds >= 2) ? "同时双向同步" : "立即同步");
-    draw_button(pal, cx + cw - 124, cy, 116, 32, top_act_lbl,
-                true, false, ACT_SYNC_ALL_NOW, 0, nullptr);
+                              ? sv_tr(STR_CLOUD_UPLOAD_ALL) : sv_tr(STR_CLOUD_SYNC_ALL);
+    wchar_t top_icon = busy ? 0xE895 : ((g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? 0xE898 : 0xE895);
+    float cta_w = ui_btn_w(g_app.ren.tf_body_bold, top_act_lbl, 44.0f, 124.0f);
+    float cta_x = bx + bw - cta_w;
+    draw_button_ex(pal, cta_x, cy + 3.0f, cta_w, 32.0f, top_act_lbl,
+                   top_icon, busy ? g_app.anim.sync_spin_deg : 0.0f,
+                   1.0f, false, false, ACT_SYNC_ALL_NOW, 0, nullptr);
+
+    // Animated Segmented Control: [ Upload only | Two-way sync ] (dynamically measured!)
+    const char *seg0_lbl = sv_tr(STR_CLOUD_MODE_UPLOAD);
+    const char *seg1_lbl = sv_tr(STR_CLOUD_MODE_BIDIR);
+    float half_seg = fmaxf(ui_btn_w(g_app.ren.tf_body_bold, seg0_lbl, 22.0f, 82.0f),
+                           ui_btn_w(g_app.ren.tf_body_bold, seg1_lbl, 22.0f, 82.0f));
+    float seg_w = half_seg * 2.0f + 4.0f, seg_h = 32.0f;
+    float seg_x = cta_x - seg_w - 10.0f;
+    float seg_y = cy + 3.0f;
+    D2D1_COLOR_F seg_bg = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.045f} : (D2D1_COLOR_F){0,0,0,0.045f};
+    ui_fill_round_rect(&g_app.ren, seg_x, seg_y, seg_w, seg_h, 6.0f, seg_bg);
+    ui_draw_round_rect(&g_app.ren, seg_x, seg_y, seg_w, seg_h, 6.0f, pal->layer_border, 1.0f);
+
+    float sp = g_app.anim.seg_pos;
+    if (sp < 0.0f) sp = 0.0f;
+    if (sp > 1.0f) sp = 1.0f;
+    float thumb_x = seg_x + 2.0f + sp * half_seg;
+    D2D1_COLOR_F thumb_bg = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.12f} : (D2D1_COLOR_F){1,1,1,0.96f};
+    ui_fill_round_rect(&g_app.ren, thumb_x, seg_y + 2.0f, half_seg, seg_h - 4.0f, 4.0f, thumb_bg);
+    if (!pal->is_dark) {
+        ui_draw_round_rect(&g_app.ren, thumb_x, seg_y + 2.0f, half_seg, seg_h - 4.0f, 4.0f, pal->card_border, 0.8f);
+    }
+
+    D2D1_COLOR_F lbl0_col = ui_lerp_color(pal->text_primary, pal->text_secondary, sp);
+    D2D1_COLOR_F lbl1_col = ui_lerp_color(pal->text_secondary, pal->text_primary, sp);
+    ui_draw_text(&g_app.ren, sp < 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                 seg0_lbl, seg_x + 2.0f, seg_y, half_seg, seg_h, lbl0_col,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ui_draw_text(&g_app.ren, sp >= 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                 seg1_lbl, seg_x + 2.0f + half_seg, seg_y, half_seg, seg_h, lbl1_col,
+                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    add_hit(seg_x, seg_y, half_seg + 2.0f, seg_h, ACT_SET_SYNC_MODE, SV_SYNC_INCREMENTAL, nullptr);
+    add_hit(seg_x + half_seg + 2.0f, seg_y, half_seg + 2.0f, seg_h, ACT_SET_SYNC_MODE, SV_SYNC_BIDIRECTIONAL, nullptr);
 
     int cloud_hit_start = g_app.hit_count;
-    g_app.tab_viewport_h[TAB_CLOUD] = ch - 40.0f;
-    ui_push_clip(&g_app.ren, cx, cy + 40.0f, cw, ch - 40.0f);
+    float clip_top = cy + 48.0f;
+    float clip_h = ch - 48.0f;
+    g_app.tab_viewport_h[TAB_CLOUD] = clip_h;
+    ui_push_clip(&g_app.ren, cx - 4.0f, clip_top, cw + 8.0f, clip_h);
 
-    float y = cy + 44.0f - g_app.scroll_y[TAB_CLOUD];
-    float half_w = (cw - 56) * 0.5f;
+    float y = clip_top + 4.0f - g_app.scroll_y[TAB_CLOUD];
+    float col_x = bx + 20.0f + 56.0f;
+    float col_w = bw - 20.0f - 56.0f - 20.0f;
 
-    // 0. Cloud Routing & Multi-Cloud Policy Strip (concise, zero duplicate controls)
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 70, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 70, 8.0f, pal->card_border, 1.0f);
+    // ------------------------------------------------------------------
+    // 2. Hero Overview Card (96px, Dynamic Route Pills — ZERO truncation!)
+    // ------------------------------------------------------------------
+    float hero_h = 96.0f;
+    D2D1_COLOR_F hero_c0 = pal->accent;
+    D2D1_COLOR_F hero_c1 = pal->accent;
+    hero_c0.a = pal->is_dark ? 0.14f : 0.10f;
+    hero_c1.a = pal->is_dark ? 0.03f : 0.02f;
+    D2D1_COLOR_F hero_brd = pal->accent;
+    hero_brd.a = pal->is_dark ? 0.22f : 0.18f;
+    ui_fill_linear_gradient_round_rect(&g_app.ren, bx, y, bw, hero_h, 8.0f,
+                                       bx, y, bx + bw, y, hero_c0, hero_c1);
+    ui_draw_round_rect(&g_app.ren, bx, y, bw, hero_h, 8.0f, hero_brd, 1.0f);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "多重云备份", cx + 14, y + 10, 84, 26,
+    float ring_cx = bx + 20.0f + 28.0f;
+    float ring_cy = y + hero_h * 0.5f;
+    ui_draw_ring_progress(&g_app.ren, ring_cx, ring_cy, 24.0f, 4.5f,
+                          g_app.anim.hero_ring, pal->divider, pal->accent);
+    char ring_txt[16];
+    snprintf(ring_txt, sizeof(ring_txt), "%d/3", enabled_clouds);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, ring_txt, ring_cx - 22.0f, ring_cy - 12.0f, 44.0f, 24.0f,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    char hero_title[128];
+    snprintf(hero_title, sizeof(hero_title), "%s · %d/3",
+             enabled_clouds > 0 ? sv_tr(STR_CLOUD_HERO_ALL_OK) : sv_tr(STR_CLOUD_HERO_DISABLED),
+             enabled_clouds);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_hero_title, hero_title, bx + 92.0f, y + 14.0f, bw - 180.0f, 24.0f,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 100, y + 13, g_app.cfg.redundant_cloud_backup, ACT_TOGGLE_REDUNDANT_CLOUD, 0, nullptr);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "同时同步到多个已启用网盘", cx + 148, y + 10, 210, 26,
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CLOUD_HERO_SUB),
+                 bx + 92.0f, y + 39.0f, bw - 180.0f, 18.0f,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    char route_pill[96];
-    snprintf(route_pill, sizeof(route_pill), "已启用 %d/3 · 仅在游戏退出且存档变化后同步", enabled_clouds);
-    draw_badge(pal, cx + cw - 294, y + 12, 274, 22, route_pill, pal->accent, pal->badge_bg);
-
-    char mc_msg[256];
-    snprintf(mc_msg, sizeof(mc_msg),
-             "智能路由：检测到本机谷歌/微软云盘客户端时自动交由同步文件夹托管；未安装客户端时自动使用内置 OAuth API（并发数在「后台设置」调整）");
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, mc_msg, cx + 14, y + 40, cw - 36, 22,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    y += 82.0f;
-
-    // 1. Google Drive Card (Auto Client Folder Delegation -> OAuth API Fallback)
+    // Dynamic Route Pills (width measured via DirectWrite — never clips!)
+    float px = bx + 92.0f;
+    float py = y + 63.0f;
     bool gd_local = g_app.cfg.gdrive.use_local_sync && g_app.cfg.gdrive.local_sync_dir[0];
-    float gd_h = g_app.gd_show_advanced ? 196.0f : 122.0f;
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, gd_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "Google Drive", cx + 16, y + 12, 132, 24,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (gd_local) {
-        draw_badge(pal, cx + 150, y + 14, 178, 20, "客户端托管 · 本地同步夹", pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-    } else if (g_app.cfg.gdrive.account_email[0]) {
-        draw_badge(pal, cx + 150, y + 14, 220, 20, g_app.cfg.gdrive.account_email, pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-        draw_button(pal, cx + 378, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_GD, 0, nullptr);
-    } else if (g_app.local_gd_available) {
-        draw_badge(pal, cx + 150, y + 14, 220, 20, "检测到本机客户端 (自动托管)", pal->accent, pal->badge_bg);
-    } else {
-        draw_badge(pal, cx + 150, y + 14, 178, 20, "未检测到客户端 · OAuth API", pal->text_secondary, pal->ctrl_bg);
-    }
-    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.gdrive.enabled, ACT_TOGGLE_GD, 0, nullptr);
-
-    char gd_sub[SV_MAX_PATH + 128];
-    if (gd_local) {
-        char gd_target[SV_MAX_PATH] = "";
-        sv_path_join(gd_target, sizeof(gd_target), g_app.cfg.gdrive.local_sync_dir,
-                     g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "GameSaver");
-        snprintf(gd_sub, sizeof(gd_sub), "同步目录：%s（由 Google Drive 客户端自动后台上传，无 API 配额限制）", gd_target);
-    } else if (g_app.cfg.gdrive.account_email[0]) {
-        snprintf(gd_sub, sizeof(gd_sub), "当前通过内置 OAuth API 同步（远程目录：%s）",
-                 g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "game_saver");
-    } else {
-        sv_strlcpy(gd_sub, "未检测到本机 Google Drive 客户端：可点击「浏览器一键登录」通过 OAuth API 同步，或手动指定同步文件夹", sizeof(gd_sub));
-    }
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, gd_sub, cx + 16, y + 40, cw - 40, 18,
-                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    if (gd_local) {
-        draw_button(pal, cx + 16, y + 70, 128, 30, "打开同步文件夹", true, false, ACT_OPEN_GD_DIR, 0, nullptr);
-        draw_button(pal, cx + 152, y + 70, 108, 30, "更改同步目录", false, false, ACT_PICK_GD_DIR, 0, nullptr);
-        draw_button(pal, cx + 268, y + 70, 82, 30, "测试状态", false, false, ACT_TEST_GD, 0, nullptr);
-        draw_button(pal, cx + 358, y + 70, 82, 30,
-                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
-                    false, false, ACT_SYNC_GD, 0, nullptr);
-    } else {
-        draw_button(pal, cx + 16, y + 70, 198, 30, "浏览器一键登录 Google Drive", true, false, ACT_QUICK_GD, 0, nullptr);
-        draw_button(pal, cx + 222, y + 70, 96, 30, "绑定本地目录", false, false, ACT_PICK_GD_DIR, 0, nullptr);
-        draw_button(pal, cx + 326, y + 70, 82, 30, "导入 JSON", false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
-        draw_button(pal, cx + 416, y + 70, 56, 30, "测试", false, false, ACT_TEST_GD, 0, nullptr);
-        draw_button(pal, cx + 480, y + 70, 56, 30,
-                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "备份" : "同步",
-                    false, false, ACT_SYNC_GD, 0, nullptr);
-    }
-    draw_button(pal, cx + cw - 134, y + 70, 110, 30,
-                g_app.gd_show_advanced ? "收起高级 ▲" : "高级选项 ▼",
-                false, false, ACT_TOGGLE_GD_ADV, 0, nullptr);
-
-    if (g_app.gd_show_advanced) {
-        float gw1 = (cw - 320.0f) * 0.52f;
-        float gw2 = (cw - 320.0f) * 0.48f;
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Google Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 112, 280, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_CID, cx + 16, y + 132, gw1, 30, "留空使用内置浏览器登录", y + 162 > cy + 40 && y + 132 < cy + ch);
-
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Client Secret", cx + 24 + gw1, y + 112, 160, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_SECRET, cx + 24 + gw1, y + 132, gw2, 30, "留空使用内置配置", y + 162 > cy + 40 && y + 132 < cy + ch);
-
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 270, y + 112, 100, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_GD_FOLDER, cx + cw - 270, y + 132, 100, 30, "GameSaver", y + 162 > cy + 40 && y + 132 < cy + ch);
-
-        draw_button(pal, cx + cw - 160, y + 132, 136, 30,
-                    g_app.cfg.gdrive.force_api_mode ? "恢复自动客户端托管" : "强制使用 OAuth API",
-                    false, false, ACT_TOGGLE_GD_FORCE_API, 0, nullptr);
-    }
-    y += gd_h + 14.0f;
-
-    // 2. OneDrive Card (Auto Client Folder Delegation -> OAuth API Fallback)
     bool od_local = g_app.cfg.onedrive.use_local_sync && g_app.cfg.onedrive.local_sync_dir[0];
-    float od_h = g_app.od_show_advanced ? 196.0f : 122.0f;
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, od_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "OneDrive", cx + 16, y + 12, 104, 24,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (od_local) {
-        draw_badge(pal, cx + 124, y + 14, 178, 20, "客户端托管 · 本地同步夹", pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-    } else if (g_app.cfg.onedrive.account_email[0]) {
-        draw_badge(pal, cx + 124, y + 14, 220, 20, g_app.cfg.onedrive.account_email, pal->success,
-                   (D2D1_COLOR_F){ pal->success.r, pal->success.g, pal->success.b, 0.16f });
-        draw_button(pal, cx + 352, y + 12, 52, 24, "解绑", false, true, ACT_DISCONNECT_OD, 0, nullptr);
-    } else if (g_app.local_od_available) {
-        draw_badge(pal, cx + 124, y + 14, 220, 20, "检测到本机客户端 (自动托管)", pal->accent, pal->badge_bg);
-    } else {
-        draw_badge(pal, cx + 124, y + 14, 178, 20, "未检测到客户端 · OAuth API", pal->text_secondary, pal->ctrl_bg);
+    int pills_drawn = 0;
+    if (g_app.cfg.gdrive.enabled) {
+        char t[96];
+        snprintf(t, sizeof(t), "Google Drive → %s", gd_local ? sv_tr(STR_CLOUD_STATUS_LOCAL_APP) : "OAuth API");
+        float pw = ui_btn_w(g_app.ren.tf_caption_bold, t, 20.0f, 110.0f);
+        draw_badge(pal, px, py, pw, 20.0f, t, pal->text_secondary, pal->neutral_pill_bg);
+        px += pw + 8.0f;
+        ++pills_drawn;
     }
-    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.onedrive.enabled, ACT_TOGGLE_OD, 0, nullptr);
+    if (g_app.cfg.onedrive.enabled) {
+        char t[96];
+        snprintf(t, sizeof(t), "OneDrive → %s", od_local ? sv_tr(STR_CLOUD_STATUS_LOCAL_APP) : "OAuth API");
+        float pw = ui_btn_w(g_app.ren.tf_caption_bold, t, 20.0f, 110.0f);
+        draw_badge(pal, px, py, pw, 20.0f, t, pal->text_secondary, pal->neutral_pill_bg);
+        px += pw + 8.0f;
+        ++pills_drawn;
+    }
+    if (g_app.cfg.webdav.enabled) {
+        const char *t = "WebDAV (rclone)";
+        float pw = ui_btn_w(g_app.ren.tf_caption_bold, t, 20.0f, 96.0f);
+        draw_badge(pal, px, py, pw, 20.0f, t, pal->text_secondary, pal->neutral_pill_bg);
+        ++pills_drawn;
+    }
+    if (pills_drawn == 0) {
+        const char *t = sv_tr(STR_CLOUD_HERO_DISABLED);
+        float pw = ui_btn_w(g_app.ren.tf_caption_bold, t, 20.0f, 140.0f);
+        draw_badge(pal, px, py, pw, 20.0f, t, pal->text_tertiary, pal->neutral_pill_bg);
+    }
 
-    char od_sub[SV_MAX_PATH + 128];
-    if (od_local) {
-        char od_target[SV_MAX_PATH] = "";
-        sv_path_join(od_target, sizeof(od_target), g_app.cfg.onedrive.local_sync_dir,
-                     g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "GameSaver");
-        snprintf(od_sub, sizeof(od_sub), "同步目录：%s（由 OneDrive 客户端自动后台上传）", od_target);
-    } else if (g_app.cfg.onedrive.account_email[0]) {
-        snprintf(od_sub, sizeof(od_sub), "未安装本机 OneDrive 客户端，已自动通过内置 OAuth API 同步（远程目录：%s）",
-                 g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "game_saver");
-    } else {
-        sv_strlcpy(od_sub, "未检测到本机 OneDrive 客户端：点击「浏览器一键登录 OneDrive」通过内置 OAuth API 同步，或绑定本地目录", sizeof(od_sub));
-    }
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, od_sub, cx + 16, y + 40, cw - 40, 18,
+    draw_toggle(pal, bx + bw - 60.0f, y + (hero_h - 20.0f) * 0.5f,
+                g_app.cfg.redundant_cloud_backup, ACT_TOGGLE_REDUNDANT_CLOUD, 0, nullptr);
+    y += hero_h + 20.0f;
+
+    // Section Label
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_PROVIDERS_HEADING), bx + 2.0f, y, 220.0f, 20.0f,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    y += 28.0f;
 
-    if (od_local) {
-        draw_button(pal, cx + 16, y + 70, 128, 30, "打开同步文件夹", true, false, ACT_OPEN_OD_DIR, 0, nullptr);
-        draw_button(pal, cx + 152, y + 70, 108, 30, "更改同步目录", false, false, ACT_PICK_OD_DIR, 0, nullptr);
-        draw_button(pal, cx + 268, y + 70, 82, 30, "测试状态", false, false, ACT_TEST_OD, 0, nullptr);
-        draw_button(pal, cx + 358, y + 70, 82, 30,
-                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
-                    false, false, ACT_SYNC_OD, 0, nullptr);
-    } else {
-        draw_button(pal, cx + 16, y + 70, 174, 30, "浏览器一键登录 OneDrive", true, false, ACT_QUICK_OD, 0, nullptr);
-        draw_button(pal, cx + 198, y + 70, 104, 30, "绑定本地目录", false, false, ACT_PICK_OD_DIR, 0, nullptr);
-        draw_button(pal, cx + 310, y + 70, 78, 30, "测试连接", false, false, ACT_TEST_OD, 0, nullptr);
-        draw_button(pal, cx + 396, y + 70, 78, 30,
-                    g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
-                    false, false, ACT_SYNC_OD, 0, nullptr);
+    // ------------------------------------------------------------------
+    // 3. Google Drive Card
+    // ------------------------------------------------------------------
+    {
+        float en_t = g_app.anim.card_en[0];
+        if (en_t < 0.0f) en_t = 0.0f;
+        if (en_t > 1.0f) en_t = 1.0f;
+        float adv_t = g_app.anim.card_adv[0];
+        if (adv_t < 0.0f) adv_t = 0.0f;
+        if (adv_t > 1.0f) adv_t = 1.0f;
+
+        float base_h = 80.0f;
+        float body_h = 92.0f;       // action row + divider + advanced trigger row
+        float adv_body_h = 164.0f;  // advanced form drawer
+        float card_h = base_h + en_t * (body_h + adv_t * adv_body_h);
+
+        bool hov = is_hovered(bx, y, bw, card_h);
+        if ((hov ? 1.0f : 0.0f) != g_app.anim.card_hov_target[0]) {
+            g_app.anim.card_hov_target[0] = hov ? 1.0f : 0.0f;
+            if (anim_system_enabled()) anim_kick();
+            else g_app.anim.card_hov[0] = g_app.anim.card_hov_target[0];
+        }
+        float ht = g_app.anim.card_hov[0];
+        D2D1_COLOR_F cbg = ui_lerp_color(pal->card_bg, pal->card_hover, ht);
+        D2D1_COLOR_F cbrd = ui_lerp_color(pal->card_border, pal->ctrl_border, ht);
+
+        ui_fill_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbg);
+        ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
+        if (g_app.cfg.gdrive.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
+
+        // Brand Icon (40x40 45deg Google Blue -> Green)
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.gdrive.enabled,
+                               (D2D1_COLOR_F){0.259f, 0.522f, 0.957f, 1.0f},
+                               (D2D1_COLOR_F){0.204f, 0.659f, 0.325f, 1.0f},
+                               0xE753, false);
+
+        // Title + Status Pill
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "Google Drive", col_x, y + 17.0f, 118.0f, 22.0f,
+                     g_app.cfg.gdrive.enabled ? pal->text_primary : pal->text_secondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (!g_app.cfg.gdrive.enabled) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_DISABLED);
+            draw_status_pill(pal, col_x + 122.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 70.0f), 20.0f, st,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        } else if (gd_local) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_LOCAL_APP);
+            draw_status_pill(pal, col_x + 122.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 88.0f), 20.0f, st,
+                             pal->success, pal->success, pal->success_bg);
+        } else if (g_app.cfg.gdrive.account_email[0]) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_OAUTH_OK);
+            draw_status_pill(pal, col_x + 122.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 96.0f), 20.0f, st,
+                             pal->accent, pal->accent, pal->badge_bg);
+        } else {
+            const char *st = sv_tr(STR_CLOUD_STATUS_NOT_SETUP);
+            draw_status_pill(pal, col_x + 122.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 74.0f), 20.0f, st,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        }
+        draw_toggle(pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.gdrive.enabled, ACT_TOGGLE_GD, 0, nullptr);
+
+        // Meta line
+        char gd_meta[SV_MAX_PATH + 128];
+        if (gd_local) {
+            char gd_target[SV_MAX_PATH] = "";
+            sv_path_join(gd_target, sizeof(gd_target), g_app.cfg.gdrive.local_sync_dir,
+                         g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "GameSaver");
+            snprintf(gd_meta, sizeof(gd_meta), "%s · %s", gd_target, sv_tr(STR_CLOUD_LOCAL_DESC));
+        } else if (g_app.cfg.gdrive.account_email[0]) {
+            snprintf(gd_meta, sizeof(gd_meta), "%s · %s: /%s",
+                     g_app.cfg.gdrive.account_email, sv_tr(STR_CLOUD_REMOTE_DIR),
+                     g_app.cfg.gdrive.remote_folder[0] ? g_app.cfg.gdrive.remote_folder : "game_saver");
+        } else {
+            sv_strlcpy(gd_meta, sv_tr(STR_CLOUD_STATUS_NOT_SETUP), sizeof(gd_meta));
+        }
+        ui_draw_icon(&g_app.ren, gd_local ? 0xE8B7 : 0xE77B, col_x - 2.0f, y + 43.0f, 16.0f, 18.0f, pal->text_tertiary);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, gd_meta, col_x + 18.0f, y + 43.0f, col_w - 86.0f, 18.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Collapsible enabled body (action row + advanced drawer)
+        if (en_t > 0.02f) {
+            ui_push_clip(&g_app.ren, bx, y + base_h - 4.0f, bw, card_h - base_h + 4.0f);
+            float act_y = y + 80.0f;
+            float btn_accent = ht;
+            const char *up_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
+            float w_up = ui_btn_w(g_app.ren.tf_body_bold, up_lbl, 38.0f, 96.0f);
+            float w_tst = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
+            if (gd_local) {
+                float w_opn = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 54.0f, 132.0f);
+                float w_chg = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_CHANGE_DIR), 26.0f, 88.0f);
+                draw_button_ex(pal, col_x, act_y, w_opn, 32.0f, sv_tr(STR_CLOUD_OPEN_FOLDER), 0xE838, 0.0f, 0.0f, false, false, ACT_OPEN_GD_DIR, 0, nullptr);
+                draw_button_ex(pal, col_x + w_opn + 8.0f, act_y, w_chg, 32.0f, sv_tr(STR_CLOUD_CHANGE_DIR), 0, 0.0f, 0.0f, false, false, ACT_PICK_GD_DIR, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - w_tst - 28.0f, act_y, w_tst, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_GD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - 20.0f, act_y, w_up, 32.0f, up_lbl,
+                               0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_GD, 0, nullptr);
+            } else if (g_app.cfg.gdrive.account_email[0]) {
+                float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
+                float w_rec = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_RECONNECT), 22.0f, 96.0f);
+                draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_GD_DIR, 0, nullptr);
+                draw_button_ex(pal, col_x + w_bnd + 8.0f, act_y, w_rec, 32.0f, sv_tr(STR_CLOUD_RECONNECT), 0, 0.0f, 0.0f, false, false, ACT_QUICK_GD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - w_tst - 28.0f, act_y, w_tst, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_GD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - 20.0f, act_y, w_up, 32.0f, up_lbl,
+                               0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_GD, 0, nullptr);
+            } else {
+                float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
+                float w_con = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 38.0f, 118.0f);
+                draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_GD_DIR, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_con - 20.0f, act_y, w_con, 32.0f, sv_tr(STR_CLOUD_CONNECT), 0xE8A7, 0.0f,
+                               btn_accent > 0.35f ? btn_accent : 0.35f, false, false, ACT_QUICK_GD, 0, nullptr);
+            }
+
+            // Divider + Collapsible Advanced Trigger Row (height 40)
+            float adv_row_y = y + 132.0f;
+            ui_draw_line(&g_app.ren, bx + 1.0f, adv_row_y, bx + bw - 1.0f, adv_row_y, pal->divider, 1.0f);
+            bool adv_hov = is_hovered(bx, adv_row_y, bw, 40.0f);
+            if (adv_hov) {
+                ui_fill_round_rect(&g_app.ren, bx + 1.0f, adv_row_y + 1.0f, bw - 2.0f, 38.0f, 6.0f, pal->nav_hover);
+            }
+            ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_CLOUD_ADVANCED), bx + 20.0f, adv_row_y, 180.0f, 40.0f,
+                         adv_hov ? pal->text_primary : pal->text_secondary,
+                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, 0xE70D, bx + bw - 44.0f, adv_row_y, 24.0f, 40.0f,
+                            pal->text_secondary, adv_t * 180.0f);
+            add_hit(bx, adv_row_y, bw, 40.0f, ACT_TOGGLE_GD_ADV, 0, nullptr);
+
+            // Spring-animated Advanced Drawer Body
+            if (adv_t > 0.02f) {
+                float ay = adv_row_y + 40.0f;
+                float draw_h = adv_t * adv_body_h;
+                ui_push_clip(&g_app.ren, bx, ay, bw, draw_h);
+                ui_draw_line(&g_app.ren, bx + 20.0f, ay, bx + bw - 20.0f, ay, pal->divider, 1.0f);
+                bool vis_inputs = (adv_t > 0.65f) && (ay + 40.0f > clip_top) && (ay < clip_top + clip_h);
+                float fw = (bw - 40.0f - 12.0f) * 0.5f;
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Google Client ID（留空使用内置 OAuth）", bx + 20.0f, ay + 12.0f, fw, 16.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_GD_CID, bx + 20.0f, ay + 32.0f, fw, 32.0f, "留空自动使用内置桌面 OAuth", vis_inputs);
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Client Secret", bx + 20.0f + fw + 12.0f, ay + 12.0f, fw, 16.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_GD_SECRET, bx + 20.0f + fw + 12.0f, ay + 32.0f, fw, 32.0f, "留空使用内置配置", vis_inputs);
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "远程目录名", bx + 20.0f, ay + 74.0f, 120.0f, 16.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_GD_FOLDER, bx + 20.0f, ay + 94.0f, 200.0f, 32.0f, "GameSaver", vis_inputs);
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body, "强制使用 OAuth API（忽略本地客户端）", bx + 240.0f, ay + 94.0f, 280.0f, 32.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_toggle(pal, bx + bw - 60.0f, ay + 100.0f, g_app.cfg.gdrive.force_api_mode, ACT_TOGGLE_GD_FORCE_API, 0, nullptr);
+
+                // Bottom row inside advanced: Import JSON (left) + Disconnect (right, subtle danger)
+                draw_button_ex(pal, bx + 20.0f, ay + 132.0f, 108.0f, 28.0f, "导入 OAuth JSON", 0, 0.0f, 0.0f, false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
+                if (g_app.cfg.gdrive.account_email[0] || gd_local) {
+                    draw_button_ex(pal, bx + bw - 116.0f, ay + 132.0f, 96.0f, 28.0f, "解绑账号", 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_GD, 0, nullptr);
+                }
+                ui_pop_clip(&g_app.ren);
+            }
+            ui_pop_clip(&g_app.ren);
+        }
+        y += card_h + 12.0f;
     }
-    draw_button(pal, cx + cw - 134, y + 70, 110, 30,
-                g_app.od_show_advanced ? "收起高级 ▲" : "高级选项 ▼",
-                false, false, ACT_TOGGLE_OD_ADV, 0, nullptr);
 
-    if (g_app.od_show_advanced) {
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "Azure 应用 Client ID (留空使用内置桌面 OAuth)", cx + 16, y + 112, 320, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_OD_CID, cx + 16, y + 132, cw - 360, 30, "留空自动使用内置浏览器 OAuth 登录", y + 162 > cy + 40 && y + 132 < cy + ch);
+    // ------------------------------------------------------------------
+    // 4. OneDrive Card
+    // ------------------------------------------------------------------
+    {
+        float en_t = g_app.anim.card_en[1];
+        if (en_t < 0.0f) en_t = 0.0f;
+        if (en_t > 1.0f) en_t = 1.0f;
+        float adv_t = g_app.anim.card_adv[1];
+        if (adv_t < 0.0f) adv_t = 0.0f;
+        if (adv_t > 1.0f) adv_t = 1.0f;
 
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "远程目录名", cx + cw - 330, y + 112, 120, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw_textbox(pal, EDIT_OD_FOLDER, cx + cw - 330, y + 132, 150, 30, "game_saver", y + 162 > cy + 40 && y + 132 < cy + ch);
+        float base_h = 80.0f;
+        float body_h = 92.0f;
+        float adv_body_h = 152.0f;
+        float card_h = base_h + en_t * (body_h + adv_t * adv_body_h);
 
-        draw_button(pal, cx + cw - 170, y + 132, 146, 30,
-                    g_app.cfg.onedrive.force_api_mode ? "恢复自动客户端托管" : "强制使用 OAuth API",
-                    false, false, ACT_TOGGLE_OD_FORCE_API, 0, nullptr);
+        bool hov = is_hovered(bx, y, bw, card_h);
+        if ((hov ? 1.0f : 0.0f) != g_app.anim.card_hov_target[1]) {
+            g_app.anim.card_hov_target[1] = hov ? 1.0f : 0.0f;
+            if (anim_system_enabled()) anim_kick();
+            else g_app.anim.card_hov[1] = g_app.anim.card_hov_target[1];
+        }
+        float ht = g_app.anim.card_hov[1];
+        D2D1_COLOR_F cbg = ui_lerp_color(pal->card_bg, pal->card_hover, ht);
+        D2D1_COLOR_F cbrd = ui_lerp_color(pal->card_border, pal->ctrl_border, ht);
+
+        ui_fill_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbg);
+        ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
+        if (g_app.cfg.onedrive.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
+
+        // Brand Icon (40x40 45deg Microsoft Blue -> Cyan)
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.onedrive.enabled,
+                               (D2D1_COLOR_F){0.0f, 0.471f, 0.831f, 1.0f},
+                               (D2D1_COLOR_F){0.157f, 0.659f, 0.918f, 1.0f},
+                               0xE753, false);
+
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "OneDrive", col_x, y + 17.0f, 88.0f, 22.0f,
+                     g_app.cfg.onedrive.enabled ? pal->text_primary : pal->text_secondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (!g_app.cfg.onedrive.enabled) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_DISABLED);
+            draw_status_pill(pal, col_x + 92.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 70.0f), 20.0f, st,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        } else if (od_local) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_LOCAL_APP);
+            draw_status_pill(pal, col_x + 92.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 88.0f), 20.0f, st,
+                             pal->success, pal->success, pal->success_bg);
+        } else if (g_app.cfg.onedrive.account_email[0]) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_OAUTH_OK);
+            draw_status_pill(pal, col_x + 92.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 96.0f), 20.0f, st,
+                             pal->accent, pal->accent, pal->badge_bg);
+        } else {
+            const char *st = sv_tr(STR_CLOUD_STATUS_NOT_SETUP);
+            draw_status_pill(pal, col_x + 92.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 74.0f), 20.0f, st,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        }
+        draw_toggle(pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.onedrive.enabled, ACT_TOGGLE_OD, 0, nullptr);
+
+        // Meta line (Email shown cleanly here, NOT in a green pill!)
+        char od_meta[SV_MAX_PATH + 128];
+        if (od_local) {
+            char od_target[SV_MAX_PATH] = "";
+            sv_path_join(od_target, sizeof(od_target), g_app.cfg.onedrive.local_sync_dir,
+                         g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "GameSaver");
+            snprintf(od_meta, sizeof(od_meta), "%s · %s", od_target, sv_tr(STR_CLOUD_LOCAL_DESC));
+        } else if (g_app.cfg.onedrive.account_email[0]) {
+            snprintf(od_meta, sizeof(od_meta), "%s · %s: /%s",
+                     g_app.cfg.onedrive.account_email, sv_tr(STR_CLOUD_REMOTE_DIR),
+                     g_app.cfg.onedrive.remote_folder[0] ? g_app.cfg.onedrive.remote_folder : "game_saver");
+        } else {
+            sv_strlcpy(od_meta, sv_tr(STR_CLOUD_STATUS_NOT_SETUP), sizeof(od_meta));
+        }
+        ui_draw_icon(&g_app.ren, od_local ? 0xE8B7 : 0xE77B, col_x - 2.0f, y + 43.0f, 16.0f, 18.0f, pal->text_tertiary);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, od_meta, col_x + 18.0f, y + 43.0f, col_w - 86.0f, 18.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (en_t > 0.02f) {
+            ui_push_clip(&g_app.ren, bx, y + base_h - 4.0f, bw, card_h - base_h + 4.0f);
+            float act_y = y + 80.0f;
+            float btn_accent = ht;
+            const char *up_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
+            float w_up = ui_btn_w(g_app.ren.tf_body_bold, up_lbl, 38.0f, 96.0f);
+            float w_tst = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
+            if (od_local) {
+                float w_opn = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 54.0f, 132.0f);
+                float w_chg = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_CHANGE_DIR), 26.0f, 88.0f);
+                draw_button_ex(pal, col_x, act_y, w_opn, 32.0f, sv_tr(STR_CLOUD_OPEN_FOLDER), 0xE838, 0.0f, 0.0f, false, false, ACT_OPEN_OD_DIR, 0, nullptr);
+                draw_button_ex(pal, col_x + w_opn + 8.0f, act_y, w_chg, 32.0f, sv_tr(STR_CLOUD_CHANGE_DIR), 0, 0.0f, 0.0f, false, false, ACT_PICK_OD_DIR, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - w_tst - 28.0f, act_y, w_tst, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_OD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - 20.0f, act_y, w_up, 32.0f, up_lbl,
+                               0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_OD, 0, nullptr);
+            } else if (g_app.cfg.onedrive.account_email[0]) {
+                float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
+                float w_rec = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_RECONNECT), 22.0f, 96.0f);
+                draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_OD_DIR, 0, nullptr);
+                draw_button_ex(pal, col_x + w_bnd + 8.0f, act_y, w_rec, 32.0f, sv_tr(STR_CLOUD_RECONNECT), 0, 0.0f, 0.0f, false, false, ACT_QUICK_OD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - w_tst - 28.0f, act_y, w_tst, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_OD, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_up - 20.0f, act_y, w_up, 32.0f, up_lbl,
+                               0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_OD, 0, nullptr);
+            } else {
+                float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
+                float w_con = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 38.0f, 118.0f);
+                draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_OD_DIR, 0, nullptr);
+                draw_button_ex(pal, bx + bw - w_con - 20.0f, act_y, w_con, 32.0f, sv_tr(STR_CLOUD_CONNECT), 0xE8A7, 0.0f,
+                               btn_accent > 0.35f ? btn_accent : 0.35f, false, false, ACT_QUICK_OD, 0, nullptr);
+            }
+
+            float adv_row_y = y + 132.0f;
+            ui_draw_line(&g_app.ren, bx + 1.0f, adv_row_y, bx + bw - 1.0f, adv_row_y, pal->divider, 1.0f);
+            bool adv_hov = is_hovered(bx, adv_row_y, bw, 40.0f);
+            if (adv_hov) {
+                ui_fill_round_rect(&g_app.ren, bx + 1.0f, adv_row_y + 1.0f, bw - 2.0f, 38.0f, 6.0f, pal->nav_hover);
+            }
+            ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_CLOUD_ADVANCED), bx + 20.0f, adv_row_y, 180.0f, 40.0f,
+                         adv_hov ? pal->text_primary : pal->text_secondary,
+                         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, 0xE70D, bx + bw - 44.0f, adv_row_y, 24.0f, 40.0f,
+                            pal->text_secondary, adv_t * 180.0f);
+            add_hit(bx, adv_row_y, bw, 40.0f, ACT_TOGGLE_OD_ADV, 0, nullptr);
+
+            if (adv_t > 0.02f) {
+                float ay = adv_row_y + 40.0f;
+                float draw_h = adv_t * adv_body_h;
+                ui_push_clip(&g_app.ren, bx, ay, bw, draw_h);
+                ui_draw_line(&g_app.ren, bx + 20.0f, ay, bx + bw - 20.0f, ay, pal->divider, 1.0f);
+                bool vis_inputs = (adv_t > 0.65f) && (ay + 40.0f > clip_top) && (ay < clip_top + clip_h);
+                float cid_w = bw - 40.0f - 212.0f;
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Azure 应用 Client ID（留空使用内置 OAuth）", bx + 20.0f, ay + 12.0f, cid_w, 16.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_OD_CID, bx + 20.0f, ay + 32.0f, cid_w, 32.0f, "留空自动使用内置浏览器 OAuth 登录", vis_inputs);
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "远程目录名", bx + 20.0f + cid_w + 12.0f, ay + 12.0f, 200.0f, 16.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_OD_FOLDER, bx + 20.0f + cid_w + 12.0f, ay + 32.0f, 200.0f, 32.0f, "game_saver", vis_inputs);
+
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body, "强制使用 OAuth API（忽略本地客户端）", bx + 20.0f, ay + 78.0f, 300.0f, 28.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_toggle(pal, bx + bw - 60.0f, ay + 82.0f, g_app.cfg.onedrive.force_api_mode, ACT_TOGGLE_OD_FORCE_API, 0, nullptr);
+
+                if (g_app.cfg.onedrive.account_email[0] || od_local) {
+                    draw_button_ex(pal, bx + bw - 116.0f, ay + 116.0f, 96.0f, 28.0f, "解绑账号", 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_OD, 0, nullptr);
+                }
+                ui_pop_clip(&g_app.ren);
+            }
+            ui_pop_clip(&g_app.ren);
+        }
+        y += card_h + 12.0f;
     }
-    y += od_h + 14.0f;
 
-    // 3. WebDAV Card
-    float wd_h = 176.0f;
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, wd_h, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, wd_h, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "WebDAV (坚果云 / Nextcloud / Alist / NAS)", cx + 16, y + 12, 400, 24,
-                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + cw - 68, y + 14, g_app.cfg.webdav.enabled, ACT_TOGGLE_WD, 0, nullptr);
+    // ------------------------------------------------------------------
+    // 5. WebDAV Card (Custom Vector Server Icon + Preset Chips + Clean 2-Col Form)
+    // ------------------------------------------------------------------
+    {
+        float en_t = g_app.anim.card_en[2];
+        if (en_t < 0.0f) en_t = 0.0f;
+        if (en_t > 1.0f) en_t = 1.0f;
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "服务器地址 (URL)", cx + 16, y + 44, 200, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_WD_URL, cx + 16, y + 64, cw - 40, 30, "例如：https://dav.jianguoyun.com/dav/game_saver", y + 94 > cy + 40 && y + 64 < cy + ch);
+        float base_h = 80.0f;
+        float form_h = 216.0f;
+        float card_h = base_h + en_t * form_h;
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "用户名", cx + 16, y + 102, 120, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_WD_USER, cx + 16, y + 122, half_w - 90, 30, "WebDAV 用户名 / 邮箱", y + 152 > cy + 40 && y + 122 < cy + ch);
+        bool hov = is_hovered(bx, y, bw, card_h);
+        if ((hov ? 1.0f : 0.0f) != g_app.anim.card_hov_target[2]) {
+            g_app.anim.card_hov_target[2] = hov ? 1.0f : 0.0f;
+            if (anim_system_enabled()) anim_kick();
+            else g_app.anim.card_hov[2] = g_app.anim.card_hov_target[2];
+        }
+        float ht = g_app.anim.card_hov[2];
+        D2D1_COLOR_F cbg = ui_lerp_color(pal->card_bg, pal->card_hover, ht);
+        D2D1_COLOR_F cbrd = ui_lerp_color(pal->card_border, pal->ctrl_border, ht);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "密码 / 应用专用密码 (DPAPI 加密)", cx + half_w - 60, y + 102, 240, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_WD_PASS, cx + half_w - 60, y + 122, half_w - 100, 30, "输入密码或应用专用密码", y + 152 > cy + 40 && y + 122 < cy + ch);
+        ui_fill_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbg);
+        ui_draw_round_rect(&g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f);
+        if (g_app.cfg.webdav.enabled) draw_cloud_shimmer(pal, bx + 8.0f, y + 1.0f, bw - 16.0f);
 
-    draw_button(pal, cx + cw - 196, y + 122, 84, 30, "测试连接", false, false, ACT_TEST_WD, 0, nullptr);
-    draw_button(pal, cx + cw - 104, y + 122, 80, 30,
-                g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ? "立即备份" : "立即同步",
-                true, false, ACT_SYNC_WD, 0, nullptr);
+        // Brand Icon (40x40 45deg Purple -> Lavender + Vector Server Rack)
+        draw_provider_icon_box(bx + 20.0f, y + 20.0f, g_app.cfg.webdav.enabled,
+                               (D2D1_COLOR_F){0.529f, 0.392f, 0.722f, 1.0f},
+                               (D2D1_COLOR_F){0.706f, 0.627f, 1.0f, 1.0f},
+                               0, true);
+
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "WebDAV (rclone)", col_x, y + 17.0f, 144.0f, 22.0f,
+                     g_app.cfg.webdav.enabled ? pal->text_primary : pal->text_secondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (!g_app.cfg.webdav.enabled) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_DISABLED);
+            draw_status_pill(pal, col_x + 148.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 70.0f), 20.0f, st,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        } else if (g_app.cfg.webdav.url[0]) {
+            const char *st = sv_tr(STR_CLOUD_STATUS_CONFIGURED);
+            draw_status_pill(pal, col_x + 148.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 96.0f), 20.0f, st,
+                             pal->accent, pal->accent, pal->badge_bg);
+        } else {
+            const char *st = sv_tr(STR_CLOUD_STATUS_NOT_SETUP);
+            draw_status_pill(pal, col_x + 148.0f, y + 18.0f, ui_btn_w(g_app.ren.tf_caption_bold, st, 24.0f, 74.0f), 20.0f, st,
+                             pal->warning, pal->warning, pal->warning_bg);
+        }
+        draw_toggle(pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.webdav.enabled, ACT_TOGGLE_WD, 0, nullptr);
+
+        char wd_meta[SV_MAX_PATH + 64];
+        if (g_app.cfg.webdav.url[0]) {
+            snprintf(wd_meta, sizeof(wd_meta), "%s", g_app.cfg.webdav.url);
+        } else {
+            sv_strlcpy(wd_meta, sv_tr(STR_CLOUD_WEBDAV_DESC), sizeof(wd_meta));
+        }
+        ui_draw_icon(&g_app.ren, 0xE774, col_x - 2.0f, y + 43.0f, 16.0f, 18.0f, pal->text_tertiary);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, wd_meta, col_x + 18.0f, y + 43.0f, col_w - 86.0f, 18.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (en_t > 0.02f) {
+            ui_push_clip(&g_app.ren, bx, y + base_h - 2.0f, bw, card_h - base_h + 2.0f);
+            float fy = y + 78.0f;
+            ui_draw_line(&g_app.ren, bx + 20.0f, fy, bx + bw - 20.0f, fy, pal->divider, 1.0f);
+
+            // Preset Chips row
+            static const char *kPresets[4] = { "坚果云", "Nextcloud", "Alist", "NAS" };
+            static const float kPresetW[4] = { 62.0f, 82.0f, 52.0f, 52.0f };
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "快捷预设：", bx + 20.0f, fy + 12.0f, 64.0f, 22.0f,
+                         pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            float chip_x = bx + 86.0f;
+            for (int p = 0; p < 4; ++p) {
+                bool chov = is_hovered(chip_x, fy + 11.0f, kPresetW[p], 24.0f);
+                ui_fill_round_rect(&g_app.ren, chip_x, fy + 11.0f, kPresetW[p], 24.0f, 12.0f,
+                                   chov ? pal->ctrl_hover : pal->neutral_pill_bg);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, kPresets[p], chip_x, fy + 11.0f, kPresetW[p], 24.0f,
+                             chov ? pal->text_primary : pal->text_secondary,
+                             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                add_hit(chip_x, fy + 11.0f, kPresetW[p], 24.0f, ACT_WEBDAV_PRESET, p, nullptr);
+                chip_x += kPresetW[p] + 8.0f;
+            }
+
+            bool vis_wd = (en_t > 0.65f) && (fy + 160.0f > clip_top) && (fy < clip_top + clip_h);
+            float inner_w = bw - 40.0f;
+            float col2_w = (inner_w - 12.0f) * 0.5f;
+
+            // URL row
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "服务器地址 (URL)", bx + 20.0f, fy + 44.0f, 200.0f, 16.0f,
+                         pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_textbox(pal, EDIT_WD_URL, bx + 20.0f, fy + 64.0f, inner_w, 32.0f,
+                         "例如：https://dav.jianguoyun.com/dav/game_saver", vis_wd);
+
+            // 2-col Username & Password
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "用户名", bx + 20.0f, fy + 106.0f, col2_w, 16.0f,
+                         pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_textbox(pal, EDIT_WD_USER, bx + 20.0f, fy + 126.0f, col2_w, 32.0f,
+                         "WebDAV 用户名 / 邮箱", vis_wd);
+
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "密码 / 应用专用密码", bx + 20.0f + col2_w + 12.0f, fy + 106.0f, col2_w, 16.0f,
+                         pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw_textbox(pal, EDIT_WD_PASS, bx + 20.0f + col2_w + 12.0f, fy + 126.0f, col2_w, 32.0f,
+                         "输入密码或应用专用密码", vis_wd);
+
+            // Bottom row: DPAPI security hint (left) + Test & Save/Backup (right)
+            ui_draw_icon(&g_app.ren, 0xE72E, bx + 18.0f, fy + 174.0f, 16.0f, 20.0f, pal->text_tertiary);
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "凭据通过 Windows DPAPI 本机加密存储",
+                         bx + 38.0f, fy + 174.0f, 280.0f, 20.0f,
+                         pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            const char *wd_up = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
+            float w_wdu = ui_btn_w(g_app.ren.tf_body_bold, wd_up, 38.0f, 100.0f);
+            float w_wdt = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
+            draw_button_ex(pal, bx + bw - w_wdu - w_wdt - 28.0f, fy + 168.0f, w_wdt, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_WD, 0, nullptr);
+            draw_button_ex(pal, bx + bw - w_wdu - 20.0f, fy + 168.0f, w_wdu, 32.0f, wd_up,
+                           0xE898, 0.0f, ht, false, false, ACT_SYNC_WD, 0, nullptr);
+            ui_pop_clip(&g_app.ren);
+        }
+        y += card_h + 16.0f;
+    }
 
     ui_pop_clip(&g_app.ren);
-    clip_hits_range(cloud_hit_start, cx, cy + 40.0f, cw, ch - 40.0f);
-    g_app.content_h[TAB_CLOUD] = (y + wd_h + g_app.scroll_y[TAB_CLOUD]) - (cy + 46.0f) + 24.0f;
+    clip_hits_range(cloud_hit_start, cx - 4.0f, clip_top, cw + 8.0f, clip_h);
+    g_app.content_h[TAB_CLOUD] = (y + g_app.scroll_y[TAB_CLOUD]) - clip_top + 24.0f;
 }
 
 static void draw_tab_logs(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "运行日志", cx, cy, 130, 32,
+    const char *ltitle = sv_tr(STR_LOG_TITLE);
+    float lt_w = ui_btn_w(g_app.ren.tf_title, ltitle, 12.0f, 96.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, ltitle, cx, cy, lt_w, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    char log_path[SV_MAX_PATH] = "";
+    char log_path[SV_MAX_PATH] = "", log_hdr[SV_MAX_PATH + 64];
     sv_log_get_path(log_path, sizeof(log_path));
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, log_path, cx + 118, cy + 3, cw - 124, 28,
+    int keep_d = 7, max_mb = 10;
+    sv_log_get_retention(&keep_d, &max_mb);
+    snprintf(log_hdr, sizeof(log_hdr), "%s  (%dd / %d MB)", log_path, keep_d, max_mb);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, log_hdr, cx + lt_w + 4.0f, cy + 3, cw - lt_w - 10.0f, 28,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float bar_y = cy + 40.0f;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "日志筛选：", cx, bar_y, 76, 28,
+    const char *flbl = sv_tr(STR_LOG_FILTER_LABEL);
+    float flbl_w = ui_btn_w(g_app.ren.tf_body, flbl, 8.0f, 48.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, flbl, cx, bar_y, flbl_w, 28,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kLogFilterItems[] = {
-        {"全部日志", 0},
-        {"仅警告 / 错误", 1},
+    DropdownItem kLogFilterItems[2] = {
+        {sv_tr(STR_LOG_FILTER_ALL), 0},
+        {sv_tr(STR_LOG_FILTER_ERR), 1},
     };
-    draw_dropdown(pal, DD_LOG_FILTER, cx + 78, bar_y, 148, 28, nullptr,
-                  kLogFilterItems, (int)(sizeof(kLogFilterItems) / sizeof(kLogFilterItems[0])),
-                  g_app.log_filter, true);
+    draw_dropdown(pal, DD_LOG_FILTER, cx + flbl_w + 4.0f, bar_y, 148, 28, nullptr,
+                  kLogFilterItems, 2, g_app.log_filter, true);
 
     float rx = cx + cw;
-    draw_button(pal, rx - 308, bar_y, 62, 28, "刷新", false, false, ACT_LOG_REFRESH, 0, nullptr);
-    draw_button(pal, rx - 240, bar_y, 78, 28, "复制全部", false, false, ACT_LOG_COPY_ALL, 0, nullptr);
-    draw_button(pal, rx - 156, bar_y, 92, 28, "打开日志文件", false, false, ACT_LOG_OPEN_FILE, 0, nullptr);
-    draw_button(pal, rx - 58, bar_y, 58, 28, "清空", false, true, ACT_LOG_CLEAR, 0, nullptr);
+    float w_clr = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LOG_CLEAR), 20.0f, 64.0f);
+    float w_opn = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LOG_OPEN_DIR), 22.0f, 92.0f);
+    float w_cpy = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LOG_COPY_ALL), 20.0f, 76.0f);
+    float w_ref = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LOG_REFRESH), 20.0f, 64.0f);
+    float x_clr = rx - w_clr;
+    float x_opn = x_clr - w_opn - 6.0f;
+    float x_cpy = x_opn - w_cpy - 6.0f;
+    float x_ref = x_cpy - w_ref - 6.0f;
+    draw_button(pal, x_ref, bar_y, w_ref, 28, sv_tr(STR_LOG_REFRESH), false, false, ACT_LOG_REFRESH, 0, nullptr);
+    draw_button(pal, x_cpy, bar_y, w_cpy, 28, sv_tr(STR_LOG_COPY_ALL), false, false, ACT_LOG_COPY_ALL, 0, nullptr);
+    draw_button(pal, x_opn, bar_y, w_opn, 28, sv_tr(STR_LOG_OPEN_DIR), false, false, ACT_LOG_OPEN_FILE, 0, nullptr);
+    draw_button(pal, x_clr, bar_y, w_clr, 28, sv_tr(STR_LOG_CLEAR), false, true, ACT_LOG_CLEAR, 0, nullptr);
 
     if (!g_app.log_cache) reload_log_cache();
 
@@ -2876,7 +3910,7 @@ static void draw_tab_logs(const UiPalette *pal, float cx, float cy, float cw, fl
 }
 
 static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, "后台自动运行与系统设置", cx, cy, 380, 32,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, sv_tr(STR_SET_TITLE), cx, cy, 340, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     int set_hit_start = g_app.hit_count;
@@ -2885,88 +3919,131 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
 
     float y = cy + 46.0f - g_app.scroll_y[TAB_SETTINGS];
 
-    // 1. Agent Status Card (full logs live in "运行日志" tab)
+    // 1. Background Service Card
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 110, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 110, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "超轻量后台自动运行进程 (gamesaver_agent.exe)", cx + 16, y + 12, 410, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_AGENT_CARD), cx + 16, y + 12, 410, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    const char *st_label = !g_app.agent_status.connected ? "未运行" : (g_app.agent_status.paused ? "已暂停" : "自动运行中");
+    const char *st_label = !g_app.agent_status.connected ? sv_tr(STR_AGENT_STOPPED)
+                         : (g_app.agent_status.paused ? sv_tr(STR_AGENT_PAUSED) : sv_tr(STR_AGENT_RUNNING));
     D2D1_COLOR_F st_col = !g_app.agent_status.connected ? pal->text_tertiary : (g_app.agent_status.paused ? pal->warning : pal->success);
-    draw_badge(pal, cx + 430, y + 14, 92, 22, st_label, st_col, (D2D1_COLOR_F){ st_col.r, st_col.g, st_col.b, 0.16f });
+    float st_pw = ui_btn_w(g_app.ren.tf_caption_bold, st_label, 22.0f, 84.0f);
+    draw_badge(pal, cx + cw - st_pw - 24.0f, y + 14, st_pw, 22, st_label, st_col, (D2D1_COLOR_F){ st_col.r, st_col.g, st_col.b, 0.16f });
 
     char info[512];
     if (g_app.agent_status.connected) {
-        snprintf(info, sizeof(info), "PID: %u  ·  内存占用: %.2f MB  ·  已守护游戏: %d  ·  当前运行: %.180s",
+        snprintf(info, sizeof(info), "PID %u  ·  %.2f MB  ·  %d games  ·  %.140s",
                  g_app.agent_status.pid, (double)g_app.agent_status.working_set_kb / 1024.0,
                  g_app.agent_status.watched_games,
-                 g_app.agent_status.active_list[0] ? g_app.agent_status.active_list : "无");
+                 g_app.agent_status.active_list[0] ? g_app.agent_status.active_list : "-");
     } else {
-        sv_strlcpy(info, "后台自动运行进程未启动。开启后仅在游戏正常退出且存档发生变化时自动备份并同步（不盲目定时轮询）。", sizeof(info));
+        sv_strlcpy(info, sv_tr(STR_AGENT_STOPPED), sizeof(info));
     }
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, info, cx + 16, y + 40, cw - 40, 20,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    draw_button(pal, cx + 16, y + 66, 140, 30, g_app.agent_status.connected ? "停止后台自动运行" : "启动后台自动运行",
+    const char *ag_lbl = g_app.agent_status.connected ? sv_tr(STR_SET_AGENT_STOP) : sv_tr(STR_SET_AGENT_START);
+    float w_ag = ui_btn_w(g_app.ren.tf_body, ag_lbl, 26.0f, 128.0f);
+    draw_button(pal, cx + 16, y + 66, w_ag, 30, ag_lbl,
                 !g_app.agent_status.connected, g_app.agent_status.connected, ACT_AGENT_START_STOP, 0, nullptr);
     if (g_app.agent_status.connected) {
-        draw_button(pal, cx + 166, y + 66, 122, 30, g_app.agent_status.paused ? "恢复自动运行" : "暂停自动运行",
+        const char *p_lbl = g_app.agent_status.paused ? sv_tr(STR_SET_AGENT_RESUME) : sv_tr(STR_SET_AGENT_PAUSE);
+        float w_pa = ui_btn_w(g_app.ren.tf_body, p_lbl, 26.0f, 110.0f);
+        draw_button(pal, cx + 26.0f + w_ag, y + 66, w_pa, 30, p_lbl,
                     false, false, ACT_AGENT_PAUSE_RESUME, 0, nullptr);
     }
     y += 124.0f;
 
-    // 2. General & Theme Settings Card
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 254, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 254, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "备份策略与外观设置", cx + 16, y + 12, 300, 24,
+    // 2. General, Language, Appearance & Backup Strategy Card
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 294, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 294, 8.0f, pal->card_border, 1.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_GENERAL_CARD), cx + 16, y + 12, 340, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "本地备份存储目录", cx + 16, y + 42, 200, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_BACKUP_DIR, cx + 16, y + 62, cw - 140, 30, "输入或选择本机备份存储目录...", y + 92 > cy + 40 && y + 62 < cy + ch);
-    draw_button(pal, cx + cw - 114, y + 62, 90, 30, "浏览...", false, false, ACT_BROWSE_BACKUP_DIR, 0, nullptr);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "开机自启动后台自动运行", cx + 16, y + 108, 200, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 220, y + 109, g_app.cfg.monitor_autostart, ACT_TOGGLE_AUTOSTART, 0, nullptr);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "备份完成后自动同步云端", cx + 310, y + 108, 210, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 520, y + 109, g_app.cfg.auto_sync_after_backup, ACT_TOGGLE_AUTOSYNC, 0, nullptr);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "退出备份完成托盘提示", cx + 16, y + 144, 200, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 220, y + 145, g_app.cfg.monitor_notify, ACT_TOGGLE_NOTIFY, 0, nullptr);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "备份全部平台账号 UID", cx + 310, y + 144, 210, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_toggle(pal, cx + 520, y + 145, g_app.cfg.backup_all_accounts, ACT_TOGGLE_ALL_ACCOUNTS, 0, nullptr);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "每款游戏保留存档数量:", cx + 16.0f, y + 188.0f, 170.0f, 28.0f,
+    // Language & Theme row (top of General card)
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_LANGUAGE), cx + 16, y + 46, 94, 28,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_MAX_BACKUPS, cx + 188.0f, y + 188.0f, 64.0f, 28.0f, "5",
-                 y + 216.0f > cy + 40.0f && y + 188.0f < cy + ch);
-
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, "云母外观主题:", cx + 316, y + 188, 104, 28, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kThemeItems[] = {
-        {"跟随系统", SV_THEME_SYSTEM},
-        {"深色", SV_THEME_DARK},
-        {"浅色", SV_THEME_LIGHT},
+    static const DropdownItem kLangItems[SV_LANG_COUNT] = {
+        {"简体中文", SV_LANG_ZH_CN},
+        {"English",  SV_LANG_EN},
+        {"日本語",   SV_LANG_JA},
+        {"한국어",   SV_LANG_KO},
+        {"Español",  SV_LANG_ES},
+        {"Русский",  SV_LANG_RU},
     };
-    draw_dropdown(pal, DD_THEME_MODE, cx + 424, y + 188, 136, 28, nullptr,
-                  kThemeItems, (int)(sizeof(kThemeItems) / sizeof(kThemeItems[0])),
-                  (int)g_app.cfg.theme, y + 216 > cy + 40 && y + 188 < cy + ch);
-    y += 270.0f;
+    draw_dropdown(pal, DD_LANGUAGE, cx + 114, y + 46, 150, 28, nullptr,
+                  kLangItems, SV_LANG_COUNT, (int)sv_i18n_get_lang(), y + 74 > cy + 40 && y + 46 < cy + ch);
 
-    // 3. Concurrency Thread Settings Card (Multi-cloud lives in Cloud Sync tab)
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_THEME), cx + 310, y + 46, 108, 28,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    DropdownItem kThemeItems[3] = {
+        {sv_tr(STR_SET_THEME_SYSTEM), SV_THEME_SYSTEM},
+        {sv_tr(STR_SET_THEME_DARK),   SV_THEME_DARK},
+        {sv_tr(STR_SET_THEME_LIGHT),  SV_THEME_LIGHT},
+    };
+    draw_dropdown(pal, DD_THEME_MODE, cx + 422, y + 46, 142, 28, nullptr,
+                  kThemeItems, 3, (int)g_app.cfg.theme, y + 74 > cy + 40 && y + 46 < cy + ch);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_SET_BACKUP_DIR), cx + 16, y + 86, 260, 18, pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    float w_brw = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_SET_BROWSE), 24.0f, 84.0f);
+    draw_textbox(pal, EDIT_BACKUP_DIR, cx + 16, y + 106, cw - w_brw - 50.0f, 30, "E:\\game_saver", y + 136 > cy + 40 && y + 106 < cy + ch);
+    draw_button(pal, cx + cw - w_brw - 24.0f, y + 106, w_brw, 30, sv_tr(STR_SET_BROWSE), false, false, ACT_BROWSE_BACKUP_DIR, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_AUTOSTART), cx + 16, y + 150, 224, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 244, y + 151, g_app.cfg.monitor_autostart, ACT_TOGGLE_AUTOSTART, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_AUTO_SYNC), cx + 318, y + 150, 232, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 556, y + 151, g_app.cfg.auto_sync_after_backup, ACT_TOGGLE_AUTOSYNC, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_NOTIFY), cx + 16, y + 186, 224, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 244, y + 187, g_app.cfg.monitor_notify, ACT_TOGGLE_NOTIFY, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_ALL_ACCOUNTS), cx + 318, y + 186, 232, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 556, y + 187, g_app.cfg.backup_all_accounts, ACT_TOGGLE_ALL_ACCOUNTS, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_MAX_BACKUPS), cx + 16.0f, y + 230.0f, 260.0f, 28.0f,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_textbox(pal, EDIT_MAX_BACKUPS, cx + 280.0f, y + 230.0f, 64.0f, 28.0f, "5",
+                 y + 258.0f > cy + 40.0f && y + 230.0f < cy + ch);
+    y += 310.0f;
+
+    // 3. Log Retention Card (~/GameSaver/logs — days + total MB)
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 86, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 86, 8.0f, pal->card_border, 1.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_LOG_CARD), cx + 16, y + 12, 460, 24,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    bool log_vis = (y + 72.0f > cy + 40.0f && y + 44.0f < cy + ch);
+    draw_concurrency_input(pal, cx + 16.0f, y + 44.0f, sv_tr(STR_SET_LOG_DAYS), 160.0f, EDIT_LOG_DAYS, log_vis);
+    draw_concurrency_input(pal, cx + 270.0f, y + 44.0f, sv_tr(STR_SET_LOG_MB), 192.0f, EDIT_LOG_MB, log_vis);
+    y += 102.0f;
+
+    // 4. Concurrency Card
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 84, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 84, 8.0f, pal->card_border, 1.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, "并行加速设置 (1 ~ 32 并发，默认 12)", cx + 16, y + 12, 360, 24,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_PERF_CARD), cx + 16, y + 12, 360, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     bool set_conc_vis = (y + 70.0f > cy + 40.0f && y + 44.0f < cy + ch);
-    draw_concurrency_input(pal, cx + 16.0f, y + 44.0f, "本地备份并发:", 92.0f, EDIT_LOCAL_CONC, set_conc_vis);
-    draw_concurrency_input(pal, cx + 206.0f, y + 44.0f, "云端上传并发:", 92.0f, EDIT_UPLOAD_CONC, set_conc_vis);
-    draw_concurrency_input(pal, cx + 396.0f, y + 44.0f, "云端下载并发:", 92.0f, EDIT_DOWNLOAD_CONC, set_conc_vis);
+    draw_concurrency_input(pal, cx + 16.0f, y + 44.0f, sv_tr(STR_SET_LOCAL_CONC), 104.0f, EDIT_LOCAL_CONC, set_conc_vis);
+    draw_concurrency_input(pal, cx + 216.0f, y + 44.0f, sv_tr(STR_SET_UP_CONC), 104.0f, EDIT_UPLOAD_CONC, set_conc_vis);
+    draw_concurrency_input(pal, cx + 416.0f, y + 44.0f, sv_tr(STR_SET_DOWN_CONC), 104.0f, EDIT_DOWNLOAD_CONC, set_conc_vis);
+    y += 100.0f;
+
+    // 5. About & Diagnostics Card (single authoritative place for DB count + build info)
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 76, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 76, 8.0f, pal->card_border, 1.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_ABOUT_CARD), cx + 16, y + 12, 300, 24,
+                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    char about_txt[256];
+    snprintf(about_txt, sizeof(about_txt), "Game Saver %s  ·  C23 / Direct2D / Win11 Mica  ·  DB: %zu  ·  rclone WebDAV  ·  SHA-256",
+             SV_APP_VERSION_TAG, g_app.db.count);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, about_txt, cx + 16, y + 42, cw - 40, 20,
+                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     ui_pop_clip(&g_app.ren);
     clip_hits_range(set_hit_start, cx, cy + 40.0f, cw, ch - 40.0f);
-    g_app.content_h[TAB_SETTINGS] = (y + 84.0f + g_app.scroll_y[TAB_SETTINGS]) - (cy + 46.0f) + 24.0f;
+    g_app.content_h[TAB_SETTINGS] = (y + 76.0f + g_app.scroll_y[TAB_SETTINGS]) - (cy + 46.0f) + 24.0f;
 }
 
 static void draw_progress_bar_line(const UiPalette *pal, float x, float y, float w, float h, float ratio, D2D1_COLOR_F fill_col) {
@@ -3057,93 +4134,130 @@ void ui_app_on_paint(void) {
     g_app.hit_count = 0;
     memset(g_app.edit_vis, 0, sizeof(g_app.edit_vis));
     g_app.open_dd_seen = false;
-    UiPalette pal = ui_get_palette(ui_app_is_dark());
+    UiPalette pal_light = ui_get_palette(false);
+    UiPalette pal_dark = ui_get_palette(true);
+    UiPalette pal = ui_lerp_palette(&pal_light, &pal_dark, g_app.anim.theme_dark_t);
     float w = g_app.win_w, h = g_app.win_h;
 
-    // 1. Custom WinUI 3 TitleBar over Mica (40px height)
+    // 1. Custom WinUI 3 TitleBar over Mica (40px height, focus-aware)
+    float ft = g_app.anim.win_focus_t;
+    D2D1_COLOR_F tb_fg = ui_lerp_color(pal.text_tertiary, pal.text_primary, ft);
+    D2D1_COLOR_F tb_sub = ui_lerp_color(pal.text_tertiary, pal.text_secondary, ft);
     if (g_app.has_app_icon && g_app.app_icon_bmp.bmp) {
-        ui_draw_bitmap_hq(&g_app.ren, &g_app.app_icon_bmp, 13, 8, 24, 24);
+        ui_draw_bitmap_hq(&g_app.ren, &g_app.app_icon_bmp, 16, 11, 18, 18);
     } else {
-        ui_draw_icon(&g_app.ren, 0xE74E, 14, 10, 22, 22, pal.accent);
+        ui_draw_icon(&g_app.ren, 0xE74E, 16, 10, 20, 20, pal.accent);
     }
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "Game Saver  ·  游戏存档云端管家", 44, 0, 280, 40,
-                 pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, "Game Saver", 44, 0, 86, 40,
+                 tb_fg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_badge(&pal, 134, 11, 52, 18, SV_APP_VERSION_TAG, pal.accent, pal.badge_bg);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_APP_SUBTITLE), 196, 0, 240, 40,
+                 tb_sub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    float cap_w = 46.0f;
+    // Quick 6-language selector pill right next to caption buttons
+    static const DropdownItem kTbLangItems[SV_LANG_COUNT] = {
+        {"简体中文", SV_LANG_ZH_CN},
+        {"English",  SV_LANG_EN},
+        {"日本語",   SV_LANG_JA},
+        {"한국어",   SV_LANG_KO},
+        {"Español",  SV_LANG_ES},
+        {"Русский",  SV_LANG_RU},
+    };
+    float lang_dd_w = 104.0f;
+    float lang_dd_x = w - cap_w * 3.0f - lang_dd_w - 10.0f;
+    draw_dropdown(&pal, DD_LANGUAGE, lang_dd_x, 7.0f, lang_dd_w, 26.0f, nullptr,
+                  kTbLangItems, SV_LANG_COUNT, (int)sv_i18n_get_lang(), true);
 
     LONG active_cnt = InterlockedCompareExchange(&g_app.active_workers, 0, 0);
     if (active_cnt > 0) {
         char busy_lbl[48];
-        snprintf(busy_lbl, sizeof(busy_lbl), "%ld 个任务并行中", active_cnt);
-        draw_badge(&pal, w - 356, 9, 130, 22, busy_lbl, pal.accent, pal.badge_bg);
+        snprintf(busy_lbl, sizeof(busy_lbl), "%ld active", active_cnt);
+        draw_badge(&pal, lang_dd_x - 94.0f, 10, 84, 20, busy_lbl, pal.accent, pal.badge_bg);
     }
 
-    draw_button(&pal, w - 216, 7, 68, 26, ui_app_is_dark() ? "深色" : "浅色", false, false, ACT_THEME_TOGGLE, 0, nullptr);
+    bool min_hov = (g_app.nc_hover_ht == HTMINBUTTON) || is_hovered(w - cap_w * 3, 0, cap_w, 40);
+    if (min_hov) ui_fill_round_rect(&g_app.ren, w - cap_w * 3, 0, cap_w, 40, 0, pal.nav_hover);
+    ui_draw_icon(&g_app.ren, 0xE921, w - cap_w * 3, 0, cap_w, 40, tb_fg);
+    add_hit(w - cap_w * 3, 0, cap_w, 40, ACT_CAPTION_MIN, 0, nullptr);
 
-    float cap_w = 46.0f;
-    if (is_hovered(w - cap_w * 3, 0, cap_w, 36)) ui_fill_round_rect(&g_app.ren, w - cap_w * 3, 0, cap_w, 36, 0, pal.nav_hover);
-    ui_draw_icon(&g_app.ren, 0xE921, w - cap_w * 3, 0, cap_w, 36, pal.text_primary);
-    add_hit(w - cap_w * 3, 0, cap_w, 36, ACT_CAPTION_MIN, 0, nullptr);
+    bool max_hov = (g_app.nc_hover_ht == HTMAXBUTTON) || is_hovered(w - cap_w * 2, 0, cap_w, 40);
+    if (max_hov) ui_fill_round_rect(&g_app.ren, w - cap_w * 2, 0, cap_w, 40, 0, pal.nav_hover);
+    ui_draw_icon(&g_app.ren, IsZoomed(g_app.hwnd) ? 0xE923 : 0xE922, w - cap_w * 2, 0, cap_w, 40, tb_fg);
+    add_hit(w - cap_w * 2, 0, cap_w, 40, ACT_CAPTION_MAX, 0, nullptr);
 
-    if (is_hovered(w - cap_w * 2, 0, cap_w, 36)) ui_fill_round_rect(&g_app.ren, w - cap_w * 2, 0, cap_w, 36, 0, pal.nav_hover);
-    ui_draw_icon(&g_app.ren, IsZoomed(g_app.hwnd) ? 0xE923 : 0xE922, w - cap_w * 2, 0, cap_w, 36, pal.text_primary);
-    add_hit(w - cap_w * 2, 0, cap_w, 36, ACT_CAPTION_MAX, 0, nullptr);
-
-    if (is_hovered(w - cap_w, 0, cap_w, 36)) {
+    bool cls_hov = (g_app.nc_hover_ht == HTCLOSE) || is_hovered(w - cap_w, 0, cap_w, 40);
+    if (cls_hov) {
         D2D1_COLOR_F close_red = { 0.77f, 0.17f, 0.15f, 0.92f };
-        ui_fill_round_rect(&g_app.ren, w - cap_w, 0, cap_w, 36, 0, close_red);
+        ui_fill_round_rect(&g_app.ren, w - cap_w, 0, cap_w, 40, 0, close_red);
     }
-    ui_draw_icon(&g_app.ren, 0xE8BB, w - cap_w, 0, cap_w, 36,
-                 is_hovered(w - cap_w, 0, cap_w, 36) ? (D2D1_COLOR_F){1,1,1,1} : pal.text_primary);
-    add_hit(w - cap_w, 0, cap_w, 36, ACT_CAPTION_CLOSE, 0, nullptr);
+    ui_draw_icon(&g_app.ren, 0xE8BB, w - cap_w, 0, cap_w, 40,
+                 cls_hov ? (D2D1_COLOR_F){1,1,1,1} : tb_fg);
+    add_hit(w - cap_w, 0, cap_w, 40, ACT_CAPTION_CLOSE, 0, nullptr);
 
-    // 2. NavigationView Left Pane (216px, transparent over Mica)
-    float nav_w = 216.0f;
-    static const struct { const char *label; wchar_t icon; } nav_items[6] = {
-        {"游戏备份", 0xE7FC},
-        {"备份还原", 0xE81C},
-        {"自定义与导出", 0xE8EC},
-        {"云端同步", 0xE753},
-        {"运行日志", 0xE9F9},
-        {"后台自动运行", 0xE713},
+    // 2. NavigationView Left Pane (208px, transparent over Mica)
+    float nav_w = 208.0f;
+    static const struct { SvStrId str_id; wchar_t icon; } nav_items[6] = {
+        {STR_NAV_LIBRARY,  0xE7FC},
+        {STR_NAV_HISTORY,  0xE81C},
+        {STR_NAV_CUSTOM,   0xE8EC},
+        {STR_NAV_CLOUD,    0xE753},
+        {STR_NAV_LOGS,     0xE9F9},
+        {STR_NAV_SETTINGS, 0xE713},
     };
-    float ny = 52.0f;
+    D2D1_COLOR_F nav_accent = ui_lerp_color(pal.text_tertiary, pal.accent, ft);
     for (int i = 0; i < 6; ++i) {
+        float ny = anim_nav_item_y(i);
         bool active = ((int)g_app.tab == i);
-        bool hov = is_hovered(10, ny, nav_w - 20, 38);
+        bool hov = is_hovered(8, ny, nav_w - 16, 36);
         if (active || hov) {
-            ui_fill_round_rect(&g_app.ren, 10, ny, nav_w - 20, 38, 6.0f, active ? pal.nav_active : pal.nav_hover);
+            ui_fill_round_rect(&g_app.ren, 8, ny, nav_w - 16, 36, 4.0f, active ? pal.nav_active : pal.nav_hover);
         }
-        if (active) {
-            ui_fill_round_rect(&g_app.ren, 12, ny + 10, 3.0f, 18, 1.5f, pal.accent);
-        }
-        ui_draw_icon(&g_app.ren, nav_items[i].icon, 20, ny, 24, 38, active ? pal.accent : pal.text_primary);
+        ui_draw_icon(&g_app.ren, nav_items[i].icon, 18, ny, 22, 36, active ? nav_accent : pal.text_secondary);
         ui_draw_text(&g_app.ren, active ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
-                     nav_items[i].label, 52, ny, nav_w - 66, 38,
-                     pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        add_hit(10, ny, nav_w - 20, 38, ACT_NAV_TAB, i, nullptr);
-        ny += 44.0f;
+                     sv_tr(nav_items[i].str_id), 48, ny, nav_w - 60, 36,
+                     active ? pal.text_primary : pal.text_secondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        add_hit(8, ny, nav_w - 16, 36, ACT_NAV_TAB, i, nullptr);
     }
+    // Animated Stretch-Slide Active Indicator Pill (3px wide, focus-aware Accent)
+    float ind_h = g_app.anim.nav_bot - g_app.anim.nav_top;
+    if (ind_h < 16.0f) ind_h = 16.0f;
+    ui_fill_round_rect(&g_app.ren, 8.0f, g_app.anim.nav_top, 3.0f, ind_h, 1.5f, nav_accent);
 
-    float pill_y = h - 66.0f;
-    ui_fill_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 50, 7.0f, pal.card_bg);
-    ui_draw_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 50, 7.0f, pal.card_border, 1.0f);
+    // Sidebar Footer: Agent Status Card + Theme Toggle Icon
+    float footer_row_y = h - 38.0f;
+    float pill_y = footer_row_y - 60.0f;
+    ui_fill_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 52, 8.0f, pal.card_bg);
+    ui_draw_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 52, 8.0f, pal.card_border, 1.0f);
     D2D1_COLOR_F dot_col = !g_app.agent_status.connected ? pal.text_tertiary : (g_app.agent_status.paused ? pal.warning : pal.success);
-    ui_fill_circle(&g_app.ren, 28, pill_y + 18, 4.5f, dot_col);
+    ui_fill_circle(&g_app.ren, 26, pill_y + 19, 4.0f, dot_col);
     ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold,
-                 g_app.agent_status.connected ? (g_app.agent_status.paused ? "后台自动运行已暂停" : "后台自动运行中") : "后台自动运行未启动",
-                 40, pill_y + 7, nav_w - 56, 20, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                 g_app.agent_status.connected ? (g_app.agent_status.paused ? sv_tr(STR_AGENT_PAUSED) : sv_tr(STR_AGENT_RUNNING)) : sv_tr(STR_AGENT_STOPPED),
+                 38, pill_y + 8, nav_w - 54, 20, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     char sub_ag[64];
-    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "内存 %.1f MB · %d 游戏", (double)g_app.agent_status.working_set_kb / 1024.0, g_app.agent_status.watched_games);
-    else sv_strlcpy(sub_ag, "点击前往后台设置", sizeof(sub_ag));
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub_ag, 40, pill_y + 26, nav_w - 56, 18,
-                 pal.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    add_hit(12, pill_y, nav_w - 24, 50, ACT_NAV_TAB, TAB_SETTINGS, nullptr);
+    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "%d games", g_app.agent_status.watched_games);
+    else sv_strlcpy(sub_ag, sv_tr(STR_AGENT_CLICK_SETUP), sizeof(sub_ag));
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub_ag, 38, pill_y + 27, nav_w - 54, 18,
+                 pal.text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    add_hit(12, pill_y, nav_w - 24, 52, ACT_NAV_TAB, TAB_SETTINGS, nullptr);
 
-    // 3. Elevated Content Layer Surface
-    float lx = nav_w, ly = 42.0f, lw = w - nav_w - 8.0f, lh = h - 50.0f;
-    ui_fill_round_rect(&g_app.ren, lx, ly, lw, lh, 10.0f, pal.layer_bg);
-    ui_draw_round_rect(&g_app.ren, lx, ly, lw, lh, 10.0f, pal.card_border, 1.0f);
+    // Subtle Sun/Moon Theme Toggle in sidebar footer (removed duplicate v1.1.0 · Win11 Mica!)
+    float th_x = nav_w - 40.0f;
+    bool th_hov = is_hovered(th_x, footer_row_y, 28.0f, 28.0f);
+    if (th_hov) ui_fill_round_rect(&g_app.ren, th_x, footer_row_y, 28.0f, 28.0f, 4.0f, pal.nav_hover);
+    ui_draw_icon(&g_app.ren, ui_app_is_dark() ? 0xE706 : 0xE708, th_x, footer_row_y, 28.0f, 28.0f,
+                 th_hov ? pal.text_primary : pal.text_secondary);
+    add_hit(th_x, footer_row_y, 28.0f, 28.0f, ACT_THEME_TOGGLE, 0, nullptr);
 
-    float cx = lx + 22.0f, cy = ly + 18.0f, cw = lw - 44.0f, ch = lh - 36.0f;
+    // 3. Elevated Content Layer Surface (Win11 NavigationView style)
+    float lx = nav_w, ly = 40.0f, lw = w - nav_w, lh = h - 40.0f;
+    ui_fill_round_rect(&g_app.ren, lx, ly, lw + 8.0f, lh + 8.0f, 8.0f, pal.layer_bg);
+    ui_draw_round_rect(&g_app.ren, lx, ly, lw + 8.0f, lh + 8.0f, 8.0f, pal.layer_border, 1.0f);
+
+    float enter_dy = (1.0f - g_app.anim.tab_enter_t) * 12.0f + (1.0f - g_app.anim.open_enter_t) * 8.0f;
+    float cx = lx + 28.0f, cy = ly + 22.0f + enter_dy, cw = lw - 48.0f, ch = lh - 34.0f;
+    ui_push_clip(&g_app.ren, lx + 1.0f, ly + 1.0f, lw - 2.0f, lh - 2.0f);
     if (g_app.prog_visible) {
         draw_progress_banner(&pal, cx, cy, cw);
         cy += 102.0f;
@@ -3157,23 +4271,29 @@ void ui_app_on_paint(void) {
         case TAB_LOGS:     draw_tab_logs(&pal, cx, cy, cw, ch); break;
         case TAB_SETTINGS: draw_tab_settings(&pal, cx, cy, cw, ch); break;
     }
+    ui_pop_clip(&g_app.ren);
 
     if (g_app.open_dd != DD_NONE) {
         if (!g_app.open_dd_seen) g_app.open_dd = DD_NONE;
         else draw_dropdown_overlay(&pal);
     }
 
-    // 4. InfoBar Toast Notification
-    if (g_app.toast_visible && g_app.toast_msg[0]) {
+    // 4. InfoBar Toast Notification (Smooth slide-in / fade-out)
+    if (g_app.toast_visible && g_app.toast_msg[0] && g_app.anim.toast_t > 0.01f) {
+        float tt = anim_ease_out_cubic(g_app.anim.toast_t);
         float tw = 460.0f, th = 42.0f;
-        float tx = w - tw - 24.0f, ty = h - th - 22.0f;
-        D2D1_COLOR_F tbg = pal.is_dark ? (D2D1_COLOR_F){0.18f, 0.19f, 0.21f, 0.96f} : (D2D1_COLOR_F){0.98f, 0.98f, 0.99f, 0.96f};
+        float tx = w - tw - 24.0f;
+        float ty = (h - th - 22.0f) + (1.0f - tt) * 18.0f;
+        D2D1_COLOR_F tbg = pal.is_dark ? (D2D1_COLOR_F){0.18f, 0.19f, 0.21f, 0.96f * tt} : (D2D1_COLOR_F){0.98f, 0.98f, 0.99f, 0.96f * tt};
         D2D1_COLOR_F accent = g_app.toast_level == 1 ? pal.success : (g_app.toast_level == 2 ? pal.danger : pal.accent);
+        accent.a *= tt;
+        D2D1_COLOR_F ttxt = pal.text_primary;
+        ttxt.a *= tt;
         ui_fill_round_rect(&g_app.ren, tx, ty, tw, th, 8.0f, tbg);
-        ui_draw_round_rect(&g_app.ren, tx, ty, tw, th, 8.0f, accent, 1.2f);
-        ui_fill_circle(&g_app.ren, tx + 20, ty + th * 0.5f, 5.0f, accent);
+        ui_draw_round_rect(&g_app.ren, tx, ty, tw, th, 8.0f, accent, 1.1f);
+        ui_fill_circle(&g_app.ren, tx + 20, ty + th * 0.5f, 4.5f, accent);
         ui_draw_text(&g_app.ren, g_app.ren.tf_body, g_app.toast_msg, tx + 34, ty, tw - 48, th,
-                     pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                     ttxt, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
     ui_renderer_end(&g_app.ren);
@@ -3201,7 +4321,7 @@ static void sync_edits_from_state(void) {
         set_edit_text_utf8(EDIT_BACKUP_DIR, g_app.cfg.backup_dir);
     static const EditId kNumEdits[] = {
         EDIT_MAX_BACKUPS, EDIT_SCHED_INTERVAL, EDIT_SCHED_HOUR, EDIT_SCHED_MIN,
-        EDIT_LOCAL_CONC, EDIT_UPLOAD_CONC, EDIT_DOWNLOAD_CONC
+        EDIT_LOCAL_CONC, EDIT_UPLOAD_CONC, EDIT_DOWNLOAD_CONC, EDIT_LOG_DAYS, EDIT_LOG_MB
     };
     for (size_t i = 0; i < sizeof(kNumEdits) / sizeof(kNumEdits[0]); ++i) {
         if (g_app.focused_edit != (int)(kNumEdits[i] - EDIT_SEARCH)) {
@@ -3243,9 +4363,19 @@ static void set_focused_edit(int next_idx) {
     if (prev >= 0) commit_edit_focus_loss(prev);
     if (next_idx >= 0) {
         g_app.caret_visible = true;
+        if (anim_system_enabled()) {
+            g_app.anim.focus_line_t = 0.0f;
+            g_app.anim.focus_t0 = anim_now_s();
+            g_app.anim.focus_active = true;
+            anim_kick();
+        } else {
+            g_app.anim.focus_line_t = 1.0f;
+            g_app.anim.focus_active = false;
+        }
         SetTimer(g_app.hwnd, TIMER_CARET_BLINK, 530, nullptr);
     } else {
         g_app.caret_visible = false;
+        g_app.anim.focus_active = false;
         KillTimer(g_app.hwnd, TIMER_CARET_BLINK);
     }
 }
@@ -3319,7 +4449,13 @@ static void apply_dropdown_selection(DropdownId dd, int val) {
         case DD_THEME_MODE:
             g_app.cfg.theme = (SvThemeMode)val;
             ui_renderer_apply_mica(g_app.hwnd, ui_app_is_dark());
+            g_app.anim.theme_dark_target = ui_app_is_dark() ? 1.0f : 0.0f;
+            if (!anim_system_enabled()) g_app.anim.theme_dark_t = g_app.anim.theme_dark_target;
+            else anim_kick();
             sv_config_save(&g_app.cfg, nullptr);
+            break;
+        case DD_LANGUAGE:
+            apply_language_live((SvLang)val, true);
             break;
         default: break;
     }
@@ -3350,7 +4486,10 @@ static void execute_hit(const HitBox *hb) {
     switch (hb->act) {
         case ACT_NAV_TAB:
             g_app.open_dd = DD_NONE;
-            g_app.tab = (UiTab)hb->idx;
+            if ((int)g_app.tab != hb->idx) {
+                g_app.tab = (UiTab)hb->idx;
+                anim_start_nav_transition(hb->idx);
+            }
             if (g_app.tab == TAB_RESTORE) reload_backups_and_sync_state();
             if (g_app.tab == TAB_CLOUD) refresh_local_cloud_detection();
             if (g_app.tab == TAB_LOGS) reload_log_cache();
@@ -3368,12 +4507,15 @@ static void execute_hit(const HitBox *hb) {
         case ACT_CLOSE_DROPDOWN:
             g_app.open_dd = DD_NONE;
             break;
-        case ACT_CAPTION_MIN: ShowWindow(g_app.hwnd, SW_MINIMIZE); break;
-        case ACT_CAPTION_MAX: ShowWindow(g_app.hwnd, IsZoomed(g_app.hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
-        case ACT_CAPTION_CLOSE: PostMessageW(g_app.hwnd, WM_CLOSE, 0, 0); break;
+        case ACT_CAPTION_MIN:   PostMessageW(g_app.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0); break;
+        case ACT_CAPTION_MAX:   PostMessageW(g_app.hwnd, WM_SYSCOMMAND, IsZoomed(g_app.hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); break;
+        case ACT_CAPTION_CLOSE: PostMessageW(g_app.hwnd, WM_SYSCOMMAND, SC_CLOSE, 0); break;
         case ACT_THEME_TOGGLE:
             g_app.cfg.theme = ui_app_is_dark() ? SV_THEME_LIGHT : SV_THEME_DARK;
             ui_renderer_apply_mica(g_app.hwnd, ui_app_is_dark());
+            g_app.anim.theme_dark_target = ui_app_is_dark() ? 1.0f : 0.0f;
+            if (!anim_system_enabled()) g_app.anim.theme_dark_t = g_app.anim.theme_dark_target;
+            else anim_kick();
             sv_config_save(&g_app.cfg, nullptr);
             break;
         case ACT_FOCUS_EDIT:
@@ -3700,9 +4842,36 @@ static void execute_hit(const HitBox *hb) {
             }
             sv_config_save(&g_app.cfg, nullptr);
             notify_agent_reload_async();
+            anim_sync_cloud_targets();
             show_toast(0, g_app.cfg.redundant_cloud_backup
                               ? "已开启多重备份：存档将备份到多个已启用网盘"
                               : "已关闭多重备份：恢复单网盘模式");
+            break;
+        case ACT_SET_SYNC_MODE:
+            g_app.cfg.sync_mode = (SvSyncMode)hb->idx;
+            sv_config_save(&g_app.cfg, nullptr);
+            notify_agent_reload_async();
+            anim_sync_cloud_targets();
+            break;
+        case ACT_WEBDAV_PRESET: {
+            static const char *kUrls[4] = {
+                "https://dav.jianguoyun.com/dav/game_saver",
+                "https://your-nextcloud.example.com/remote.php/dav/files/USER/game_saver",
+                "http://127.0.0.1:5244/dav/game_saver",
+                "http://192.168.1.100:5005/game_saver",
+            };
+            int p = hb->idx;
+            if (p >= 0 && p < 4) {
+                sv_strlcpy(g_app.cfg.webdav.url, kUrls[p], sizeof(g_app.cfg.webdav.url));
+                sv_config_save(&g_app.cfg, nullptr);
+                sync_edits_from_state();
+                set_focused_edit(EDIT_WD_URL - EDIT_SEARCH);
+                show_toast(0, "已填入预设地址模板，请按需修改后点击「测试连接」");
+            }
+            break;
+        }
+        case ACT_TOGGLE_WD_PASS_VIS:
+            g_app.wd_pass_revealed = !g_app.wd_pass_revealed;
             break;
         case ACT_TOGGLE_SCHED_ENABLED:
             g_app.cfg.scheduled_sync_enabled = !g_app.cfg.scheduled_sync_enabled;
@@ -3763,6 +4932,7 @@ static void execute_hit(const HitBox *hb) {
             set_cloud_provider_enabled(SV_CLOUD_WEBDAV, !g_app.cfg.webdav.enabled);
             sv_config_save(&g_app.cfg, nullptr);
             notify_agent_reload_async();
+            anim_sync_cloud_targets();
             break;
         case ACT_TEST_WD:
             sv_config_save(&g_app.cfg, nullptr);
@@ -3784,6 +4954,7 @@ static void execute_hit(const HitBox *hb) {
             set_cloud_provider_enabled(SV_CLOUD_ONEDRIVE, !g_app.cfg.onedrive.enabled);
             sv_config_save(&g_app.cfg, nullptr);
             notify_agent_reload_async();
+            anim_sync_cloud_targets();
             break;
         case ACT_QUICK_OD:
             g_app.cfg.onedrive.force_api_mode = true;
@@ -3858,11 +5029,13 @@ static void execute_hit(const HitBox *hb) {
         }
         case ACT_TOGGLE_OD_ADV:
             g_app.od_show_advanced = !g_app.od_show_advanced;
+            anim_sync_cloud_targets();
             break;
         case ACT_TOGGLE_GD:
             set_cloud_provider_enabled(SV_CLOUD_GDRIVE, !g_app.cfg.gdrive.enabled);
             sv_config_save(&g_app.cfg, nullptr);
             notify_agent_reload_async();
+            anim_sync_cloud_targets();
             break;
         case ACT_QUICK_GD:
             g_app.cfg.gdrive.force_api_mode = true;
@@ -3951,6 +5124,7 @@ static void execute_hit(const HitBox *hb) {
         }
         case ACT_TOGGLE_GD_ADV:
             g_app.gd_show_advanced = !g_app.gd_show_advanced;
+            anim_sync_cloud_targets();
             break;
         case ACT_AGENT_START_STOP:
             if (g_app.agent_status.connected) {
@@ -4081,9 +5255,23 @@ bool ui_app_create(HWND hwnd) {
 
     ui_renderer_apply_mica(hwnd, ui_app_is_dark());
     if (!ui_renderer_init(&g_app.ren, hwnd, scale)) return false;
+    apply_language_live(sv_i18n_from_code(g_app.cfg.language), false);
     g_app.has_app_icon = ui_load_app_icon_bitmap(&g_app.ren, &g_app.app_icon_bmp);
 
     sync_edits_from_state();
+    anim_init_from_state();
+    g_app.win_active = true;
+    g_app.anim.win_focus_t = 1.0f;
+    g_app.anim.win_focus_target = 1.0f;
+    if (anim_system_enabled()) {
+        g_app.anim.open_enter_t = 0.0f;
+        g_app.anim.open_enter_t0 = anim_now_s();
+        g_app.anim.open_enter_active = true;
+        anim_kick();
+    } else {
+        g_app.anim.open_enter_t = 1.0f;
+        g_app.anim.open_enter_active = false;
+    }
 
     // Non-blocking startup: load existing backups right away & scan games asynchronously!
     reload_backups_and_sync_state_ex(false);
@@ -4104,6 +5292,8 @@ void ui_app_destroy(void) {
     KillTimer(hwnd, TIMER_CARET_BLINK);
     KillTimer(hwnd, TIMER_PROG_HIDE);
     KillTimer(hwnd, TIMER_SCHED_POLL);
+    KillTimer(hwnd, TIMER_ANIM);
+    g_app.anim.timer_running = false;
     free_poster_cache();
     ui_bitmap_free(&g_app.app_icon_bmp);
     free(g_app.log_cache);
@@ -4154,7 +5344,10 @@ void ui_app_on_lbutton_down(float x, float y) {
 
 void ui_app_on_lbutton_up(float x, float y) {
     (void)x; (void)y;
-    g_app.mouse_down = false;
+    if (g_app.mouse_down) {
+        g_app.mouse_down = false;
+        InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    }
 }
 
 static void append_utf8_to_focused(const char *utf8) {
@@ -4366,11 +5559,19 @@ void ui_app_on_wheel(float delta) {
 }
 
 void ui_app_on_timer(UINT_PTR id) {
-    if (id == TIMER_AGENT_POLL) {
+    if (id == TIMER_ANIM) {
+        anim_tick();
+    } else if (id == TIMER_AGENT_POLL) {
         poll_agent_status_async();
     } else if (id == TIMER_TOAST_HIDE) {
-        g_app.toast_visible = false;
         KillTimer(g_app.hwnd, TIMER_TOAST_HIDE);
+        g_app.anim.toast_target = 0.0f;
+        if (!anim_system_enabled()) {
+            g_app.toast_visible = false;
+            g_app.anim.toast_t = 0.0f;
+        } else {
+            anim_kick();
+        }
         InvalidateRect(g_app.hwnd, nullptr, FALSE);
     } else if (id == TIMER_PROG_HIDE) {
         KillTimer(g_app.hwnd, TIMER_PROG_HIDE);
@@ -4408,27 +5609,48 @@ void ui_app_on_timer(UINT_PTR id) {
     }
 }
 
+void ui_app_on_activate(bool active) {
+    g_app.win_active = active;
+    float target = active ? 1.0f : 0.0f;
+    if (fabsf(target - g_app.anim.win_focus_target) > 0.001f) {
+        g_app.anim.win_focus_target = target;
+        if (!anim_system_enabled()) {
+            g_app.anim.win_focus_t = target;
+            if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+        } else {
+            anim_kick();
+        }
+    }
+}
+
+void ui_app_on_minimized(void) {
+    if (g_app.anim.timer_running && g_app.hwnd) {
+        KillTimer(g_app.hwnd, TIMER_ANIM);
+        g_app.anim.timer_running = false;
+    }
+}
+
+void ui_app_on_nc_hover(int ht) {
+    if (g_app.nc_hover_ht != ht) {
+        g_app.nc_hover_ht = ht;
+        if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    }
+}
+
 LRESULT ui_app_nchittest(HWND hwnd, LPARAM lParam) {
     POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
     ScreenToClient(hwnd, &pt);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    if (!IsZoomed(hwnd)) {
-        int bw = 6;
-        bool left = pt.x < bw, right = pt.x >= rc.right - bw;
-        bool top = pt.y < bw, bottom = pt.y >= rc.bottom - bw;
-        if (top && left) return HTTOPLEFT;
-        if (top && right) return HTTOPRIGHT;
-        if (bottom && left) return HTBOTTOMLEFT;
-        if (bottom && right) return HTBOTTOMRIGHT;
-        if (left) return HTLEFT;
-        if (right) return HTRIGHT;
-        if (top) return HTTOP;
-        if (bottom) return HTBOTTOM;
-    }
-
     float dx = (float)pt.x / g_app.ren.dpi_scale;
     float dy = (float)pt.y / g_app.ren.dpi_scale;
-    if (dy < 40.0f && dx < g_app.win_w - 224.0f) return HTCAPTION;
+    if (!IsZoomed(hwnd) && dy < 5.0f) return HTCLIENT; // let main.c / DefWindowProc handle top border resize
+    if (dy >= 0.0f && dy < 40.0f) {
+        float cap_w = 46.0f;
+        if (dx >= g_app.win_w - cap_w) return HTCLOSE;
+        if (dx >= g_app.win_w - cap_w * 2.0f) return HTMAXBUTTON;
+        if (dx >= g_app.win_w - cap_w * 3.0f) return HTMINBUTTON;
+        // Leave room for quick language selector pill right next to caption buttons
+        if (dx >= g_app.win_w - cap_w * 3.0f - 122.0f) return HTCLIENT;
+        return HTCAPTION;
+    }
     return HTCLIENT;
 }

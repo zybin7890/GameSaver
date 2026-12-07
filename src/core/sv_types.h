@@ -19,6 +19,13 @@ static_assert(sizeof(void *) == 8, "SaveVault requires 64-bit pointers");
 #include <windows.h>
 #endif
 
+#ifndef SV_APP_VERSION
+#define SV_APP_VERSION "1.1.0"
+#endif
+#ifndef SV_APP_VERSION_TAG
+#define SV_APP_VERSION_TAG "v" SV_APP_VERSION
+#endif
+
 #define SV_MAX_PATH 1024
 #define SV_MAX_NAME 256
 #define SV_MAX_ID   64
@@ -285,6 +292,8 @@ typedef struct SvConfig {
     int cloud_download_concurrency; // 1..32 (default 12)
     SvHashAlgo hash_algo;         // Checksum algorithm for new backups (default SHA-256)
     bool verify_on_restore;       // Verify checksum before restoring (default true)
+    int log_max_days;             // Log retention in days: 1..90 (default 7)
+    int log_max_total_mb;         // Max total log volume in MB: 1..100 (default 10)
     SvWebDavConfig webdav;
     SvOAuthCloudConfig onedrive;
     SvOAuthCloudConfig gdrive;

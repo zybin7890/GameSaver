@@ -1,6 +1,6 @@
-# Game Saver (C23 · WinUI 3 Mica)
+# Game Saver `v1.1.0` (C23 · WinUI 3 Mica)
 
-纯 **C23 (`-std=c23`)** 从零开发设计的 Windows 游戏存档备份、还原、迁移与云端同步工具，采用 **Windows 11 原生云母 (Mica) + Direct2D / DirectWrite / DirectComposition** 硬件加速 WinUI 3 风格界面，并配备超轻量后台自动运行守护进程（`gamesaver_agent.exe`，约 1.2 MB 内存占用）。
+纯 **C23 (`-std=c23`)** 从零开发设计的 Windows 游戏存档备份、还原、迁移与云端同步工具，采用 **Windows 11 原生云母 (Mica) + Direct2D / DirectWrite / DirectComposition** 硬件加速 WinUI 3 风格界面（内置按需 60fps 弹簧/缓动微交互动效，静止 0% CPU），并配备超轻量后台自动运行守护进程（`gamesaver_agent.exe`，约 1.2 MB 内存占用）。
 
 ## 开源协议与声明 (License & Notice)
 

@@ -4,6 +4,7 @@
 #include "sv_cloud.h"
 #include "sv_config.h"
 #include "sv_gamedb.h"
+#include "sv_i18n.h"
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_poster.h"
@@ -550,9 +551,24 @@ static DWORD WINAPI mock_dav_thread(LPVOID param) {
                     send(cli, res, (int)strlen(res), 0);
                 } else if (strcmp(method, "PUT") == 0 && hdr_end) {
                     int body_off = (int)(hdr_end + 4 - buf);
+                    char parent_dir[SV_MAX_PATH];
+                    sv_path_dirname(parent_dir, sizeof(parent_dir), disk_path);
+                    sv_ensure_dir(parent_dir);
                     sv_write_entire_file(disk_path, buf + body_off, (size_t)(total - body_off));
                     const char *res = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     send(cli, res, (int)strlen(res), 0);
+                } else if (strcmp(method, "HEAD") == 0) {
+                    char *fdata = nullptr;
+                    size_t flen = 0;
+                    if (sv_read_entire_file(disk_path, &fdata, &flen)) {
+                        char hdr[256];
+                        snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", flen);
+                        send(cli, hdr, (int)strlen(hdr), 0);
+                        free(fdata);
+                    } else {
+                        const char *res = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                    }
                 } else if (strcmp(method, "GET") == 0) {
                     char *fdata = nullptr;
                     size_t flen = 0;
@@ -576,31 +592,65 @@ static DWORD WINAPI mock_dav_thread(LPVOID param) {
                         send(cli, res, (int)strlen(res), 0);
                     }
                 } else if (strcmp(method, "PROPFIND") == 0) {
-                    if (!sv_dir_exists(disk_path)) {
+                    bool is_dir = sv_dir_exists(disk_path);
+                    bool is_file = !is_dir && sv_file_exists(disk_path);
+                    if (!is_dir && !is_file) {
                         const char *res = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         send(cli, res, (int)strlen(res), 0);
                     } else {
-                        char xml[8192] = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">";
-                        char pat[SV_MAX_PATH];
-                        sv_path_join(pat, sizeof(pat), disk_path, "*");
-                        wchar_t *wp = sv_utf8_to_wide(pat);
-                        WIN32_FIND_DATAW fd;
-                        HANDLE h = wp ? FindFirstFileW(wp, &fd) : INVALID_HANDLE_VALUE;
-                        free(wp);
-                        if (h != INVALID_HANDLE_VALUE) {
-                            do {
-                                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-                                char nm[SV_MAX_NAME];
-                                sv_wide_to_utf8_buf(fd.cFileName, nm, sizeof(nm));
-                                char item[512];
-                                snprintf(item, sizeof(item), "<D:response><D:href>%s/%s</D:href></D:response>", req_path, nm);
-                                strncat(xml, item, sizeof(xml) - strlen(xml) - 64);
-                            } while (FindNextFileW(h, &fd));
-                            FindClose(h);
+                        char norm_req[512];
+                        sv_strlcpy(norm_req, req_path, sizeof(norm_req));
+                        size_t nrl = strlen(norm_req);
+                        while (nrl > 1 && norm_req[nrl - 1] == '/') norm_req[--nrl] = '\0';
+                        char xml[16384] = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
+                        if (is_file) {
+                            char *tmpf = nullptr; size_t tmpl = 0;
+                            sv_read_entire_file(disk_path, &tmpf, &tmpl);
+                            free(tmpf);
+                            char item[1024];
+                            snprintf(item, sizeof(item),
+                                     "<D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>%zu</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                     norm_req, tmpl);
+                            strncat(xml, item, sizeof(xml) - strlen(xml) - 64);
+                        } else {
+                            char self_item[1024];
+                            snprintf(self_item, sizeof(self_item),
+                                     "<D:response><D:href>%s/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                     norm_req);
+                            strncat(xml, self_item, sizeof(xml) - strlen(xml) - 64);
+                            bool depth0 = (sv_strcasestr(buf, "Depth: 0") != nullptr);
+                            if (!depth0) {
+                                char pat[SV_MAX_PATH];
+                                sv_path_join(pat, sizeof(pat), disk_path, "*");
+                                wchar_t *wp = sv_utf8_to_wide(pat);
+                                WIN32_FIND_DATAW fd;
+                                HANDLE h = wp ? FindFirstFileW(wp, &fd) : INVALID_HANDLE_VALUE;
+                                free(wp);
+                                if (h != INVALID_HANDLE_VALUE) {
+                                    do {
+                                        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                                        char nm[SV_MAX_NAME];
+                                        sv_wide_to_utf8_buf(fd.cFileName, nm, sizeof(nm));
+                                        char item[1024];
+                                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                            snprintf(item, sizeof(item),
+                                                     "<D:response><D:href>%s/%s/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                                     norm_req, nm);
+                                        } else {
+                                            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                                            snprintf(item, sizeof(item),
+                                                     "<D:response><D:href>%s/%s</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>%llu</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+                                                     norm_req, nm, (unsigned long long)fsz);
+                                        }
+                                        strncat(xml, item, sizeof(xml) - strlen(xml) - 64);
+                                    } while (FindNextFileW(h, &fd));
+                                    FindClose(h);
+                                }
+                            }
                         }
                         strncat(xml, "</D:multistatus>", sizeof(xml) - strlen(xml) - 1);
                         char hdr[256];
-                        snprintf(hdr, sizeof(hdr), "HTTP/1.1 207 Multi-Status\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(xml));
+                        snprintf(hdr, sizeof(hdr), "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", strlen(xml));
                         send(cli, hdr, (int)strlen(hdr), 0);
                         send(cli, xml, (int)strlen(xml), 0);
                     }
@@ -1762,6 +1812,145 @@ static void test_backup_ex2_noise_and_cloud_auto_route(const char *root) {
     CHECK(!rcfg.gdrive.use_local_sync, "sv_cloud_auto_resolve_modes honors force_api_mode=true");
 }
 
+static void test_v110_rclone_logs_sha256_integrity_i18n(const char *root) {
+    printf("--- test_v110_rclone_logs_sha256_integrity_i18n ---\n");
+
+    // 1. sv_obscure_encode <-> sv_obscure_reveal roundtrip + rclone binary discovery
+    const char *secret = "P@ssw0rd!_GameSaver_rclone_2026";
+    char obs[256] = "", rev[256] = "";
+    CHECK(sv_obscure_encode(secret, obs, sizeof(obs)) && obs[0] != '\0', "sv_obscure_encode succeeds");
+    CHECK(strcmp(obs, secret) != 0, "Obscured password differs from plaintext");
+    CHECK(sv_obscure_reveal(obs, rev, sizeof(rev)) && strcmp(rev, secret) == 0, "sv_obscure_reveal recovers exact plaintext");
+    char rclone_path[SV_MAX_PATH] = "";
+    CHECK(sv_find_rclone_exe(rclone_path, sizeof(rclone_path)) && sv_file_exists(rclone_path),
+          "Official rclone.exe discovered on machine");
+
+    // 2. Log retention (age + total MB) under GAMESAVER_LOG_DIR
+    char log_dir[SV_MAX_PATH];
+    sv_path_join(log_dir, sizeof(log_dir), root, "TestLogRetention");
+    sv_ensure_dir(log_dir);
+    SetEnvironmentVariableA("GAMESAVER_LOG_DIR", log_dir);
+    char cur_dir[SV_MAX_PATH] = "";
+    sv_log_get_dir(cur_dir, sizeof(cur_dir));
+    CHECK(sv_strcasecmp(cur_dir, log_dir) == 0, "sv_log_get_dir honors GAMESAVER_LOG_DIR");
+
+    // Create an old log file (30 days old) and two 700KB recent archives -> max 7d & 1MB should prune both old & oldest recent
+    char old_log[SV_MAX_PATH], big1[SV_MAX_PATH], big2[SV_MAX_PATH];
+    sv_path_join(old_log, sizeof(old_log), log_dir, "gamesaver-2020-01-01_000000.log");
+    sv_path_join(big1, sizeof(big1), log_dir, "gamesaver-2026-12-06_010000.log");
+    sv_path_join(big2, sizeof(big2), log_dir, "gamesaver-2026-12-07_010000.log");
+    sv_write_entire_file(old_log, "OLD LOG LINE\r\n", 14);
+    wchar_t *wold = sv_utf8_to_wide(old_log);
+    if (wold) {
+        HANDLE ho = CreateFileW(wold, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (ho != INVALID_HANDLE_VALUE) {
+            FILETIME ft = { .dwLowDateTime = 0, .dwHighDateTime = 29000000 }; // ~year 1995
+            SetFileTime(ho, &ft, &ft, &ft);
+            CloseHandle(ho);
+        }
+        free(wold);
+    }
+    char *chunk = (char *)malloc(700 * 1024);
+    memset(chunk, 'A', 700 * 1024);
+    sv_write_entire_file(big1, chunk, 700 * 1024);
+    Sleep(40);
+    sv_write_entire_file(big2, chunk, 700 * 1024);
+    free(chunk);
+
+    sv_log_set_retention(7, 1);
+    sv_log_prune_now();
+    CHECK(!sv_file_exists(old_log), "Log retention prunes archived log older than max_days");
+    CHECK(!sv_file_exists(big1) && sv_file_exists(big2), "Log retention prunes oldest archive to stay within max_total_mb");
+    SetEnvironmentVariableA("GAMESAVER_LOG_DIR", nullptr);
+    sv_log_set_retention(7, 10);
+
+    // 3. True content SHA-256 save diffing (mtime-only touch & steam_autocloud.vdf skipped; 1-byte change triggers)
+    char save_dir[SV_MAX_PATH], bak_dir[SV_MAX_PATH], save_file[SV_MAX_PATH], vdf_file[SV_MAX_PATH];
+    sv_path_join(save_dir, sizeof(save_dir), root, "ShaSaveSrc");
+    sv_path_join(bak_dir, sizeof(bak_dir), root, "ShaBackups");
+    sv_ensure_dir(save_dir);
+    sv_ensure_dir(bak_dir);
+    sv_path_join(save_file, sizeof(save_file), save_dir, "slot0.sav");
+    sv_path_join(vdf_file, sizeof(vdf_file), save_dir, "steam_autocloud.vdf");
+    sv_write_entire_file(save_file, "HERO_HP=100", 11);
+    sv_write_entire_file(vdf_file, "vdf_v1", 6);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_strlcpy(cfg.backup_dir, bak_dir, sizeof(cfg.backup_dir));
+
+    SvDetectedGame dg = {0};
+    sv_strlcpy(dg.entry.id, "custom:sha_test", sizeof(dg.entry.id));
+    sv_strlcpy(dg.entry.title, "SHA Test Game", sizeof(dg.entry.title));
+    SvResolvedPath rp = {0};
+    sv_strlcpy(rp.resolved, save_dir, sizeof(rp.resolved));
+    sv_strlcpy(rp.template_str, save_dir, sizeof(rp.template_str));
+    rp.type = SV_PATH_DIR;
+    dg.paths = &rp;
+    dg.path_count = 1;
+
+    char v1[32] = "", v2[32] = "", v3[32] = "", err[256] = "";
+    bool created1 = false, created2 = false, created3 = false;
+    CHECK(sv_backup_game_ex2(&cfg, &dg, v1, sizeof(v1), nullptr, nullptr, 0, 1, &created1, true, err, sizeof(err)) == SV_OK && created1,
+          "Initial SHA-256 backup created");
+
+    // Touch mtime of slot0.sav AND modify steam_autocloud.vdf WITHOUT changing save bytes
+    Sleep(1100);
+    wchar_t *wsf = sv_utf8_to_wide(save_file);
+    if (wsf) {
+        HANDLE hs = CreateFileW(wsf, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hs != INVALID_HANDLE_VALUE) {
+            FILETIME now_ft;
+            GetSystemTimeAsFileTime(&now_ft);
+            SetFileTime(hs, nullptr, nullptr, &now_ft);
+            CloseHandle(hs);
+        }
+        free(wsf);
+    }
+    sv_write_entire_file(vdf_file, "vdf_v2_changed", 14);
+    CHECK(sv_backup_game_ex2(&cfg, &dg, v2, sizeof(v2), nullptr, nullptr, 0, 1, &created2, true, err, sizeof(err)) == SV_OK && !created2,
+          "mtime-only touch + steam_autocloud.vdf change skipped by true content SHA-256");
+
+    // Actual 1-byte save content change MUST create a new backup
+    sv_write_entire_file(save_file, "HERO_HP=101", 11);
+    CHECK(sv_backup_game_ex2(&cfg, &dg, v3, sizeof(v3), nullptr, nullptr, 0, 1, &created3, true, err, sizeof(err)) == SV_OK && created3,
+          "1-byte actual save content change triggers new backup");
+
+    // 4. Local cloud sync folder atomic staging + auto-replace 0-byte corrupt archive
+    char sync_root[SV_MAX_PATH], corrupt_dir[SV_MAX_PATH], corrupt_zip[SV_MAX_PATH];
+    sv_path_join(sync_root, sizeof(sync_root), root, "LocalCloudIntegrity");
+    sv_ensure_dir(sync_root);
+    cfg.gdrive.enabled = true;
+    cfg.gdrive.use_local_sync = true;
+    sv_strlcpy(cfg.gdrive.local_sync_dir, sync_root, sizeof(cfg.gdrive.local_sync_dir));
+    sv_strlcpy(cfg.gdrive.remote_folder, "GameSaver", sizeof(cfg.gdrive.remote_folder));
+    sv_path_join(corrupt_dir, sizeof(corrupt_dir), sync_root, "GameSaver\\custom_sha_test");
+    sv_ensure_dir(corrupt_dir);
+    char zname[64];
+    snprintf(zname, sizeof(zname), "%s.zip", v3);
+    sv_path_join(corrupt_zip, sizeof(corrupt_zip), corrupt_dir, zname);
+    sv_write_entire_file(corrupt_zip, "", 0); // 0-byte corrupt placeholder
+    int up = 0, down = 0;
+    CHECK(sv_cloud_sync_game(&cfg, SV_CLOUD_GDRIVE, SV_SYNC_INCREMENTAL, "custom:sha_test", &up, &down, err, sizeof(err)) == SV_OK && up >= 1,
+          "Local cloud atomic sync succeeds and replaces 0-byte corrupt archive");
+    char *zbuf = nullptr; size_t zlen = 0;
+    CHECK(sv_read_entire_file(corrupt_zip, &zbuf, &zlen) && zlen > 32,
+          "Replaced archive in local cloud sync folder is non-empty and valid");
+    free(zbuf);
+
+    // 5. 6-language i18n coverage check
+    bool all_lang_ok = true;
+    for (int l = 0; l < SV_LANG_COUNT; ++l) {
+        sv_i18n_set_lang((SvLang)l);
+        for (int s = 0; s < STR_COUNT; ++s) {
+            const char *txt = sv_tr((SvStrId)s);
+            if (!txt || !txt[0]) { all_lang_ok = false; break; }
+        }
+    }
+    sv_i18n_set_lang(SV_LANG_ZH_CN);
+    CHECK(all_lang_ok, "All 6 languages (zh-CN, en, ja, ko, es, ru) have non-empty strings for every SvStrId");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && strcmp(argv[1], "--dummy-game") == 0) {
@@ -1807,6 +1996,7 @@ int main(int argc, char **argv) {
     test_retention_pruning_local_and_cloud(root);
     test_pack_cache_zip_reuse(root);
     test_backup_ex2_noise_and_cloud_auto_route(root);
+    test_v110_rclone_logs_sha256_integrity_i18n(root);
 
     sv_remove_tree(root);
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);

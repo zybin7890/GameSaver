@@ -24,6 +24,8 @@ SvStatus sv_onedrive_test(SvOAuthCloudConfig *od, char *msg_buf, size_t msg_cap)
 
 // Google Drive (Browser OAuth2 PKCE or optional local desktop sync dir)
 bool sv_obscure_reveal(const char *obscured, char *out, size_t out_cap);
+bool sv_obscure_encode(const char *plain, char *out, size_t out_cap);
+bool sv_find_rclone_exe(char *out, size_t cap);
 void sv_cloud_cancel_oauth(void);
 bool sv_gdrive_import_oauth_json(const char *json_path, SvOAuthCloudConfig *gd, char *err_buf, size_t err_cap);
 SvStatus sv_gdrive_quick_connect(SvOAuthCloudConfig *gd, char *msg_buf, size_t msg_cap);

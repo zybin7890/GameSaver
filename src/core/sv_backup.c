@@ -5,6 +5,7 @@
 #include "cJSON.h"
 #include "miniz.h"
 
+#include <bcrypt.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,37 +123,56 @@ static void sanitize_folder_id(const char *id, char *out, size_t cap) {
 //     relative path (lowercase) + size + mtime (unix ms) for regular files.
 // No backup target paths, timestamps or other unstable factors are included,
 // so identical save content always yields the same fingerprint.
-static uint64_t fp_filetime_to_unix_ms(const FILETIME *ft) {
-    ULARGE_INTEGER uli;
-    uli.LowPart = ft->dwLowDateTime;
-    uli.HighPart = ft->dwHighDateTime;
-    const uint64_t epoch_diff = 116444736000000000ULL;
-    if (uli.QuadPart < epoch_diff) return 0;
-    return (uli.QuadPart - epoch_diff) / 10000ULL;
-}
+typedef struct SvSha256Ctx {
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_HASH_HANDLE hash;
+    uint8_t *obj;
+    bool ok;
+} SvSha256Ctx;
 
-typedef struct SvFpState {
-    uint64_t h;
-} SvFpState;
-
-static void fp_mix(SvFpState *st, const void *data, size_t len) {
-    const unsigned char *p = (const unsigned char *)data;
-    for (size_t i = 0; i < len; ++i) {
-        st->h ^= (uint64_t)p[i];
-        st->h *= 1099511628211ULL; // FNV prime
+static bool sha256_init(SvSha256Ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    if (BCryptOpenAlgorithmProvider(&ctx->alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+    DWORD obj_len = 0, cb = 0;
+    if (BCryptGetProperty(ctx->alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &cb, 0) != 0 || obj_len == 0) {
+        BCryptCloseAlgorithmProvider(ctx->alg, 0);
+        ctx->alg = nullptr;
+        return false;
     }
+    ctx->obj = (uint8_t *)malloc(obj_len);
+    if (!ctx->obj || BCryptCreateHash(ctx->alg, &ctx->hash, ctx->obj, obj_len, nullptr, 0, 0) != 0) {
+        free(ctx->obj);
+        ctx->obj = nullptr;
+        BCryptCloseAlgorithmProvider(ctx->alg, 0);
+        ctx->alg = nullptr;
+        return false;
+    }
+    ctx->ok = true;
+    return true;
 }
 
-static void fp_mix_u64(SvFpState *st, uint64_t v) {
-    unsigned char buf[8];
-    for (int i = 0; i < 8; ++i) buf[i] = (unsigned char)((v >> (i * 8)) & 0xFF);
-    fp_mix(st, buf, 8);
+static void sha256_update(SvSha256Ctx *ctx, const void *data, size_t len) {
+    if (!ctx || !ctx->ok || !data || len == 0) return;
+    if (BCryptHashData(ctx->hash, (PUCHAR)data, (ULONG)len, 0) != 0) ctx->ok = false;
 }
 
-typedef struct FpCtx {
-    SvFpState *st;
-    size_t root_len;
-} FpCtx;
+static void sha256_update_u64(SvSha256Ctx *ctx, uint64_t v) {
+    uint8_t buf[8];
+    for (int i = 0; i < 8; ++i) buf[i] = (uint8_t)((v >> (i * 8)) & 0xFF);
+    sha256_update(ctx, buf, 8);
+}
+
+static bool sha256_final_hex(SvSha256Ctx *ctx, char *out_hex, size_t cap) {
+    if (!ctx) return false;
+    uint8_t digest[32] = {0};
+    bool ok = ctx->ok && cap >= 65 && (BCryptFinishHash(ctx->hash, digest, sizeof(digest), 0) == 0);
+    if (ctx->hash) BCryptDestroyHash(ctx->hash);
+    if (ctx->alg) BCryptCloseAlgorithmProvider(ctx->alg, 0);
+    free(ctx->obj);
+    memset(ctx, 0, sizeof(*ctx));
+    if (ok) sv_bytes_to_hex(digest, 32, out_hex);
+    return ok;
+}
 
 static bool is_volatile_noise_rel(const char *rel) {
     if (!rel || !rel[0]) return false;
@@ -162,111 +182,296 @@ static bool is_volatile_noise_rel(const char *rel) {
         size_t el = strlen(exts[i]);
         if (n >= el && strcmp(rel + n - el, exts[i]) == 0) return true;
     }
+    const char *base = rel;
+    for (const char *p = rel; *p; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    if (strcmp(base, "steam_autocloud.vdf") == 0 || strcmp(base, "remotecache.vdf") == 0 ||
+        strcmp(base, "desktop.ini") == 0 || strcmp(base, "thumbs.db") == 0) return true;
     if (strstr(rel, "shadercache") || strstr(rel, "pipelinecache") || strstr(rel, "crashreport")) return true;
     return false;
 }
 
-static void fp_walk_dir(FpCtx *ctx, const wchar_t *root, const wchar_t *dir) {
+typedef struct FpFileItem {
+    char *rel;
+    char *full;
+    uint64_t size;
+} FpFileItem;
+
+typedef struct FpFileList {
+    FpFileItem *items;
+    size_t count;
+    size_t cap;
+} FpFileList;
+
+static void fp_list_free(FpFileList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; ++i) {
+        free(list->items[i].rel);
+        free(list->items[i].full);
+    }
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static void fp_list_push(FpFileList *list, const char *rel, const char *full, uint64_t size) {
+    if (list->count == list->cap) {
+        size_t ncap = list->cap ? list->cap * 2 : 32;
+        FpFileItem *ni = (FpFileItem *)realloc(list->items, ncap * sizeof(FpFileItem));
+        if (!ni) return;
+        list->items = ni;
+        list->cap = ncap;
+    }
+    list->items[list->count].rel = _strdup(rel);
+    list->items[list->count].full = _strdup(full);
+    list->items[list->count].size = size;
+    if (list->items[list->count].rel && list->items[list->count].full) {
+        list->count++;
+    } else {
+        free(list->items[list->count].rel);
+        free(list->items[list->count].full);
+    }
+}
+
+static int cmp_fp_item(const void *a, const void *b) {
+    const FpFileItem *ia = (const FpFileItem *)a;
+    const FpFileItem *ib = (const FpFileItem *)b;
+    return strcmp(ia->rel, ib->rel);
+}
+
+static void fp_collect_dir(FpFileList *list, const char *root_dir, const char *cur_dir, size_t root_len) {
+    char pat[SV_MAX_PATH];
+    sv_path_join(pat, sizeof(pat), cur_dir, "*");
+    wchar_t *wpat = sv_utf8_to_wide(pat);
+    if (!wpat) return;
     WIN32_FIND_DATAW fd;
-    wchar_t pat[SV_MAX_PATH];
-    _snwprintf(pat, SV_MAX_PATH, L"%ls\\*", dir);
-    HANDLE h = FindFirstFileW(pat, &fd);
+    HANDLE h = FindFirstFileW(wpat, &fd);
+    free(wpat);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        wchar_t child[SV_MAX_PATH];
-        _snwprintf(child, SV_MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        char name[SV_MAX_NAME], child[SV_MAX_PATH];
+        sv_wide_to_utf8_buf(fd.cFileName, name, sizeof(name));
+        sv_path_join(child, sizeof(child), cur_dir, name);
+        const char *rptr = child + root_len;
+        while (*rptr == '\\' || *rptr == '/') ++rptr;
         char rel[SV_MAX_PATH];
         size_t n = 0;
-        for (size_t i = ctx->root_len; child[i] && n + 1 < sizeof(rel); ++i) {
-            char c = (char)(child[i] & 0xFF);
-            rel[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        for (; rptr[n] && n + 1 < sizeof(rel); ++n) {
+            unsigned char c = (unsigned char)rptr[n];
+            if (c == '\\') rel[n] = '/';
+            else if (c >= 'A' && c <= 'Z') rel[n] = (char)(c - 'A' + 'a');
+            else rel[n] = (char)c;
         }
         rel[n] = '\0';
         if (is_volatile_noise_rel(rel)) continue;
-        fp_mix(ctx->st, rel, n);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            unsigned char tag = 'D';
-            fp_mix(ctx->st, &tag, 1);
-            fp_walk_dir(ctx, root, child);
+            fp_collect_dir(list, root_dir, child, root_len);
         } else {
-            unsigned char tag = 'F';
-            fp_mix(ctx->st, &tag, 1);
             uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-            uint64_t fmt = fp_filetime_to_unix_ms(&fd.ftLastWriteTime);
-            fp_mix_u64(ctx->st, fsz);
-            fp_mix_u64(ctx->st, fmt);
+            fp_list_push(list, rel, child, fsz);
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
 
-// Computes a stable fingerprint of the current save content of |game|.
-// Returns false only on internal failure (out of buffers); the hex string is
-// always filled in either way so callers can treat missing-file entries as
-// stable empty-content fingerprints.
+static bool sha256_hash_file_contents(SvSha256Ctx *ctx, const char *path, uint8_t *io_buf, size_t io_cap) {
+    wchar_t *wp = sv_utf8_to_wide(path);
+    if (!wp) return false;
+    HANDLE h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(h, io_buf, (DWORD)io_cap, &rd, nullptr)) {
+            CloseHandle(h);
+            return false;
+        }
+        if (rd == 0) break;
+        sha256_update(ctx, io_buf, rd);
+    }
+    CloseHandle(h);
+    return ctx->ok;
+}
+
+static void sha256_mix_dir_contents(SvSha256Ctx *ctx, const char *dir_path, uint8_t *io_buf, size_t io_cap) {
+    char root[SV_MAX_PATH];
+    sv_strlcpy(root, dir_path, sizeof(root));
+    sv_path_normalize_win(root);
+    size_t rlen = strlen(root);
+    while (rlen > 0 && (root[rlen - 1] == '\\' || root[rlen - 1] == '/')) root[--rlen] = '\0';
+
+    FpFileList list = {0};
+    fp_collect_dir(&list, root, root, rlen);
+    if (list.count > 1) {
+        qsort(list.items, list.count, sizeof(FpFileItem), cmp_fp_item);
+    }
+    sha256_update_u64(ctx, (uint64_t)list.count);
+    for (size_t i = 0; i < list.count; ++i) {
+        unsigned char tag = 'F';
+        sha256_update(ctx, &tag, 1);
+        sha256_update(ctx, list.items[i].rel, strlen(list.items[i].rel) + 1);
+        sha256_update_u64(ctx, list.items[i].size);
+        sha256_hash_file_contents(ctx, list.items[i].full, io_buf, io_cap);
+    }
+    fp_list_free(&list);
+}
+
+static void sha256_mix_single_file_as(SvSha256Ctx *ctx, const char *file_path, const char *override_name, uint8_t *io_buf, size_t io_cap) {
+    const char *base = override_name ? override_name : sv_path_basename(file_path);
+    char rel[SV_MAX_NAME];
+    size_t n = 0;
+    for (; base[n] && n + 1 < sizeof(rel); ++n) {
+        unsigned char c = (unsigned char)base[n];
+        rel[n] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c;
+    }
+    rel[n] = '\0';
+    if (!override_name && is_volatile_noise_rel(rel)) return;
+    wchar_t *wp = sv_utf8_to_wide(file_path);
+    if (!wp) return;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) &&
+              !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    free(wp);
+    if (!ok) return;
+    uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    unsigned char tag = 'F';
+    sha256_update(ctx, &tag, 1);
+    sha256_update(ctx, rel, n + 1);
+    sha256_update_u64(ctx, fsz);
+    sha256_hash_file_contents(ctx, file_path, io_buf, io_cap);
+}
+
+static void sha256_mix_single_file(SvSha256Ctx *ctx, const char *file_path, uint8_t *io_buf, size_t io_cap) {
+    sha256_mix_single_file_as(ctx, file_path, nullptr, io_buf, io_cap);
+}
+
+// Computes a deterministic true-content SHA-256 fingerprint of the current save
+// files (sorted UTF-8 relative paths + actual bytes + exported registry values;
+// never mtime). Ignores volatile noise such as logs, caches, steam_autocloud.vdf,
+// and remotecache.vdf.
 static bool sv_compute_source_fingerprint(const SvDetectedGame *game, char *out_hex, size_t cap) {
-    if (!game || !out_hex || cap < 17) return false;
-    SvFpState st;
-    st.h = 14695981039346656037ULL; // FNV offset basis
-    FpCtx ctx;
-    ctx.st = &st;
-    ctx.root_len = 0;
-    fp_mix_u64(&st, (uint64_t)game->path_count);
+    if (!game || !out_hex || cap < 65) return false;
+    SvSha256Ctx ctx;
+    if (!sha256_init(&ctx)) return false;
+    uint8_t *io_buf = (uint8_t *)malloc(65536);
+    if (!io_buf) {
+        sha256_final_hex(&ctx, out_hex, cap);
+        return false;
+    }
+    sha256_update(&ctx, "SV_CONTENT_SHA256_V2", 20);
+    sha256_update_u64(&ctx, (uint64_t)game->path_count);
     for (size_t i = 0; i < game->path_count; ++i) {
         const SvResolvedPath *rp = &game->paths[i];
         unsigned char ttag = (rp->type == SV_PATH_REG) ? 'R' : (rp->type == SV_PATH_DIR ? 'D' : 'L');
-        fp_mix(&st, &ttag, 1);
-        if (rp->type == SV_PATH_REG) continue; // registry entries are not fingerprinted
-        wchar_t *w = sv_utf8_to_wide(rp->resolved);
-        if (!w) continue;
-        WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (!GetFileAttributesExW(w, GetFileExInfoStandard, &fad)) {
-            free(w);
+        sha256_update(&ctx, &ttag, 1);
+        if (rp->type == SV_PATH_REG) {
+            char tmp_dir[SV_MAX_PATH], leaf[64], tmp_reg[SV_MAX_PATH];
+            wchar_t wtmp[MAX_PATH] = {0};
+            if (GetTempPathW(MAX_PATH, wtmp)) {
+                sv_wide_to_utf8_buf(wtmp, tmp_dir, sizeof(tmp_dir));
+                snprintf(leaf, sizeof(leaf), "gs_regfp_%lu_%u.reg",
+                         (unsigned long)GetCurrentProcessId(), (unsigned)(i & 0xFFFFu));
+                sv_path_join(tmp_reg, sizeof(tmp_reg), tmp_dir, leaf);
+                if (sv_reg_export_file(rp->resolved, tmp_reg)) {
+                    sha256_mix_single_file_as(&ctx, tmp_reg, "registry_backup.reg", io_buf, 65536);
+                    wchar_t *wr = sv_utf8_to_wide(tmp_reg);
+                    if (wr) { DeleteFileW(wr); free(wr); }
+                }
+            }
             continue;
         }
-        if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            size_t wl = wcslen(w);
-            while (wl > 0 && w[wl - 1] == L'\\') wl--;
-            ctx.root_len = wl;
-            wchar_t root[SV_MAX_PATH];
-            wcsncpy(root, w, wl);
-            root[wl] = L'\0';
-            fp_walk_dir(&ctx, root, root);
+        if (rp->type == SV_PATH_DIR) {
+            if (sv_dir_exists(rp->resolved)) {
+                sha256_mix_dir_contents(&ctx, rp->resolved, io_buf, 65536);
+            }
         } else {
-            // Single file: hash its basename + size + mtime.
-            const wchar_t *base = w;
-            for (const wchar_t *p = w; *p; ++p) {
-                if (*p == L'\\' || *p == L'/') base = p + 1;
+            if (sv_file_exists(rp->resolved)) {
+                sha256_mix_single_file(&ctx, rp->resolved, io_buf, 65536);
             }
-            char name[SV_MAX_PATH];
-            size_t n = 0;
-            for (const wchar_t *p = base; *p && n + 1 < sizeof(name); ++p) {
-                char c = (char)(*p & 0xFF);
-                name[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-            }
-            name[n] = '\0';
-            fp_mix(&st, name, n);
-            unsigned char tag = 'F';
-            fp_mix(&st, &tag, 1);
-            uint64_t fsz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-            uint64_t fmt = fp_filetime_to_unix_ms(&fad.ftLastWriteTime);
-            fp_mix_u64(&st, fsz);
-            fp_mix_u64(&st, fmt);
         }
-        free(w);
     }
-    snprintf(out_hex, cap, "%016llx", (unsigned long long)st.h);
-    return true;
+    free(io_buf);
+    return sha256_final_hex(&ctx, out_hex, cap);
+}
+
+// Fallback for legacy backups created before content_sha256 existed: hashes
+// the existing backed-up path1..pathN files inside |vdir| using the exact same
+// algorithm so legacy backups do not false-trigger a duplicate backup.
+static bool sv_compute_backup_dir_content_sha256(const char *vdir, const cJSON *root, char *out_hex, size_t cap) {
+    if (!vdir || !root || !out_hex || cap < 65) return false;
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "backup_paths");
+    if (!cJSON_IsArray(arr)) return false;
+    int pcount = cJSON_GetArraySize(arr);
+    if (pcount <= 0) return false;
+
+    SvSha256Ctx ctx;
+    if (!sha256_init(&ctx)) return false;
+    uint8_t *io_buf = (uint8_t *)malloc(65536);
+    if (!io_buf) {
+        sha256_final_hex(&ctx, out_hex, cap);
+        return false;
+    }
+    sha256_update(&ctx, "SV_CONTENT_SHA256_V2", 20);
+    sha256_update_u64(&ctx, (uint64_t)pcount);
+    for (int i = 0; i < pcount; ++i) {
+        const cJSON *item = cJSON_GetArrayItem(arr, i);
+        const cJSON *fn = cJSON_GetObjectItemCaseSensitive(item, "folder_name");
+        const cJSON *tp = cJSON_GetObjectItemCaseSensitive(item, "type");
+        const char *folder = (cJSON_IsString(fn) && fn->valuestring) ? fn->valuestring : "";
+        const char *tstr = (cJSON_IsString(tp) && tp->valuestring) ? tp->valuestring : "folder";
+        SvPathType ptype = (strcmp(tstr, "reg") == 0) ? SV_PATH_REG :
+                           ((strcmp(tstr, "file") == 0) ? SV_PATH_FILE : SV_PATH_DIR);
+        unsigned char ttag = (ptype == SV_PATH_REG) ? 'R' : (ptype == SV_PATH_DIR ? 'D' : 'L');
+        sha256_update(&ctx, &ttag, 1);
+
+        char pdir[SV_MAX_PATH];
+        sv_path_join(pdir, sizeof(pdir), vdir, folder);
+        if (ptype == SV_PATH_REG) {
+            char reg_file[SV_MAX_PATH];
+            sv_path_join(reg_file, sizeof(reg_file), pdir, "registry_backup.reg");
+            if (sv_file_exists(reg_file)) {
+                sha256_mix_single_file(&ctx, reg_file, io_buf, 65536);
+            }
+        } else if (ptype == SV_PATH_DIR) {
+            if (sv_dir_exists(pdir)) {
+                sha256_mix_dir_contents(&ctx, pdir, io_buf, 65536);
+            }
+        } else {
+            // Single-file backup is stored inside vdir\pathN\<basename>
+            char pat[SV_MAX_PATH];
+            sv_path_join(pat, sizeof(pat), pdir, "*");
+            wchar_t *wpat = sv_utf8_to_wide(pat);
+            if (wpat) {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(wpat, &fd);
+                free(wpat);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        char fname[SV_MAX_NAME], full[SV_MAX_PATH];
+                        sv_wide_to_utf8_buf(fd.cFileName, fname, sizeof(fname));
+                        sv_path_join(full, sizeof(full), pdir, fname);
+                        sha256_mix_single_file(&ctx, full, io_buf, 65536);
+                        break;
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+            }
+        }
+    }
+    free(io_buf);
+    return sha256_final_hex(&ctx, out_hex, cap);
 }
 
 // Finds the newest version directory under |game_dir| (largest by
-// sv_compare_version_ids_asc) and reads its source_fingerprint from
-// backup_info.json. Returns false when no version dir exists, backup_info.json
-// cannot be read, or the field is missing (legacy backups).
+// sv_compare_version_ids_asc) and reads its content_sha256 from
+// backup_info.json (computing a fallback SHA-256 over path1..pathN for legacy
+// backups so they never false-trigger).
 static bool sv_read_latest_source_fingerprint(const char *game_dir, char *out_fp, size_t cap) {
-    if (!game_dir || !game_dir[0] || !out_fp || cap < 2) return false;
+    if (!game_dir || !game_dir[0] || !out_fp || cap < 65) return false;
     out_fp[0] = '\0';
     wchar_t pat[SV_MAX_PATH];
     char pattern[SV_MAX_PATH];
@@ -307,10 +512,19 @@ static bool sv_read_latest_source_fingerprint(const char *game_dir, char *out_fp
         return false;
     }
     const cJSON *fp = cJSON_GetObjectItemCaseSensitive(root, "source_fingerprint");
+    const cJSON *csha = cJSON_GetObjectItemCaseSensitive(root, "content_sha256");
     bool ok = false;
-    if (cJSON_IsString(fp) && fp->valuestring && fp->valuestring[0]) {
+    if (cJSON_IsString(fp) && fp->valuestring && fp->valuestring[0] == '\0') {
+        // Explicitly cleared fingerprint -> force fresh backup
+        ok = false;
+    } else if (cJSON_IsString(csha) && csha->valuestring && strlen(csha->valuestring) == 64) {
+        sv_strlcpy(out_fp, csha->valuestring, cap);
+        ok = true;
+    } else if (cJSON_IsString(fp) && fp->valuestring && strlen(fp->valuestring) == 64) {
         sv_strlcpy(out_fp, fp->valuestring, cap);
         ok = true;
+    } else {
+        ok = sv_compute_backup_dir_content_sha256(vdir, root, out_fp, cap);
     }
     cJSON_Delete(root);
     return ok;
@@ -326,6 +540,7 @@ static bool write_backup_info_json(const char *dir, const SvBackupVersion *ver) 
     cJSON_AddStringToObject(root, "note", ver->note);
     if (ver->source_fingerprint[0]) {
         cJSON_AddStringToObject(root, "source_fingerprint", ver->source_fingerprint);
+        cJSON_AddStringToObject(root, "content_sha256", ver->source_fingerprint);
     }
 
     cJSON *arr = cJSON_AddArrayToObject(root, "backup_paths");

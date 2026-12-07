@@ -122,6 +122,141 @@ bool sv_obscure_reveal(const char *obscured, char *out, size_t out_cap) {
     return ok;
 }
 
+bool sv_obscure_encode(const char *plain, char *out, size_t out_cap) {
+    if (!plain || !out || out_cap == 0) return false;
+    out[0] = '\0';
+    size_t plen = strlen(plain);
+    uint8_t *buf = (uint8_t *)malloc(16 + plen);
+    if (!buf) return false;
+    if (!sv_random_bytes(buf, 16)) {
+        free(buf);
+        return false;
+    }
+
+    static const uint8_t key[32] = {
+        0x9c, 0x93, 0x5b, 0x48, 0x73, 0x0a, 0x55, 0x4d,
+        0x6b, 0xfd, 0x7c, 0x63, 0xc8, 0x86, 0xa9, 0x2b,
+        0xd3, 0x90, 0x19, 0x8e, 0xb8, 0x12, 0x8a, 0xfb,
+        0xf4, 0xde, 0x16, 0x2b, 0x8b, 0x95, 0xf6, 0x38
+    };
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE hkey = nullptr;
+    uint8_t *kobj = nullptr;
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0) {
+        DWORD obj_len = 0, res_len = 0;
+        if (BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB,
+                              sizeof(BCRYPT_CHAIN_MODE_ECB), 0) == 0 &&
+            BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &res_len, 0) == 0 &&
+            obj_len > 0) {
+            kobj = (uint8_t *)malloc(obj_len);
+            if (kobj && BCryptGenerateSymmetricKey(alg, &hkey, kobj, obj_len, (PUCHAR)key, sizeof(key), 0) == 0) {
+                uint8_t ctr[16];
+                memcpy(ctr, buf, 16);
+                ok = true;
+                for (size_t off = 0; off < plen; off += 16) {
+                    uint8_t block[16] = {0};
+                    ULONG cb = 0;
+                    if (BCryptEncrypt(hkey, ctr, 16, nullptr, nullptr, 0, block, 16, &cb, 0) != 0 || cb != 16) {
+                        ok = false;
+                        break;
+                    }
+                    size_t chunk = (plen - off) < 16 ? (plen - off) : 16;
+                    for (size_t i = 0; i < chunk; ++i) {
+                        buf[16 + off + i] = (uint8_t)((uint8_t)plain[off + i] ^ block[i]);
+                    }
+                    SecureZeroMemory(block, sizeof(block));
+                    for (int b = 15; b >= 0; --b) {
+                        if (++ctr[b] != 0) break;
+                    }
+                }
+                SecureZeroMemory(ctr, sizeof(ctr));
+                BCryptDestroyKey(hkey);
+            }
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    if (kobj) {
+        SecureZeroMemory(kobj, 64);
+        free(kobj);
+    }
+    if (ok) {
+        char *b64 = sv_base64_encode(buf, 16 + plen, true);
+        if (b64) {
+            size_t bl = strlen(b64);
+            while (bl > 0 && b64[bl - 1] == '=') b64[--bl] = '\0';
+            if (bl < out_cap) {
+                memcpy(out, b64, bl + 1);
+            } else {
+                ok = false;
+            }
+            SecureZeroMemory(b64, bl);
+            free(b64);
+        } else {
+            ok = false;
+        }
+    }
+    SecureZeroMemory(buf, 16 + plen);
+    free(buf);
+    return ok;
+}
+
+bool sv_find_rclone_exe(char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    // 1. Explicit env override
+    wchar_t env_rc[SV_MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableW(L"GAMESAVER_RCLONE_EXE", env_rc, SV_MAX_PATH);
+    if (n > 0 && n < SV_MAX_PATH) {
+        char p[SV_MAX_PATH];
+        sv_wide_to_utf8_buf(env_rc, p, sizeof(p));
+        if (sv_file_exists(p)) {
+            if (out) sv_strlcpy(out, p, cap);
+            return true;
+        }
+    }
+    // 2. Next to executable
+    char exe_dir[SV_MAX_PATH], cand[SV_MAX_PATH];
+    sv_get_exe_dir(exe_dir, sizeof(exe_dir));
+    sv_path_join(cand, sizeof(cand), exe_dir, "rclone.exe");
+    if (sv_file_exists(cand)) {
+        if (out) sv_strlcpy(out, cand, cap);
+        return true;
+    }
+    // 3. ~/GameSaver/bin/rclone.exe
+    wchar_t prof[SV_MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"USERPROFILE", prof, SV_MAX_PATH) > 0) {
+        char pu8[SV_MAX_PATH];
+        sv_wide_to_utf8_buf(prof, pu8, sizeof(pu8));
+        sv_path_join(cand, sizeof(cand), pu8, "GameSaver\\bin\\rclone.exe");
+        if (sv_file_exists(cand)) {
+            if (out) sv_strlcpy(out, cand, cap);
+            return true;
+        }
+    }
+    // 4. WinGet Links
+    wchar_t local_app[SV_MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, SV_MAX_PATH) > 0) {
+        char lu8[SV_MAX_PATH];
+        sv_wide_to_utf8_buf(local_app, lu8, sizeof(lu8));
+        sv_path_join(cand, sizeof(cand), lu8, "Microsoft\\WinGet\\Links\\rclone.exe");
+        if (sv_file_exists(cand)) {
+            if (out) sv_strlcpy(out, cand, cap);
+            return true;
+        }
+    }
+    // 5. System PATH
+    wchar_t found[SV_MAX_PATH] = {0};
+    if (SearchPathW(nullptr, L"rclone.exe", nullptr, SV_MAX_PATH, found, nullptr) > 0) {
+        char fu8[SV_MAX_PATH];
+        sv_wide_to_utf8_buf(found, fu8, sizeof(fu8));
+        if (out) sv_strlcpy(out, fu8, cap);
+        return true;
+    }
+    return false;
+}
+
 // ======================================================================
 // Local OneDrive / Google Drive Desktop Auto-Detection & Sync Helpers
 // ======================================================================
@@ -421,30 +556,124 @@ static SvStatus local_cloud_list_files(const SvOAuthCloudConfig *cfg, const char
     if (h == INVALID_HANDLE_VALUE) return SV_OK;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        // Skip 0-byte corrupt/placeholder files so sync re-uploads and atomically replaces them
+        if (fd.nFileSizeHigh == 0 && fd.nFileSizeLow == 0) continue;
         char name[SV_MAX_NAME];
         sv_wide_to_utf8_buf(fd.cFileName, name, sizeof(name));
+        if (!name[0] || name[0] == '.') continue;
         if (has_archive_ext(name)) sv_strlist_push_unique_ci(out_names, name);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     return SV_OK;
 }
 
+static bool get_file_size_u64(const char *path, uint64_t *out_sz) {
+    if (!path || !out_sz) return false;
+    wchar_t *wp = sv_utf8_to_wide(path);
+    if (!wp) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) &&
+              !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    free(wp);
+    if (!ok) return false;
+    *out_sz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    return true;
+}
+
 static SvStatus local_cloud_upload_file(const SvOAuthCloudConfig *cfg, const char *rel_path, const char *local_file, char *err_buf, size_t err_cap) {
-    char root[SV_MAX_PATH], dst[SV_MAX_PATH];
+    static volatile LONG s_stage_seq = 0;
+    char root[SV_MAX_PATH], dst[SV_MAX_PATH], parent[SV_MAX_PATH];
     local_cloud_root(cfg, root, sizeof(root));
     sv_path_join(dst, sizeof(dst), root, rel_path);
-    char parent[SV_MAX_PATH];
     sv_path_dirname(parent, sizeof(parent), dst);
-    wchar_t *ws = sv_utf8_to_wide(local_file), *wd = sv_utf8_to_wide(dst);
-    bool copied = ws && wd && sv_ensure_dir(parent) && CopyFileW(ws, wd, TRUE);
-    DWORD reason = GetLastError();
-    free(ws);
-    free(wd);
-    if (!copied) {
-        if (reason == ERROR_FILE_EXISTS || reason == ERROR_ALREADY_EXISTS) return SV_ERR_CONFLICT;
-        if (err_buf) sv_strlcpy(err_buf, "复制到本机云盘同步目录失败", err_cap);
+    if (!sv_ensure_dir(parent)) {
+        if (err_buf) sv_strlcpy(err_buf, "无法创建本机云盘同步目录", err_cap);
         return SV_ERR_IO;
     }
+
+    uint64_t src_sz = 0;
+    if (!get_file_size_u64(local_file, &src_sz) || src_sz == 0) {
+        if (err_buf) sv_strlcpy(err_buf, "本地备份归档无效或为空", err_cap);
+        return SV_ERR_IO;
+    }
+
+    // If destination already exists with matching non-zero size, treat as already uploaded.
+    // If 0-byte or size-mismatched (incomplete previous write), overwrite via atomic staging.
+    uint64_t dst_sz = 0;
+    if (get_file_size_u64(dst, &dst_sz) && dst_sz == src_sz) {
+        return SV_ERR_CONFLICT;
+    }
+
+    char src_sha[65] = "";
+    if (!sv_sha256_file_hex(local_file, src_sha)) {
+        if (err_buf) sv_strlcpy(err_buf, "计算本地归档 SHA-256 失败", err_cap);
+        return SV_ERR_IO;
+    }
+
+    char tmp_name[96], tmp_path[SV_MAX_PATH];
+    snprintf(tmp_name, sizeof(tmp_name), ".uploading_%lu_%ld.tmp",
+             GetCurrentProcessId(), InterlockedIncrement(&s_stage_seq));
+    sv_path_join(tmp_path, sizeof(tmp_path), parent, tmp_name);
+
+    wchar_t *ws = sv_utf8_to_wide(local_file);
+    wchar_t *wt = sv_utf8_to_wide(tmp_path);
+    wchar_t *wd = sv_utf8_to_wide(dst);
+    if (!ws || !wt || !wd) {
+        free(ws); free(wt); free(wd);
+        return SV_ERR_IO;
+    }
+
+    HANDLE hs = CreateFileW(ws, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    HANDLE ht = CreateFileW(wt, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    bool write_ok = false;
+    if (hs != INVALID_HANDLE_VALUE && ht != INVALID_HANDLE_VALUE) {
+        uint8_t *buf = (uint8_t *)malloc(262144);
+        if (buf) {
+            write_ok = true;
+            for (;;) {
+                DWORD rd = 0;
+                if (!ReadFile(hs, buf, 262144, &rd, nullptr)) { write_ok = false; break; }
+                if (rd == 0) break;
+                DWORD wr = 0;
+                if (!WriteFile(ht, buf, rd, &wr, nullptr) || wr != rd) { write_ok = false; break; }
+            }
+            free(buf);
+        }
+        if (write_ok && !FlushFileBuffers(ht)) write_ok = false;
+    }
+    if (hs != INVALID_HANDLE_VALUE) CloseHandle(hs);
+    if (ht != INVALID_HANDLE_VALUE) CloseHandle(ht);
+
+    if (!write_ok) {
+        DeleteFileW(wt);
+        free(ws); free(wt); free(wd);
+        if (err_buf) sv_strlcpy(err_buf, "写入本机云盘暂存文件失败", err_cap);
+        return SV_ERR_IO;
+    }
+
+    // Verify staged file size and SHA-256 match source before publishing
+    uint64_t tmp_sz = 0;
+    char tmp_sha[65] = "";
+    if (!get_file_size_u64(tmp_path, &tmp_sz) || tmp_sz != src_sz ||
+        !sv_sha256_file_hex(tmp_path, tmp_sha) || sv_strcasecmp(tmp_sha, src_sha) != 0) {
+        DeleteFileW(wt);
+        free(ws); free(wt); free(wd);
+        if (err_buf) sv_strlcpy(err_buf, "本机云盘写入完整性校验失败 (SHA-256 不一致)", err_cap);
+        return SV_ERR_IO;
+    }
+
+    // Clear hidden attribute before atomic publish into sync folder
+    SetFileAttributesW(wt, FILE_ATTRIBUTE_NORMAL);
+    BOOL moved = MoveFileExW(wt, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!moved) {
+        DeleteFileW(wt);
+        free(ws); free(wt); free(wd);
+        if (err_buf) sv_strlcpy(err_buf, "原子发布到本机云盘同步目录失败", err_cap);
+        return SV_ERR_IO;
+    }
+    free(ws); free(wt); free(wd);
     return SV_OK;
 }
 
@@ -850,8 +1079,258 @@ static bool oauth_refresh_impl(const char *token_endpoint, SvOAuthCloudConfig *c
 }
 
 // ======================================================================
-// WebDAV implementation
+// WebDAV implementation (rclone.exe powered, with WinHTTP fallback)
 // ======================================================================
+static wchar_t *build_rclone_env_block(const SvWebDavConfig *wd) {
+    char obs_pass[512] = "";
+    if (wd->password[0]) {
+        if (!sv_obscure_encode(wd->password, obs_pass, sizeof(obs_pass))) return nullptr;
+    }
+
+    // Inherit current environment + append RCLONE_CONFIG_GSDAV_* (only in child block!)
+    LPWCH cur_env = GetEnvironmentStringsW();
+    size_t cur_len = 0;
+    if (cur_env) {
+        const wchar_t *p = cur_env;
+        while (*p) {
+            size_t l = wcslen(p) + 1;
+            cur_len += l;
+            p += l;
+        }
+    }
+
+    char extra_kv[5][1024];
+    int extra_n = 0;
+    snprintf(extra_kv[extra_n++], sizeof(extra_kv[0]), "RCLONE_CONFIG_GSDAV_TYPE=webdav");
+    snprintf(extra_kv[extra_n++], sizeof(extra_kv[0]), "RCLONE_CONFIG_GSDAV_URL=%s", wd->url);
+    snprintf(extra_kv[extra_n++], sizeof(extra_kv[0]), "RCLONE_CONFIG_GSDAV_VENDOR=other");
+    if (wd->username[0]) {
+        snprintf(extra_kv[extra_n++], sizeof(extra_kv[0]), "RCLONE_CONFIG_GSDAV_USER=%s", wd->username);
+    }
+    if (obs_pass[0]) {
+        snprintf(extra_kv[extra_n++], sizeof(extra_kv[0]), "RCLONE_CONFIG_GSDAV_PASS=%s", obs_pass);
+    }
+    SecureZeroMemory(obs_pass, sizeof(obs_pass));
+
+    size_t extra_wlen = 0;
+    wchar_t *wkv[5] = {nullptr};
+    for (int i = 0; i < extra_n; ++i) {
+        wkv[i] = sv_utf8_to_wide(extra_kv[i]);
+        SecureZeroMemory(extra_kv[i], sizeof(extra_kv[i]));
+        if (wkv[i]) extra_wlen += wcslen(wkv[i]) + 1;
+    }
+
+    wchar_t *block = (wchar_t *)calloc(cur_len + extra_wlen + 2, sizeof(wchar_t));
+    if (block) {
+        size_t pos = 0;
+        if (cur_env && cur_len > 0) {
+            // Skip any pre-existing RCLONE_CONFIG_GSDAV_* from parent
+            const wchar_t *p = cur_env;
+            while (*p) {
+                size_t l = wcslen(p) + 1;
+                if (_wcsnicmp(p, L"RCLONE_CONFIG_GSDAV_", 20) != 0) {
+                    memcpy(block + pos, p, l * sizeof(wchar_t));
+                    pos += l;
+                }
+                p += l;
+            }
+        }
+        for (int i = 0; i < extra_n; ++i) {
+            if (!wkv[i]) continue;
+            size_t l = wcslen(wkv[i]) + 1;
+            memcpy(block + pos, wkv[i], l * sizeof(wchar_t));
+            pos += l;
+        }
+        block[pos] = L'\0';
+    }
+
+    for (int i = 0; i < extra_n; ++i) {
+        if (wkv[i]) {
+            SecureZeroMemory(wkv[i], wcslen(wkv[i]) * sizeof(wchar_t));
+            free(wkv[i]);
+        }
+    }
+    if (cur_env) FreeEnvironmentStringsW(cur_env);
+    return block;
+}
+
+static bool rclone_webdav_run(const SvWebDavConfig *wd, const char *args_utf8,
+                              DWORD *out_exit, char **out_stdout, char *err_buf, size_t err_cap) {
+    if (out_exit) *out_exit = (DWORD)-1;
+    if (out_stdout) *out_stdout = nullptr;
+    char rclone_exe[SV_MAX_PATH];
+    if (!sv_find_rclone_exe(rclone_exe, sizeof(rclone_exe))) return false;
+
+    wchar_t *env_block = build_rclone_env_block(wd);
+    if (!env_block) return false;
+
+    char cmd_u8[2400];
+    snprintf(cmd_u8, sizeof(cmd_u8), "\"%s\" --config NUL --retries 2 --low-level-retries 3 --contimeout 15s --timeout 60s %s",
+             rclone_exe, args_utf8);
+    wchar_t *wcmd = sv_utf8_to_wide(cmd_u8);
+    if (!wcmd) {
+        free(env_block);
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa), .bInheritHandle = TRUE };
+    HANDLE hOutRd = nullptr, hOutWr = nullptr, hErrRd = nullptr, hErrWr = nullptr;
+    if (!CreatePipe(&hOutRd, &hOutWr, &sa, 0) || !CreatePipe(&hErrRd, &hErrWr, &sa, 0)) {
+        if (hOutRd) CloseHandle(hOutRd);
+        if (hOutWr) CloseHandle(hOutWr);
+        if (hErrRd) CloseHandle(hErrRd);
+        if (hErrWr) CloseHandle(hErrWr);
+        free(wcmd);
+        free(env_block);
+        return false;
+    }
+    SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(hErrRd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = {
+        .cb = sizeof(si),
+        .dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+        .wShowWindow = SW_HIDE,
+        .hStdOutput = hOutWr,
+        .hStdError = hErrWr,
+    };
+    PROCESS_INFORMATION pi = {0};
+    BOOL ok = CreateProcessW(nullptr, wcmd, nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             env_block, nullptr, &si, &pi);
+    CloseHandle(hOutWr);
+    CloseHandle(hErrWr);
+    free(wcmd);
+    // Zero out environment block containing obscured password
+    if (env_block) {
+        wchar_t *p = env_block;
+        while (*p) {
+            size_t l = wcslen(p) + 1;
+            SecureZeroMemory(p, l * sizeof(wchar_t));
+            p += l;
+        }
+        free(env_block);
+    }
+    if (!ok) {
+        CloseHandle(hOutRd);
+        CloseHandle(hErrRd);
+        return false;
+    }
+
+    // Drain stdout and stderr concurrently using PeekNamedPipe polling
+    size_t ocap = 4096, olen = 0, ecap = 2048, elen = 0;
+    char *obuf = (char *)malloc(ocap);
+    char *ebuf = (char *)malloc(ecap);
+    if (obuf) obuf[0] = '\0';
+    if (ebuf) ebuf[0] = '\0';
+
+    ULONGLONG start = GetTickCount64();
+    bool timed_out = false;
+    for (;;) {
+        DWORD avail = 0;
+        bool did_io = false;
+        if (PeekNamedPipe(hOutRd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (obuf) {
+                if (olen + avail + 1 > ocap) {
+                    size_t nc = (ocap * 2 > olen + avail + 1) ? ocap * 2 : (olen + avail + 1);
+                    char *nb = (char *)realloc(obuf, nc);
+                    if (nb) { obuf = nb; ocap = nc; }
+                }
+                DWORD rd = 0;
+                DWORD to_rd = (olen + avail < ocap) ? avail : (DWORD)(ocap - olen - 1);
+                if (to_rd > 0 && ReadFile(hOutRd, obuf + olen, to_rd, &rd, nullptr) && rd > 0) {
+                    olen += rd;
+                    obuf[olen] = '\0';
+                    did_io = true;
+                }
+            }
+        }
+        if (PeekNamedPipe(hErrRd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (ebuf) {
+                if (elen + avail + 1 > ecap) {
+                    size_t nc = (ecap * 2 > elen + avail + 1) ? ecap * 2 : (elen + avail + 1);
+                    char *nb = (char *)realloc(ebuf, nc);
+                    if (nb) { ebuf = nb; ecap = nc; }
+                }
+                DWORD rd = 0;
+                DWORD to_rd = (elen + avail < ecap) ? avail : (DWORD)(ecap - elen - 1);
+                if (to_rd > 0 && ReadFile(hErrRd, ebuf + elen, to_rd, &rd, nullptr) && rd > 0) {
+                    elen += rd;
+                    ebuf[elen] = '\0';
+                    did_io = true;
+                }
+            }
+        }
+        DWORD wr = WaitForSingleObject(pi.hProcess, did_io ? 0 : 25);
+        if (wr == WAIT_OBJECT_0) {
+            // Final drain
+            for (int k = 0; k < 2; ++k) {
+                HANDLE hr = (k == 0) ? hOutRd : hErrRd;
+                char **pbuf = (k == 0) ? &obuf : &ebuf;
+                size_t *plen = (k == 0) ? &olen : &elen;
+                size_t *pcap = (k == 0) ? &ocap : &ecap;
+                for (;;) {
+                    DWORD av = 0;
+                    if (!PeekNamedPipe(hr, nullptr, 0, nullptr, &av, nullptr) || av == 0) break;
+                    if (*pbuf) {
+                        if (*plen + av + 1 > *pcap) {
+                            char *nb = (char *)realloc(*pbuf, *plen + av + 1);
+                            if (!nb) break;
+                            *pbuf = nb; *pcap = *plen + av + 1;
+                        }
+                        DWORD rd = 0;
+                        if (!ReadFile(hr, *pbuf + *plen, av, &rd, nullptr) || rd == 0) break;
+                        *plen += rd;
+                        (*pbuf)[*plen] = '\0';
+                    } else break;
+                }
+            }
+            break;
+        }
+        if (GetTickCount64() - start > 300000ULL) {
+            TerminateProcess(pi.hProcess, 1);
+            timed_out = true;
+            break;
+        }
+    }
+
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(hOutRd);
+    CloseHandle(hErrRd);
+
+    if (out_exit) *out_exit = timed_out ? 124 : code;
+    if (out_stdout) *out_stdout = obuf;
+    else free(obuf);
+
+    if (code != 0 && err_buf && err_cap > 0) {
+        if (timed_out) {
+            sv_strlcpy(err_buf, "rclone WebDAV 操作超时", err_cap);
+        } else if (ebuf && ebuf[0]) {
+            // Strip newlines for clean single-line status
+            for (char *p = ebuf; *p; ++p) if (*p == '\r' || *p == '\n') *p = ' ';
+            sv_strlcpy(err_buf, ebuf, err_cap);
+        } else {
+            snprintf(err_buf, err_cap, "rclone WebDAV 退出码 %lu", (unsigned long)code);
+        }
+    }
+    free(ebuf);
+    return true;
+}
+
+static void rclone_quote_arg(const char *s, char *out, size_t cap) {
+    size_t pos = 0;
+    if (pos + 1 < cap) out[pos++] = '"';
+    for (const char *p = s; *p && pos + 3 < cap; ++p) {
+        if (*p == '"') { out[pos++] = '\\'; out[pos++] = '"'; }
+        else out[pos++] = *p;
+    }
+    if (pos + 1 < cap) out[pos++] = '"';
+    out[pos] = '\0';
+}
+
 static SvStatus webdav_mkcol(const SvWebDavConfig *wd, const char *rel_dir) {
     char auth[512], url[1024];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
@@ -891,6 +1370,29 @@ SvStatus sv_webdav_test(const SvWebDavConfig *wd, char *msg_buf, size_t msg_cap)
         if (msg_buf) sv_strlcpy(msg_buf, "WebDAV URL 为空", msg_cap);
         return SV_ERR_INVALID;
     }
+    DWORD rc = 0;
+    char *out = nullptr;
+    char err[256] = "";
+    if (rclone_webdav_run(wd, "lsd gsdav:", &rc, &out, err, sizeof(err))) {
+        free(out);
+        if (rc == 0) {
+            if (msg_buf) sv_strlcpy(msg_buf, "WebDAV (rclone) 连接正常", msg_cap);
+            SV_LOG_INFO("云同步", "WebDAV (rclone) 连接测试成功: %s", wd->url);
+            return SV_OK;
+        }
+        // Directory may not exist yet: try mkdir
+        DWORD mrc = 0;
+        char merr[256] = "";
+        if (rclone_webdav_run(wd, "mkdir gsdav:", &mrc, nullptr, merr, sizeof(merr)) && mrc == 0) {
+            if (msg_buf) sv_strlcpy(msg_buf, "WebDAV (rclone) 连接成功（已创建目录）", msg_cap);
+            SV_LOG_INFO("云同步", "WebDAV (rclone) 连接测试成功并创建目录: %s", wd->url);
+            return SV_OK;
+        }
+        if (msg_buf) sv_strlcpy(msg_buf, err[0] ? err : "WebDAV (rclone) 连接失败", msg_cap);
+        SV_LOG_ERR("云同步", "WebDAV (rclone) 连接测试失败: %s", err);
+        return (sv_strcasestr(err, "401") || sv_strcasestr(err, "403") || sv_strcasestr(err, "unauthorized"))
+               ? SV_ERR_AUTH : SV_ERR_NET;
+    }
     char auth[512];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
     SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Depth", "0"}};
@@ -921,6 +1423,37 @@ SvStatus sv_webdav_test(const SvWebDavConfig *wd, char *msg_buf, size_t msg_cap)
 
 SvStatus sv_webdav_list_files(const SvWebDavConfig *wd, const char *rel_dir, SvStrList *out_names, char *err_buf, size_t err_cap) {
     sv_strlist_init(out_names);
+    char remote[640], qremote[700], args[800];
+    snprintf(remote, sizeof(remote), "gsdav:%s", (rel_dir && rel_dir[0]) ? rel_dir : "");
+    rclone_quote_arg(remote, qremote, sizeof(qremote));
+    snprintf(args, sizeof(args), "lsf --files-only --max-depth 1 %s", qremote);
+    DWORD rc = 0;
+    char *out = nullptr;
+    char rerr[256] = "";
+    if (rclone_webdav_run(wd, args, &rc, &out, rerr, sizeof(rerr))) {
+        if (rc == 0 && out) {
+            char *p = out;
+            while (*p) {
+                char *nl = strchr(p, '\n');
+                if (nl) *nl = '\0';
+                size_t l = strlen(p);
+                while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == '/')) p[--l] = '\0';
+                if (l > 0 && p[0] != '.' && has_archive_ext(p)) {
+                    sv_strlist_push_unique_ci(out_names, p);
+                }
+                if (!nl) break;
+                p = nl + 1;
+            }
+            free(out);
+            return SV_OK;
+        }
+        free(out);
+        if (rc == 3 || sv_strcasestr(rerr, "directory not found") || sv_strcasestr(rerr, "404")) {
+            return SV_OK; // Empty/missing remote dir
+        }
+        if (err_buf) sv_strlcpy(err_buf, rerr, err_cap);
+        return (sv_strcasestr(rerr, "401") || sv_strcasestr(rerr, "403")) ? SV_ERR_AUTH : SV_ERR_NET;
+    }
     char auth[512], url[1024];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
     join_url(wd->url, rel_dir, url, sizeof(url));
@@ -982,6 +1515,18 @@ SvStatus sv_webdav_list_files(const SvWebDavConfig *wd, const char *rel_dir, SvS
 }
 
 SvStatus sv_webdav_upload_file(const SvWebDavConfig *wd, const char *rel_path, const char *local_file, char *err_buf, size_t err_cap) {
+    char qsrc[SV_MAX_PATH + 32], remote[640], qdst[700], args[2048];
+    snprintf(remote, sizeof(remote), "gsdav:%s", rel_path);
+    rclone_quote_arg(local_file, qsrc, sizeof(qsrc));
+    rclone_quote_arg(remote, qdst, sizeof(qdst));
+    snprintf(args, sizeof(args), "copyto --ignore-existing --transfers 2 --checkers 4 %s %s", qsrc, qdst);
+    DWORD rc = 0;
+    char rerr[256] = "";
+    if (rclone_webdav_run(wd, args, &rc, nullptr, rerr, sizeof(rerr))) {
+        if (rc == 0) return SV_OK;
+        if (err_buf) sv_strlcpy(err_buf, rerr, err_cap);
+        return (sv_strcasestr(rerr, "401") || sv_strcasestr(rerr, "403")) ? SV_ERR_AUTH : SV_ERR_NET;
+    }
     char auth[512], url[1024];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
     char dir_part[512];
@@ -1014,6 +1559,18 @@ SvStatus sv_webdav_upload_file(const SvWebDavConfig *wd, const char *rel_path, c
 }
 
 SvStatus sv_webdav_download_file(const SvWebDavConfig *wd, const char *rel_path, const char *local_file, char *err_buf, size_t err_cap) {
+    char remote[640], qsrc[700], qdst[SV_MAX_PATH + 32], args[2048];
+    snprintf(remote, sizeof(remote), "gsdav:%s", rel_path);
+    rclone_quote_arg(remote, qsrc, sizeof(qsrc));
+    rclone_quote_arg(local_file, qdst, sizeof(qdst));
+    snprintf(args, sizeof(args), "copyto %s %s", qsrc, qdst);
+    DWORD rc = 0;
+    char rerr[256] = "";
+    if (rclone_webdav_run(wd, args, &rc, nullptr, rerr, sizeof(rerr))) {
+        if (rc == 0) return SV_OK;
+        if (err_buf) sv_strlcpy(err_buf, rerr, err_cap);
+        return (sv_strcasestr(rerr, "401") || sv_strcasestr(rerr, "403")) ? SV_ERR_AUTH : SV_ERR_NET;
+    }
     char auth[512], url[1024];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
     join_url(wd->url, rel_path, url, sizeof(url));
@@ -1026,6 +1583,17 @@ SvStatus sv_webdav_download_file(const SvWebDavConfig *wd, const char *rel_path,
 }
 
 static SvStatus webdav_delete_file(const SvWebDavConfig *wd, const char *rel_path, char *err_buf, size_t err_cap) {
+    char remote[640], qdst[700], args[800];
+    snprintf(remote, sizeof(remote), "gsdav:%s", rel_path);
+    rclone_quote_arg(remote, qdst, sizeof(qdst));
+    snprintf(args, sizeof(args), "deletefile %s", qdst);
+    DWORD rc = 0;
+    char rerr[256] = "";
+    if (rclone_webdav_run(wd, args, &rc, nullptr, rerr, sizeof(rerr))) {
+        if (rc == 0 || rc == 3 || sv_strcasestr(rerr, "404") || sv_strcasestr(rerr, "not found")) return SV_OK;
+        if (err_buf) sv_strlcpy(err_buf, rerr, err_cap);
+        return (sv_strcasestr(rerr, "401") || sv_strcasestr(rerr, "403")) ? SV_ERR_AUTH : SV_ERR_NET;
+    }
     char auth[512], url[1024];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
     join_url(wd->url, rel_path, url, sizeof(url));
@@ -1289,6 +1857,8 @@ static SvStatus onedrive_upload_file(SvOAuthCloudConfig *od, const char *rel_pat
         return SV_ERR_IO;
     }
     uint64_t len = (uint64_t)fli.QuadPart;
+    char local_md5[40] = "";
+    sv_hash_file_hex(SV_HASH_MD5, local_file, local_md5, sizeof(local_md5));
 
     char root_f[256], url[1024];
     normalize_remote_folder(od, root_f, sizeof(root_f));
@@ -2250,6 +2820,8 @@ static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game
         return SV_ERR_IO;
     }
     uint64_t len = (uint64_t)fli.QuadPart;
+    char local_md5[40] = "";
+    sv_hash_file_hex(SV_HASH_MD5, local_file, local_md5, sizeof(local_md5));
 
     cJSON *meta = cJSON_CreateObject();
     cJSON_AddStringToObject(meta, "name", filename);
@@ -2309,7 +2881,7 @@ static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game
             snprintf(ctype, sizeof(ctype), "multipart/related; boundary=%s", boundary);
             SvHttpHeader hdrs[2] = {{"Authorization", auth}, {"Content-Type", ctype}};
             SvHttpResponse resp;
-            bool ok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true",
+            bool ok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,size,md5Checksum",
                                       hdrs, 2, payload, total_len, &resp);
             int sc = resp.status_code;
             if (!ok) {
@@ -2326,8 +2898,33 @@ static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game
                 return SV_ERR_AUTH;
             }
             if (sc >= 200 && sc < 300) {
+                bool integrity_ok = true;
+                char bad_id[128] = "";
+                if (resp.body && resp.body[0]) {
+                    cJSON *rj = cJSON_Parse(resp.body);
+                    if (cJSON_IsObject(rj)) {
+                        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(rj, "id");
+                        const cJSON *jsz = cJSON_GetObjectItemCaseSensitive(rj, "size");
+                        const cJSON *jmd5 = cJSON_GetObjectItemCaseSensitive(rj, "md5Checksum");
+                        if (cJSON_IsString(jid) && jid->valuestring) sv_strlcpy(bad_id, jid->valuestring, sizeof(bad_id));
+                        if (cJSON_IsString(jsz) && jsz->valuestring && strtoull(jsz->valuestring, nullptr, 10) != len) {
+                            integrity_ok = false;
+                        }
+                        if (local_md5[0] && cJSON_IsString(jmd5) && jmd5->valuestring &&
+                            sv_strcasecmp(jmd5->valuestring, local_md5) != 0) {
+                            integrity_ok = false;
+                        }
+                    }
+                    cJSON_Delete(rj);
+                }
                 sv_http_response_free(&resp);
                 free(payload);
+                if (!integrity_ok) {
+                    if (bad_id[0]) gdrive_delete_file_id(gd, bad_id, nullptr, 0);
+                    if (err_buf) sv_strlcpy(err_buf, "Google Drive 上传完整性校验失败 (MD5/大小不一致，已清理远端损坏文件)", err_cap);
+                    SV_LOG_ERR("云同步", "Google Drive 上传完整性校验失败: %s", filename);
+                    return SV_ERR_NET;
+                }
                 return SV_OK;
             }
             gdrive_response_error(&resp, "上传", err_buf, err_cap);
@@ -2354,7 +2951,7 @@ static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game
             {"X-Upload-Content-Length", total_hdr}
         };
         SvHttpResponse sresp;
-        bool sok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true",
+        bool sok = gdrive_request("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,size,md5Checksum",
                                    shdrs, 4, meta_str, strlen(meta_str), &sresp);
         int sc = sresp.status_code;
         if (!sok) {
@@ -2428,6 +3025,34 @@ static SvStatus gdrive_upload_game_file(SvOAuthCloudConfig *gd, const char *game
             bool ok = gdrive_request_to("PUT", upload_url, chdrs, 2, chunk_buf, take, 600000, 300000, &cresp);
             sc = cresp.status_code;
             if (ok && (sc == 308 || sc == 200 || sc == 201)) {
+                if ((sc == 200 || sc == 201) && cresp.body && cresp.body[0]) {
+                    bool integrity_ok = true;
+                    char bad_id[128] = "";
+                    cJSON *rj = cJSON_Parse(cresp.body);
+                    if (cJSON_IsObject(rj)) {
+                        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(rj, "id");
+                        const cJSON *jsz = cJSON_GetObjectItemCaseSensitive(rj, "size");
+                        const cJSON *jmd5 = cJSON_GetObjectItemCaseSensitive(rj, "md5Checksum");
+                        if (cJSON_IsString(jid) && jid->valuestring) sv_strlcpy(bad_id, jid->valuestring, sizeof(bad_id));
+                        if (cJSON_IsString(jsz) && jsz->valuestring && strtoull(jsz->valuestring, nullptr, 10) != len) {
+                            integrity_ok = false;
+                        }
+                        if (local_md5[0] && cJSON_IsString(jmd5) && jmd5->valuestring &&
+                            sv_strcasecmp(jmd5->valuestring, local_md5) != 0) {
+                            integrity_ok = false;
+                        }
+                    }
+                    cJSON_Delete(rj);
+                    if (!integrity_ok) {
+                        sv_http_response_free(&cresp);
+                        if (bad_id[0]) gdrive_delete_file_id(gd, bad_id, nullptr, 0);
+                        if (err_buf) sv_strlcpy(err_buf, "Google Drive 分片上传完整性校验失败 (MD5/大小不一致)", err_cap);
+                        SV_LOG_ERR("云同步", "Google Drive 分片上传完整性校验失败: %s", filename);
+                        free(chunk_buf);
+                        CloseHandle(hFile);
+                        return SV_ERR_NET;
+                    }
+                }
                 sv_http_response_free(&cresp);
                 chunk_ok = true;
                 break;
@@ -2486,6 +3111,27 @@ static SvStatus gdrive_download_file(SvOAuthCloudConfig *gd, const char *file_id
 
 static SvStatus webdav_list_subdirs(const SvWebDavConfig *wd, SvStrList *out_dirs) {
     sv_strlist_init(out_dirs);
+    DWORD rc = 0;
+    char *out = nullptr;
+    if (rclone_webdav_run(wd, "lsf --dirs-only --max-depth 1 gsdav:", &rc, &out, nullptr, 0)) {
+        if (rc == 0 && out) {
+            char *p = out;
+            while (*p) {
+                char *nl = strchr(p, '\n');
+                if (nl) *nl = '\0';
+                size_t l = strlen(p);
+                while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == '/')) p[--l] = '\0';
+                if (l > 0 && p[0] != '.') sv_strlist_push_unique_ci(out_dirs, p);
+                if (!nl) break;
+                p = nl + 1;
+            }
+            free(out);
+            return SV_OK;
+        }
+        free(out);
+        if (rc == 3) return SV_OK;
+        return SV_ERR_NET;
+    }
     char auth[512];
     if (!build_basic_auth(wd->username, wd->password, auth, sizeof(auth))) return SV_ERR_INVALID;
 
@@ -3643,20 +4289,29 @@ typedef struct SchedBackupPoolCtx {
     volatile LONG next_idx;
     volatile LONG ok_count;
     volatile LONG done_count;
+    SRWLOCK prog_lock;
+    int max_reported_done;
 } SchedBackupPoolCtx;
 
-static void sched_backup_prog_adapter(void *raw_ctx, const SvProgressInfo *info) {
-    SchedBackupPoolCtx *ctx = (SchedBackupPoolCtx *)raw_ctx;
+static void sched_emit_progress(SchedBackupPoolCtx *ctx, const SvProgressInfo *info) {
     if (!ctx || !ctx->prog_fn || !info) return;
+    AcquireSRWLockExclusive(&ctx->prog_lock);
     SvProgressInfo adj = *info;
     LONG live_done = InterlockedCompareExchange(&ctx->done_count, 0, 0);
     if (live_done > adj.overall_games_done) adj.overall_games_done = (int)live_done;
+    if (adj.overall_games_done < ctx->max_reported_done) adj.overall_games_done = ctx->max_reported_done;
     if (adj.overall_games_done > (int)ctx->count) adj.overall_games_done = (int)ctx->count;
+    ctx->max_reported_done = adj.overall_games_done;
     adj.overall_games_total = (int)ctx->count;
     adj.overall_items_done = adj.overall_games_done;
     adj.overall_items_total = (int)ctx->count;
     sv_strlcpy(adj.mode_label, "定时本地备份", sizeof(adj.mode_label));
     ctx->prog_fn(ctx->prog_ctx, &adj);
+    ReleaseSRWLockExclusive(&ctx->prog_lock);
+}
+
+static void sched_backup_prog_adapter(void *raw_ctx, const SvProgressInfo *info) {
+    sched_emit_progress((SchedBackupPoolCtx *)raw_ctx, info);
 }
 
 static DWORD WINAPI sched_backup_worker(LPVOID param) {
@@ -3666,10 +4321,12 @@ static DWORD WINAPI sched_backup_worker(LPVOID param) {
         if (idx < 0 || (size_t)idx >= ctx->count) break;
         LONG prev_done = InterlockedCompareExchange(&ctx->done_count, 0, 0);
         char ver[32] = "", err[256] = "";
-        if (sv_backup_game_ex(ctx->cfg, &ctx->games[idx], ver, sizeof(ver),
-                              ctx->prog_fn ? sched_backup_prog_adapter : nullptr, ctx,
-                              (int)prev_done, (int)ctx->count,
-                              err, sizeof(err)) == SV_OK) {
+        bool created = false;
+        if (sv_backup_game_ex2(ctx->cfg, &ctx->games[idx], ver, sizeof(ver),
+                               ctx->prog_fn ? sched_backup_prog_adapter : nullptr, ctx,
+                               (int)prev_done, (int)ctx->count,
+                               &created, true,
+                               err, sizeof(err)) == SV_OK) {
             InterlockedIncrement(&ctx->ok_count);
         }
         LONG done = InterlockedIncrement(&ctx->done_count);
@@ -3686,7 +4343,7 @@ static DWORD WINAPI sched_backup_worker(LPVOID param) {
             pinfo.overall_games_total = (int)ctx->count;
             pinfo.overall_items_done = (int)done;
             pinfo.overall_items_total = (int)ctx->count;
-            ctx->prog_fn(ctx->prog_ctx, &pinfo);
+            sched_emit_progress(ctx, &pinfo);
         }
     }
     return 0;

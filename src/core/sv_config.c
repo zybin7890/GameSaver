@@ -1,5 +1,6 @@
 #include "sv_config.h"
 #include "sv_cloud.h"
+#include "sv_log.h"
 #include "cJSON.h"
 
 #include <shlobj.h>
@@ -72,6 +73,8 @@ void sv_config_defaults(SvConfig *cfg) {
     cfg->cloud_download_concurrency = 12;
     cfg->hash_algo = SV_HASH_SHA256;
     cfg->verify_on_restore = true;
+    cfg->log_max_days = 7;
+    cfg->log_max_total_mb = 10;
     sv_strlcpy(cfg->onedrive.remote_folder, "game_saver", sizeof(cfg->onedrive.remote_folder));
     sv_strlcpy(cfg->gdrive.remote_folder, "game_saver", sizeof(cfg->gdrive.remote_folder));
 }
@@ -221,6 +224,14 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "verify_on_restore")) && cJSON_IsBool(it)) {
         cfg->verify_on_restore = cJSON_IsTrue(it);
     }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "log_max_days")) && cJSON_IsNumber(it)) {
+        int v = it->valueint;
+        cfg->log_max_days = (v < 1) ? 1 : (v > 90 ? 90 : v);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "log_max_total_mb")) && cJSON_IsNumber(it)) {
+        int v = it->valueint;
+        cfg->log_max_total_mb = (v < 1) ? 1 : (v > 100 ? 100 : v);
+    }
 
     const cJSON *wd = cJSON_GetObjectItemCaseSensitive(root, "webdav");
     if (cJSON_IsObject(wd)) {
@@ -282,6 +293,7 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
     normalize_cfg_remote_folder(&cfg->gdrive);
     cfg->include_uninstalled = true;
     sv_cloud_auto_resolve_modes(cfg);
+    sv_log_set_retention(cfg->log_max_days, cfg->log_max_total_mb);
     return true;
 }
 
@@ -337,6 +349,8 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON_AddNumberToObject(root, "cloud_download_concurrency", cfg->cloud_download_concurrency);
     cJSON_AddStringToObject(root, "hash_algo", sv_hash_algo_id(cfg->hash_algo));
     cJSON_AddBoolToObject(root, "verify_on_restore", cfg->verify_on_restore);
+    cJSON_AddNumberToObject(root, "log_max_days", cfg->log_max_days);
+    cJSON_AddNumberToObject(root, "log_max_total_mb", cfg->log_max_total_mb);
 
     cJSON *wd = cJSON_AddObjectToObject(root, "webdav");
     cJSON_AddBoolToObject(wd, "enabled", cfg->webdav.enabled);
@@ -394,6 +408,7 @@ bool sv_config_load(SvConfig *cfg, const char *path_override) {
 
 bool sv_config_save(const SvConfig *cfg, const char *path_override) {
     if (!cfg) return false;
+    sv_log_set_retention(cfg->log_max_days, cfg->log_max_total_mb);
     char path[SV_MAX_PATH];
     if (path_override && path_override[0]) sv_strlcpy(path, path_override, sizeof(path));
     else get_default_config_path(path, sizeof(path));
