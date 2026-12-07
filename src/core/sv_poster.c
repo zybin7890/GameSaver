@@ -41,6 +41,63 @@ static bool is_valid_image_file(const char *path) {
     return false;
 }
 
+// Lightweight JPEG/PNG header dimension parser so stale landscape (e.g. 460x215) cached
+// posters can be upgraded automatically to official 600x900 portraits without losing fallback.
+static bool read_image_dimensions(const char *path, int *out_w, int *out_h) {
+    if (!path || !out_w || !out_h) return false;
+    *out_w = 0;
+    *out_h = 0;
+    wchar_t *wp = sv_utf8_to_wide(path);
+    if (!wp) return false;
+    FILE *fp = _wfopen(wp, L"rb");
+    free(wp);
+    if (!fp) return false;
+
+    uint8_t buf[32] = {0};
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    if (n >= 24 && buf[0] == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47) {
+        // PNG IHDR width/height at offsets 16..23 (big-endian)
+        *out_w = (int)(((uint32_t)buf[16] << 24) | ((uint32_t)buf[17] << 16) | ((uint32_t)buf[18] << 8) | buf[19]);
+        *out_h = (int)(((uint32_t)buf[20] << 24) | ((uint32_t)buf[21] << 16) | ((uint32_t)buf[22] << 8) | buf[23]);
+        fclose(fp);
+        return (*out_w > 0 && *out_h > 0);
+    }
+    if (n >= 4 && buf[0] == 0xFF && buf[1] == 0xD8) {
+        // JPEG: scan markers for SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
+        fseek(fp, 2, SEEK_SET);
+        for (int iter = 0; iter < 128; ++iter) {
+            int b = fgetc(fp);
+            while (b == 0xFF) b = fgetc(fp);
+            if (b == EOF || b == 0xD9 || b == 0xDA) break;
+            if (b == 0x01 || (b >= 0xD0 && b <= 0xD8)) continue;
+            uint8_t lb[2];
+            if (fread(lb, 1, 2, fp) != 2) break;
+            int seg_len = ((int)lb[0] << 8) | lb[1];
+            if (seg_len < 2) break;
+            bool is_sof = (b >= 0xC0 && b <= 0xCF && b != 0xC4 && b != 0xC8 && b != 0xCC);
+            if (is_sof && seg_len >= 7) {
+                uint8_t sof[5];
+                if (fread(sof, 1, 5, fp) == 5) {
+                    *out_h = ((int)sof[1] << 8) | sof[2];
+                    *out_w = ((int)sof[3] << 8) | sof[4];
+                    fclose(fp);
+                    return (*out_w > 0 && *out_h > 0);
+                }
+                break;
+            }
+            if (fseek(fp, seg_len - 2, SEEK_CUR) != 0) break;
+        }
+    }
+    fclose(fp);
+    return false;
+}
+
+static bool is_landscape_image_file(const char *path) {
+    int w = 0, h = 0;
+    if (!read_image_dimensions(path, &w, &h)) return false;
+    return w > 0 && h > 0 && (w * 100 > h * 115);
+}
+
 void sv_poster_cache_dir(char *out, size_t cap) {
     char appdata[SV_MAX_PATH];
     sv_get_appdata_dir(appdata, sizeof(appdata));
@@ -368,7 +425,7 @@ static bool download_steam_appdetails_image(const char *steam_id, const char *de
     return false;
 }
 
-static bool download_steam_to_path(const char *steam_id, const char *dest_path) {
+static bool download_steam_portrait_only(const char *steam_id, const char *dest_path) {
     if (!steam_id || !steam_id[0] || !dest_path) return false;
     for (size_t i = 0; steam_id[i]; ++i) {
         if (steam_id[i] < '0' || steam_id[i] > '9') return false;
@@ -376,7 +433,6 @@ static bool download_steam_to_path(const char *steam_id, const char *dest_path) 
     static const char *const portrait_urls[] = {
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/library_600x900_2x.jpg",
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/library_600x900.jpg",
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/%s/library_600x900.jpg",
     };
     for (size_t i = 0; i < sizeof(portrait_urls) / sizeof(portrait_urls[0]); ++i) {
         char url[512];
@@ -386,6 +442,18 @@ static bool download_steam_to_path(const char *steam_id, const char *dest_path) 
 
     // Modern Steam games use content-hashed portrait capsule URLs returned by IStoreBrowseService
     if (download_steam_store_browse_portrait(steam_id, dest_path)) {
+        return true;
+    }
+
+    char legacy_url[512];
+    snprintf(legacy_url, sizeof(legacy_url),
+             "https://cdn.cloudflare.steamstatic.com/steam/apps/%s/library_600x900.jpg", steam_id);
+    if (try_download_url_checked(legacy_url, dest_path)) return true;
+    return false;
+}
+
+static bool download_steam_to_path(const char *steam_id, const char *dest_path) {
+    if (download_steam_portrait_only(steam_id, dest_path)) {
         return true;
     }
 
@@ -415,6 +483,20 @@ bool sv_poster_download_steam(const char *steam_id, char *out_path, size_t cap) 
     sv_path_join(dest, sizeof(dest), cache_dir, fname);
     if (sv_file_exists(dest)) {
         if (is_valid_image_file(dest)) {
+            if (is_landscape_image_file(dest)) {
+                char tmp_dest[SV_MAX_PATH + 32];
+                snprintf(tmp_dest, sizeof(tmp_dest), "%s.portrait.tmp", dest);
+                if (download_steam_portrait_only(steam_id, tmp_dest) && !is_landscape_image_file(tmp_dest)) {
+                    wchar_t *wsrc = sv_utf8_to_wide(tmp_dest);
+                    wchar_t *wdst = sv_utf8_to_wide(dest);
+                    if (wsrc && wdst) {
+                        MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING);
+                    }
+                    free(wsrc);
+                    free(wdst);
+                }
+                DeleteFileA(tmp_dest);
+            }
             sv_strlcpy(out_path, dest, cap);
             return true;
         }

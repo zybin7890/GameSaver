@@ -82,16 +82,75 @@ static void strip_tm_symbols(const char *src, char *out, size_t cap) {
     out[w] = '\0';
 }
 
+static void clean_en_name(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!src || !src[0]) { out[0] = '\0'; return; }
+    char buf[SV_MAX_NAME] = "";
+    strip_tm_symbols(src, buf, sizeof(buf));
+    char *s = buf;
+    while (*s == ' ' || *s == '\t') ++s;
+    size_t slen = strlen(s);
+    while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t')) s[--slen] = '\0';
+    sv_strlcpy(out, s, cap);
+}
+
+static size_t match_sep_prefix(const char *p) {
+    unsigned char c = (unsigned char)p[0];
+    if (c == ' ' || c == '\t' || c == '-' || c == '/' || c == '|' || c == ':') return 1;
+    if (c == 0xC2 && (unsigned char)p[1] == 0xB7) return 2; // ·
+    if (c == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x80) return 3; // full-width space
+    if (c == 0xE2 && (unsigned char)p[1] == 0x80 && ((unsigned char)p[2] == 0x93 || (unsigned char)p[2] == 0x94)) return 3; // – —
+    if (c == 0xEF && (unsigned char)p[1] == 0xBC && ((unsigned char)p[2] == 0x9A || (unsigned char)p[2] == 0x8F)) return 3; // ： ／
+    if (c == 0xEF && (unsigned char)p[1] == 0xBD && (unsigned char)p[2] == 0x9C) return 3; // ｜
+    return 0;
+}
+
+static size_t match_sep_suffix(const char *s, size_t len) {
+    if (len >= 1) {
+        unsigned char c = (unsigned char)s[len - 1];
+        if (c == ' ' || c == '\t' || c == '-' || c == '/' || c == '|' || c == ':') return 1;
+    }
+    if (len >= 2 && (unsigned char)s[len - 2] == 0xC2 && (unsigned char)s[len - 1] == 0xB7) return 2;
+    if (len >= 3) {
+        unsigned char a = (unsigned char)s[len - 3], b = (unsigned char)s[len - 2], c = (unsigned char)s[len - 1];
+        if (a == 0xE3 && b == 0x80 && c == 0x80) return 3;
+        if (a == 0xE2 && b == 0x80 && (c == 0x93 || c == 0x94)) return 3;
+        if (a == 0xEF && b == 0xBC && (c == 0x9A || c == 0x8F)) return 3;
+        if (a == 0xEF && b == 0xBD && c == 0x9C) return 3;
+    }
+    return 0;
+}
+
+static bool unwrap_matching_pair(char **ps, size_t *plen, const char *open_tok, size_t olen,
+                                 const char *close_tok, size_t clen) {
+    char *s = *ps;
+    size_t slen = *plen;
+    if (slen <= olen + clen) return false;
+    if (memcmp(s, open_tok, olen) != 0) return false;
+    if (memcmp(s + slen - clen, close_tok, clen) != 0) return false;
+    // Ensure close_tok does not appear earlier inside (e.g. "《甲》与《乙》" must not be unwrapped)
+    const char *inner = s + olen;
+    size_t inner_len = slen - olen - clen;
+    for (size_t i = 0; i + clen <= inner_len; ++i) {
+        if (memcmp(inner + i, close_tok, clen) == 0) return false;
+    }
+    s[slen - clen] = '\0';
+    *ps = s + olen;
+    *plen = inner_len;
+    return true;
+}
+
 // Many Steam schinese titles concatenate both languages (e.g. "Dispatch 超英派遣中心",
-// "庄园领主 Manor Lords", "《神力科莎EVO》 Assetto Corsa EVO"). Strip the duplicated
-// English title and outer 《》 brackets so Chinese UI displays the official Chinese name only.
+// "庄园领主 Manor Lords", "《神力科莎EVO》 Assetto Corsa EVO", "庄园领主 (Manor Lords)").
+// Strip the duplicated English title, trademark symbols, and outer brackets so Chinese UI
+// displays the official Chinese name only.
 static void clean_zh_official_name(const char *zh, const char *en, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!zh || !zh[0]) return;
     char zbuf[SV_MAX_NAME] = "", ebuf[SV_MAX_NAME] = "";
     strip_tm_symbols(zh, zbuf, sizeof(zbuf));
-    if (en && en[0]) strip_tm_symbols(en, ebuf, sizeof(ebuf));
+    if (en && en[0]) clean_en_name(en, ebuf, sizeof(ebuf));
 
     // Trim leading/trailing whitespace
     char *s = zbuf;
@@ -101,22 +160,44 @@ static void clean_zh_official_name(const char *zh, const char *en, char *out, si
 
     if (ebuf[0] && has_cjk(s)) {
         size_t elen = strlen(ebuf);
-        // Check prefix match: "<EN> <ZH>" or "<EN> - <ZH>"
+        // Check prefix match: "<EN> <ZH>", "<EN>：<ZH>", "<EN> (<ZH>)", "<EN>（<ZH>）"
         if (slen > elen && sv_strncasecmp(s, ebuf, elen) == 0) {
             const char *rest = s + elen;
-            while (*rest == ' ' || *rest == '\t' || *rest == '-' || *rest == '/' || *rest == '|' || *rest == ':') ++rest;
+            size_t step;
+            while ((step = match_sep_prefix(rest)) > 0) rest += step;
             if (has_cjk(rest)) {
                 memmove(s, rest, strlen(rest) + 1);
                 slen = strlen(s);
             }
         }
-        // Check suffix match: "<ZH> <EN>" or "<ZH> - <EN>"
+        // Check parenthesized suffix: "<ZH> (<EN>)" or "<ZH>（<EN>）"
+        if (slen > elen + 2 && s[slen - 1] == ')' &&
+            slen > elen + 1 && sv_strncasecmp(s + slen - 1 - elen, ebuf, elen) == 0 &&
+            s[slen - 2 - elen] == '(') {
+            size_t nlen = slen - 2 - elen;
+            size_t step;
+            while ((step = match_sep_suffix(s, nlen)) > 0) nlen -= step;
+            char saved = s[nlen];
+            s[nlen] = '\0';
+            if (has_cjk(s)) slen = nlen;
+            else s[nlen] = saved;
+        } else if (slen > elen + 6 &&
+                   (unsigned char)s[slen - 3] == 0xEF && (unsigned char)s[slen - 2] == 0xBC && (unsigned char)s[slen - 1] == 0x89 && // ）
+                   sv_strncasecmp(s + slen - 3 - elen, ebuf, elen) == 0 &&
+                   (unsigned char)s[slen - 6 - elen] == 0xEF && (unsigned char)s[slen - 5 - elen] == 0xBC && (unsigned char)s[slen - 4 - elen] == 0x88) { // （
+            size_t nlen = slen - 6 - elen;
+            size_t step;
+            while ((step = match_sep_suffix(s, nlen)) > 0) nlen -= step;
+            char saved = s[nlen];
+            s[nlen] = '\0';
+            if (has_cjk(s)) slen = nlen;
+            else s[nlen] = saved;
+        }
+        // Check bare suffix match: "<ZH> <EN>" or "<ZH> - <EN>" or "<ZH>—<EN>"
         if (slen > elen && sv_strncasecmp(s + slen - elen, ebuf, elen) == 0) {
             size_t nlen = slen - elen;
-            while (nlen > 0 && (s[nlen - 1] == ' ' || s[nlen - 1] == '\t' || s[nlen - 1] == '-' ||
-                                s[nlen - 1] == '/' || s[nlen - 1] == '|' || s[nlen - 1] == ':')) {
-                --nlen;
-            }
+            size_t step;
+            while ((step = match_sep_suffix(s, nlen)) > 0) nlen -= step;
             char saved = s[nlen];
             s[nlen] = '\0';
             if (has_cjk(s)) {
@@ -127,14 +208,15 @@ static void clean_zh_official_name(const char *zh, const char *en, char *out, si
         }
     }
 
-    // Strip outer 《 (E3 80 8A) ... 》 (E3 80 8B) if wrapping the entire name
-    if (slen >= 6 &&
-        (unsigned char)s[0] == 0xE3 && (unsigned char)s[1] == 0x80 && (unsigned char)s[2] == 0x8A &&
-        (unsigned char)s[slen - 3] == 0xE3 && (unsigned char)s[slen - 2] == 0x80 && (unsigned char)s[slen - 1] == 0x8B) {
-        s[slen - 3] = '\0';
-        s += 3;
+    // Unwrap outer matching 《...》, （...）, or (...) if wrapping the entire CJK title
+    if (has_cjk(s)) {
+        unwrap_matching_pair(&s, &slen, "\xE3\x80\x8A", 3, "\xE3\x80\x8B", 3); // 《》
+        unwrap_matching_pair(&s, &slen, "\xEF\xBC\x88", 3, "\xEF\xBC\x89", 3); // （）
+        unwrap_matching_pair(&s, &slen, "(", 1, ")", 1);
     }
 
+    while (*s == ' ' || *s == '\t') { ++s; --slen; }
+    while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t')) s[--slen] = '\0';
     sv_strlcpy(out, s, cap);
 }
 
@@ -223,22 +305,20 @@ void sv_names_resolve_id(const char *game_id, const char *fallback_title, char *
         const char *cen = (cJSON_IsString(en) && en->valuestring[0]) ? en->valuestring : nullptr;
         const BuiltinNamePair *bp = find_builtin_pair(appid);
         if (want_zh) {
-            if (bp && bp->zh && has_cjk(bp->zh)) {
+            if (bp && bp->zh && bp->zh[0]) {
                 sv_strlcpy(out, bp->zh, cap);
             } else if (czh && has_cjk(czh)) {
                 clean_zh_official_name(czh, cen ? cen : (bp ? bp->en : nullptr), out, cap);
             } else if (czh) {
-                sv_strlcpy(out, czh, cap);
-            } else if (bp && bp->zh && bp->zh[0]) {
-                sv_strlcpy(out, bp->zh, cap);
+                clean_en_name(czh, out, cap);
             } else if (cen) {
-                sv_strlcpy(out, cen, cap);
+                clean_en_name(cen, out, cap);
             } else if (bp && bp->en && bp->en[0]) {
                 sv_strlcpy(out, bp->en, cap);
             }
         } else {
-            if (cen) sv_strlcpy(out, cen, cap);
-            else if (bp && bp->en && bp->en[0]) sv_strlcpy(out, bp->en, cap);
+            if (bp && bp->en && bp->en[0]) sv_strlcpy(out, bp->en, cap);
+            else if (cen) clean_en_name(cen, out, cap);
         }
         ReleaseSRWLockExclusive(&g_names_lock);
         if (out[0]) return;
@@ -262,22 +342,28 @@ void sv_names_apply(SvDetectedGame *games, size_t count) {
         const char *czh = (cJSON_IsString(zh) && zh->valuestring[0]) ? zh->valuestring : nullptr;
         const char *cen = (cJSON_IsString(en) && en->valuestring[0]) ? en->valuestring : nullptr;
 
-        if (!e->title[0] || strncmp(e->title, "Steam App ", 10) == 0) {
+        if (!e->is_custom && bp && bp->en && bp->en[0]) {
+            sv_strlcpy(e->title, bp->en, sizeof(e->title));
+        } else if (!e->title[0] || strncmp(e->title, "Steam App ", 10) == 0 || has_cjk(e->title)) {
             if (cen) {
-                sv_strlcpy(e->title, cen, sizeof(e->title));
+                clean_en_name(cen, e->title, sizeof(e->title));
             } else if (bp && bp->en && bp->en[0]) {
                 sv_strlcpy(e->title, bp->en, sizeof(e->title));
             }
+        } else if (!e->is_custom && e->title[0]) {
+            clean_en_name(e->title, e->title, sizeof(e->title));
         }
 
-        if (bp && bp->zh && has_cjk(bp->zh)) {
+        if (!e->is_custom && bp && bp->zh && bp->zh[0]) {
             sv_strlcpy(e->zh_cn, bp->zh, sizeof(e->zh_cn));
         } else if (!e->zh_cn[0] || !has_cjk(e->zh_cn)) {
             if (czh && has_cjk(czh)) {
                 clean_zh_official_name(czh, cen ? cen : e->title, e->zh_cn, sizeof(e->zh_cn));
             } else if (!e->zh_cn[0]) {
-                if (czh) sv_strlcpy(e->zh_cn, czh, sizeof(e->zh_cn));
+                if (czh) clean_en_name(czh, e->zh_cn, sizeof(e->zh_cn));
                 else if (bp && bp->zh && bp->zh[0]) sv_strlcpy(e->zh_cn, bp->zh, sizeof(e->zh_cn));
+            } else {
+                clean_en_name(e->zh_cn, e->zh_cn, sizeof(e->zh_cn));
             }
         } else if (e->zh_cn[0] && has_cjk(e->zh_cn)) {
             char cleaned[SV_MAX_NAME];

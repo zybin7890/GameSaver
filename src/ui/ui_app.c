@@ -1454,9 +1454,15 @@ static void populate_poster_slot(PosterSlot *ps, const SvGameEntry *e,
     if (sv_poster_find_local(e, &g_app.launcher, &g_app.cfg, ps->img_path, sizeof(ps->img_path))) {
         ps->has_poster = ui_load_bitmap_file(&g_app.ren, ps->img_path, &ps->poster_bmp);
     }
-    if (!ps->has_poster && jobs && job_cnt && (e->steam_id[0] || e->title[0])) {
+    const char *eff_steam_id = e->steam_id;
+    if (!eff_steam_id[0] && sv_strncasecmp(e->id, "steam_", 6) == 0 && e->id[6] >= '0' && e->id[6] <= '9') {
+        eff_steam_id = e->id + 6;
+    }
+    bool landscape_upgrade = ps->has_poster && !e->is_custom && eff_steam_id[0] &&
+                             ps->poster_bmp.w > ps->poster_bmp.h * 1.15f;
+    if ((!ps->has_poster || landscape_upgrade) && jobs && job_cnt && (eff_steam_id[0] || e->title[0])) {
         sv_strlcpy(jobs[*job_cnt].game_id, e->id, sizeof(jobs[*job_cnt].game_id));
-        sv_strlcpy(jobs[*job_cnt].steam_id, e->steam_id, sizeof(jobs[*job_cnt].steam_id));
+        sv_strlcpy(jobs[*job_cnt].steam_id, eff_steam_id, sizeof(jobs[*job_cnt].steam_id));
         sv_strlcpy(jobs[*job_cnt].title, e->title, sizeof(jobs[*job_cnt].title));
         ++(*job_cnt);
     }
@@ -1616,10 +1622,13 @@ void ui_app_on_poster_ready(WPARAM wParam, LPARAM lParam) {
     if (!msg) return;
     if ((LONG)wParam == InterlockedCompareExchange(&g_app.poster_gen, 0, 0)) {
         PosterSlot *ps = find_poster_slot_mut_by_id(msg->game_id);
-        if (ps && !ps->has_poster) {
-            sv_strlcpy(ps->img_path, msg->img_path, sizeof(ps->img_path));
-            ps->has_poster = ui_load_bitmap_file(&g_app.ren, msg->img_path, &ps->poster_bmp);
-            if (ps->has_poster) {
+        if (ps && (!ps->has_poster || ps->poster_bmp.w > ps->poster_bmp.h * 1.15f)) {
+            UiBitmap next_bmp = {0};
+            if (ui_load_bitmap_file(&g_app.ren, msg->img_path, &next_bmp)) {
+                ui_bitmap_free(&ps->poster_bmp);
+                ps->poster_bmp = next_bmp;
+                sv_strlcpy(ps->img_path, msg->img_path, sizeof(ps->img_path));
+                ps->has_poster = true;
                 InvalidateRect(g_app.hwnd, nullptr, FALSE);
             }
         }

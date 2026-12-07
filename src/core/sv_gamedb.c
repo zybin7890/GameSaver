@@ -984,7 +984,7 @@ static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo
         sv_strlist_push_unique_ci(&out->entry.win_templates, "{{p|steam}}\\userdata\\{{p|uid}}\\2488620\\remote");
     }
     if (!src->is_custom && strcmp(src->id, "steam_2440510") == 0) {
-        sv_strlcpy(out->entry.zh_cn, "极限竞速（仅本地设置，生涯进度由服务器保存）", sizeof(out->entry.zh_cn));
+        sv_strlcpy(out->entry.zh_cn, "极限竞速", sizeof(out->entry.zh_cn));
     }
     for (size_t i = 0; i < src->reg_templates.count; ++i) sv_strlist_push(&out->entry.reg_templates, src->reg_templates.items[i]);
     for (size_t i = 0; i < src->exe_names.count; ++i) sv_strlist_push(&out->entry.exe_names, src->exe_names.items[i]);
