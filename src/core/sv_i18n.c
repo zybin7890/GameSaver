@@ -216,7 +216,7 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_SET_DOWN_CONC]    = { "云端下载并发:", "Download:", "取得:", "다운로드:", "Descarga:", "Загрузка:" },
     [STR_SET_SCHED_CARD]   = { "定时自动备份与上传", "Scheduled Backup & Upload", "スケジュール自動実行", "예약 자동 백업 및 업로드", "Programación automática", "Расписание" },
     [STR_SET_VERIFY_CARD]  = { "完整性校验设置", "Integrity Verification", "整合性検証", "무결성 검증", "Verificación de integridad", "Проверка целостности" },
-    [STR_SET_ABOUT_CARD]   = { "关于与诊断", "About & Diagnostics", "バージョン情報と診断", "정보 및 진단", "Acerca de y diagnóstico", "О программе" },
+    [STR_SET_ABOUT_CARD]   = { "关于", "About", "バージョン情報", "정보", "Acerca de", "О программе" },
 };
 
 const char *sv_tr(SvStrId id) {

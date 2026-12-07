@@ -4057,9 +4057,8 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
     ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 76, 8.0f, pal->card_border, 1.0f);
     ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_ABOUT_CARD), cx + 16, y + 12, 300, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    char about_txt[256];
-    snprintf(about_txt, sizeof(about_txt), "Game Saver %s  ·  C23 / Direct2D / Win11 Mica  ·  DB: %zu  ·  rclone WebDAV  ·  SHA-256",
-             SV_APP_VERSION_TAG, g_app.db.count);
+    char about_txt[64];
+    snprintf(about_txt, sizeof(about_txt), "Game Saver %s", SV_APP_VERSION_TAG);
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, about_txt, cx + 16, y + 42, cw - 40, 20,
                  pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
