@@ -2381,11 +2381,15 @@ static void draw_button_ex(const UiPalette *pal, float x, float y, float w, floa
         }
     }
     if (icon != 0) {
-        float icon_w = 18.0f;
-        float text_x = bx + 10.0f + icon_w + 4.0f;
-        ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, icon, bx + 10.0f, by, icon_w, bh, fg, spin_deg);
-        ui_draw_text(&g_app.ren, accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
-                     label, text_x, by, bw - (text_x - bx) - 8.0f, bh, fg,
+        IDWriteTextFormat *tf = accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body;
+        float icon_w = 16.0f;
+        float gap = 6.0f;
+        float tw = ui_measure_text_width(&g_app.ren, tf, label);
+        float total_w = icon_w + gap + tw;
+        float start_x = bx + fmaxf(10.0f, (bw - total_w) * 0.5f);
+        float text_x = start_x + icon_w + gap;
+        ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, icon, start_x, by, icon_w, bh, fg, spin_deg);
+        ui_draw_text(&g_app.ren, tf, label, text_x, by, fmaxf(10.0f, bx + bw - text_x - 8.0f), bh, fg,
                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
         ui_draw_text(&g_app.ren, accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,

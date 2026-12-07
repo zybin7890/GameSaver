@@ -271,12 +271,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     if (wh > sh - 60) wh = sh - 60;
     int wx = (sw - ww) / 2, wy = (sh - wh) / 2;
 
-    // WS_OVERLAPPEDWINDOW preserves native Windows 11 DWM open/close/minimize/maximize/Snap animations!
+    // Keep WS_OVERLAPPEDWINDOW without WS_SYSMENU so Win11 DWM preserves open/close/minimize/maximize/Snap
+    // animations and rounded corners without painting ghost native caption buttons behind our Mica titlebar.
     HWND hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP,
         wc.lpszClassName,
         L"Game Saver",
-        WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS,
+        (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_CLIPSIBLINGS,
         wx, wy, ww, wh,
         nullptr, nullptr, hInst, nullptr);
 
