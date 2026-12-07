@@ -206,6 +206,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ui_app_on_progress(wParam, lParam);
             return 0;
 
+        case WM_APP_NAMES_READY:
+            ui_app_on_names_ready();
+            return 0;
+
         case WM_DESTROY:
             ui_app_destroy();
             PostQuitMessage(0);

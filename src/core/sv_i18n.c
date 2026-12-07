@@ -83,6 +83,7 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_LIB_SORT_LABEL]      = { "排序:", "Sort:", "並び替え:", "정렬:", "Orden:", "Сортировка:" },
     [STR_LIB_PLATFORM_LABEL]  = { "平台:", "Platform:", "プラットフォーム:", "플랫폼:", "Plataforma:", "Платформа:" },
     [STR_LIB_ALL_PLATFORMS]   = { "全部平台", "All platforms", "すべて", "모든 플랫폼", "Todas", "Все платформы" },
+    [STR_LIB_INSTALLED_ONLY]  = { "仅已安装", "Installed only", "インストール済のみ", "설치됨만", "Solo instalados", "Только установл." },
     [STR_LIB_BACKUP_NOW]      = { "立即备份", "Back up", "バックアップ", "백업", "Hacer copia", "Копия" },
     [STR_LIB_EXPORT]          = { "导出", "Export", "書出", "내보내기", "Exportar", "Экспорт" },
     [STR_LIB_RESTORE]         = { "还原", "Restore", "復元", "복원", "Restaurar", "Восст." },
@@ -173,6 +174,24 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_CLOUD_WD_PASS_LBL]       = { "密码 / 应用专用密码", "Password / App password", "パスワード / アプリパスワード", "비밀번호 / 앱 비밀번호", "Contraseña / Clave de app", "Пароль / пароль приложения" },
     [STR_CLOUD_WD_PASS_HINT]      = { "输入密码或应用专用密码", "Enter password or app password", "パスワードを入力", "비밀번호 입력", "Introduce la contraseña", "Введите пароль" },
     [STR_CLOUD_WD_DPAPI_HINT]     = { "凭据通过 Windows DPAPI 本机加密存储", "Credentials encrypted locally via Windows DPAPI", "認証情報は Windows DPAPI でローカル暗号化", "자격 증명은 Windows DPAPI로 로컬 암호화", "Credenciales cifradas con Windows DPAPI", "Данные шифруются локально через Windows DPAPI" },
+
+    // Scheduled / Daily-Timepoint Backup
+    [STR_SCHED_TITLE]         = { "定时 / 定点备份", "Scheduled Backup", "定時・指定時刻バックアップ", "예약 / 정각 백업", "Copia programada", "По расписанию" },
+    [STR_SCHED_RUN_NOW]       = { "立即执行", "Run now", "今すぐ実行", "지금 실행", "Ejecutar", "Запустить" },
+    [STR_SCHED_BY_INTERVAL]   = { "按间隔", "Interval", "一定間隔", "간격별", "Intervalo", "Интервал" },
+    [STR_SCHED_DAILY_AT]      = { "每日定点", "Daily time", "毎日指定時刻", "매일 정각", "Hora diaria", "Ежедневно" },
+    [STR_SCHED_ACT_BACKUP_UP] = { "备份并上传", "Back up & upload", "バックアップと送信", "백업 및 업로드", "Copiar y subir", "Копия и отправка" },
+    [STR_SCHED_ACT_UP_ONLY]   = { "仅上传云端", "Upload only", "クラウド送信のみ", "클라우드 업로드만", "Solo subir", "Только отправка" },
+    [STR_SCHED_ACT_BIDIR]     = { "双向同步", "Two-way sync", "双方向同期", "양방향 동기화", "Bidireccional", "Двусторонняя" },
+    [STR_SCHED_NEXT]          = { "下次", "Next", "次回", "다음", "Próxima", "След." },
+    [STR_SCHED_INT_15M]       = { "每 15 分钟", "Every 15 min", "15 分ごと", "15분마다", "Cada 15 min", "Каждые 15 мин" },
+    [STR_SCHED_INT_30M]       = { "每 30 分钟", "Every 30 min", "30 分ごと", "30분마다", "Cada 30 min", "Каждые 30 мин" },
+    [STR_SCHED_INT_1H]        = { "每 1 小时", "Every 1 hour", "1 時間ごと", "1시간마다", "Cada 1 hora", "Каждый 1 ч" },
+    [STR_SCHED_INT_2H]        = { "每 2 小时", "Every 2 hours", "2 時間ごと", "2시간마다", "Cada 2 horas", "Каждые 2 ч" },
+    [STR_SCHED_INT_4H]        = { "每 4 小时", "Every 4 hours", "4 時間ごと", "4시간마다", "Cada 4 horas", "Каждые 4 ч" },
+    [STR_SCHED_INT_6H]        = { "每 6 小时", "Every 6 hours", "6 時間ごと", "6시간마다", "Cada 6 horas", "Каждые 6 ч" },
+    [STR_SCHED_INT_12H]       = { "每 12 小时", "Every 12 hours", "12 時間ごと", "12시간마다", "Cada 12 horas", "Каждые 12 ч" },
+    [STR_SCHED_INT_24H]       = { "每 24 小时", "Every 24 hours", "24 時間ごと", "24시간마다", "Cada 24 horas", "Каждые 24 ч" },
 
     // Tab 4: Logs
     [STR_LOG_TITLE]        = { "运行日志", "Activity Logs", "動作ログ", "실행 로그", "Registro de actividad", "Журнал событий" },

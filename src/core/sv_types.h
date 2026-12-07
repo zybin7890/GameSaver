@@ -266,6 +266,7 @@ typedef struct SvConfig {
     int max_backups;
     bool backup_all_accounts;
     bool include_uninstalled;
+    bool installed_only;          // Library shows only truly installed games (one-click toggle)
     bool auto_sync_after_backup;
     bool monitor_enabled;
     bool monitor_autostart;

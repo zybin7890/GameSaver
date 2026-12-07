@@ -25,6 +25,7 @@ add_library(sv_core STATIC
     src/core/sv_util.c
     src/core/sv_log.c
     src/core/sv_i18n.c
+    src/core/sv_names.c
     src/core/sv_config.c
     src/core/sv_launcher.c
     src/core/sv_gamedb.c

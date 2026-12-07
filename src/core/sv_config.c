@@ -173,8 +173,12 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "redundant_cloud_backup")) && cJSON_IsBool(it)) {
         cfg->redundant_cloud_backup = cJSON_IsTrue(it);
     }
-    // Scheduled blind periodic backup/sync is permanently disabled; backups run on game exit when saves change.
-    cfg->scheduled_sync_enabled = false;
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "installed_only")) && cJSON_IsBool(it)) {
+        cfg->installed_only = cJSON_IsTrue(it);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "scheduled_sync_enabled")) && cJSON_IsBool(it)) {
+        cfg->scheduled_sync_enabled = cJSON_IsTrue(it);
+    }
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "scheduled_type")) && cJSON_IsNumber(it)) {
         cfg->scheduled_type = (it->valueint == SV_SCHED_TYPE_DAILY_AT) ? SV_SCHED_TYPE_DAILY_AT : SV_SCHED_TYPE_INTERVAL;
     }
@@ -323,6 +327,7 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON_AddNumberToObject(root, "max_backups", cfg->max_backups);
     cJSON_AddBoolToObject(root, "backup_all_accounts", cfg->backup_all_accounts);
     cJSON_AddBoolToObject(root, "include_uninstalled", cfg->include_uninstalled);
+    cJSON_AddBoolToObject(root, "installed_only", cfg->installed_only);
     cJSON_AddBoolToObject(root, "auto_sync_after_backup", cfg->auto_sync_after_backup);
     cJSON_AddBoolToObject(root, "monitor_enabled", cfg->monitor_enabled);
     cJSON_AddBoolToObject(root, "monitor_autostart", cfg->monitor_autostart);

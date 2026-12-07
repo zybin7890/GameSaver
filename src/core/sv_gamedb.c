@@ -1,6 +1,7 @@
 #include "sv_gamedb.h"
 #include "sv_config.h"
 #include "sv_launcher.h"
+#include "sv_names.h"
 
 #include <ctype.h>
 #include <shlobj.h>
@@ -32,8 +33,8 @@ int sv_compare_detected_games(const SvDetectedGame *a, const SvDetectedGame *b, 
     }
     if (cmp) return cmp;
 
-    const char *an = a->entry.zh_cn[0] ? a->entry.zh_cn : a->entry.title;
-    const char *bn = b->entry.zh_cn[0] ? b->entry.zh_cn : b->entry.title;
+    const char *an = sv_game_display_name(&a->entry);
+    const char *bn = sv_game_display_name(&b->entry);
     wchar_t aw[SV_MAX_NAME], bw[SV_MAX_NAME];
     sv_utf8_to_wide_buf(an, aw, SV_MAX_NAME);
     sv_utf8_to_wide_buf(bn, bw, SV_MAX_NAME);
@@ -1193,6 +1194,201 @@ static DWORD WINAPI deep_scan_worker(LPVOID param) {
     return 0;
 }
 
+// Steam stores each game's cloud-synced save under userdata\<uid>\<appid>\remote.
+// Back that folder up directly for every app that has real files there, even when the
+// game DB has no entry (or an entry that points elsewhere).
+static bool steam_userdata_app_skipped(const char *appid) {
+    static const char *const skip[] = { "0", "7", "241100", "760", "228980", "431960", "config", nullptr };
+    for (size_t i = 0; skip[i]; ++i) if (strcmp(appid, skip[i]) == 0) return true;
+    for (const char *p = appid; *p; ++p) if (*p < '0' || *p > '9') return true;
+    return false;
+}
+
+static bool is_numeric_uid_dir(const char *name) {
+    if (!name || !name[0] || strcmp(name, "0") == 0) return false;
+    for (const char *p = name; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    return true;
+}
+
+static void populate_latest_backup_str(const SvConfig *cfg, const char *game_id, char *out, size_t cap) {
+    if (!cfg || !game_id || !out || cap == 0) return;
+    out[0] = '\0';
+    char gdir[SV_MAX_PATH];
+    sv_path_join(gdir, sizeof(gdir), cfg->backup_dir, game_id);
+    for (char *c = gdir + strlen(cfg->backup_dir); *c; ++c) {
+        if (*c == ':') *c = '_';
+    }
+    if (!sv_dir_exists(gdir)) return;
+    char pat[SV_MAX_PATH];
+    sv_path_join(pat, sizeof(pat), gdir, "*");
+    wchar_t *wp = sv_utf8_to_wide(pat);
+    if (!wp) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char latest[32] = "";
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char name[32];
+        sv_wide_to_utf8_buf(fd.cFileName, name, sizeof(name));
+        if (strcmp(name, latest) > 0) sv_strlcpy(latest, name, sizeof(latest));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    sv_strlcpy(out, latest, cap);
+}
+
+static void scan_one_steam_userdata_uid(const SvGameDb *db, const SvLauncherInfo *launcher, const SvConfig *cfg,
+                                        const SvStrList *mon_en, const SvStrList *mon_dis,
+                                        const char *ud_root, const char *uid,
+                                        SvDetectedGame **res, size_t *cnt, size_t *cap) {
+    char ud[SV_MAX_PATH], pat[SV_MAX_PATH];
+    sv_path_join(ud, sizeof(ud), ud_root, uid);
+    sv_path_normalize_win(ud);
+    if (!sv_dir_exists(ud)) return;
+    sv_path_join(pat, sizeof(pat), ud, "*");
+    wchar_t *wp = sv_utf8_to_wide(pat);
+    if (!wp) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char appid[32];
+        sv_wide_to_utf8_buf(fd.cFileName, appid, sizeof(appid));
+        if (appid[0] == '.' || steam_userdata_app_skipped(appid)) continue;
+
+        char remote[SV_MAX_PATH], app_dir[SV_MAX_PATH];
+        sv_path_join(app_dir, sizeof(app_dir), ud, appid);
+        sv_path_join(remote, sizeof(remote), app_dir, "remote");
+        uint64_t sz = 0, mt = 0, files = 0;
+        if (!sv_dir_exists(remote)) continue;
+        sv_walk_stats(remote, true, &sz, &mt, &files);
+        if (sz == 0 || files == 0) continue;
+
+        char gid[SV_MAX_ID];
+        snprintf(gid, sizeof(gid), "steam_%s", appid);
+        SvDetectedGame *existing = nullptr;
+        for (size_t i = 0; i < *cnt && !existing; ++i) {
+            const SvGameEntry *e = &(*res)[i].entry;
+            if (strcmp(e->id, gid) == 0 || strcmp(e->steam_id, appid) == 0) existing = &(*res)[i];
+        }
+
+        SvResolvedPath rp = {0};
+        snprintf(rp.template_str, sizeof(rp.template_str), "{{p|steam}}\\userdata\\%s\\%s\\remote", uid, appid);
+        sv_strlcpy(rp.final_template, rp.template_str, sizeof(rp.final_template));
+        sv_strlcpy(rp.resolved, remote, sizeof(rp.resolved));
+        rp.type = SV_PATH_DIR;
+        rp.size_bytes = sz;
+        rp.mtime_ms = mt;
+
+        if (existing) {
+            bool covered = false;
+            for (size_t i = 0; i < existing->path_count && !covered; ++i) {
+                covered = resolved_path_nested(&rp, &existing->paths[i]) ||
+                          resolved_path_nested(&existing->paths[i], &rp);
+            }
+            if (covered) continue;
+            SvResolvedPath *np = (SvResolvedPath *)realloc(existing->paths, (existing->path_count + 1) * sizeof(SvResolvedPath));
+            if (!np) continue;
+            existing->paths = np;
+            existing->paths[existing->path_count++] = rp;
+            existing->save_size += sz;
+            if (mt > existing->latest_mtime_ms) existing->latest_mtime_ms = mt;
+            continue;
+        }
+
+        SvDetectedGame d = {0};
+        sv_strlist_init(&d.entry.win_templates);
+        sv_strlist_init(&d.entry.reg_templates);
+        sv_strlist_init(&d.entry.exe_names);
+        sv_strlcpy(d.entry.id, gid, sizeof(d.entry.id));
+        sv_strlcpy(d.entry.steam_id, appid, sizeof(d.entry.steam_id));
+        sv_strlcpy(d.entry.platform, "Steam", sizeof(d.entry.platform));
+        snprintf(d.entry.title, sizeof(d.entry.title), "Steam App %s", appid);
+        if (db) {
+            for (size_t k = 0; k < db->count; ++k) {
+                const SvGameEntry *de = &db->entries[k];
+                if (strcmp(de->steam_id, appid) != 0 && strcmp(de->id, gid) != 0) continue;
+                if (de->title[0]) sv_strlcpy(d.entry.title, de->title, sizeof(d.entry.title));
+                sv_strlcpy(d.entry.zh_cn, de->zh_cn, sizeof(d.entry.zh_cn));
+                sv_strlcpy(d.entry.install_folder, de->install_folder, sizeof(d.entry.install_folder));
+                if (de->gog_id[0]) sv_strlcpy(d.entry.gog_id, de->gog_id, sizeof(d.entry.gog_id));
+                for (size_t x = 0; x < de->exe_names.count; ++x) sv_strlist_push(&d.entry.exe_names, de->exe_names.items[x]);
+                break;
+            }
+        }
+        for (size_t k = 0; k < launcher->steam_app_ids.count; ++k) {
+            if (strcmp(launcher->steam_app_ids.items[k], appid) != 0) continue;
+            if (k < launcher->steam_app_names.count) sv_strlcpy(d.entry.title, launcher->steam_app_names.items[k], sizeof(d.entry.title));
+            if (k < launcher->steam_app_dirs.count) {
+                sv_strlcpy(d.entry.install_path, launcher->steam_app_dirs.items[k], sizeof(d.entry.install_path));
+                d.entry.is_installed = sv_dir_exists(d.entry.install_path);
+            }
+            break;
+        }
+        if (!d.entry.is_installed) {
+            d.entry.is_installed = sv_launcher_find_install(launcher, d.entry.install_folder, appid,
+                                                            d.entry.install_path, sizeof(d.entry.install_path));
+        }
+        if (d.entry.is_installed && d.entry.exe_names.count == 0) {
+            sv_discover_game_exes(d.entry.install_path, &d.entry.exe_names);
+        }
+        d.entry.auto_monitor = !(mon_dis && sv_strlist_contains_ci(mon_dis, gid));
+        if (mon_en && sv_strlist_contains_ci(mon_en, gid)) d.entry.auto_monitor = true;
+        sv_strlist_push(&d.entry.win_templates, rp.template_str);
+        d.paths = (SvResolvedPath *)calloc(1, sizeof(SvResolvedPath));
+        if (!d.paths) { sv_game_entry_free(&d.entry); continue; }
+        d.paths[0] = rp;
+        d.path_count = 1;
+        d.save_size = sz;
+        d.latest_mtime_ms = mt;
+        populate_latest_backup_str(cfg, gid, d.latest_backup_str, sizeof(d.latest_backup_str));
+        if (!push_detected_game(res, cnt, cap, &d)) { free(d.paths); sv_game_entry_free(&d.entry); }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void scan_steam_userdata_remote(const SvGameDb *db, const SvLauncherInfo *launcher, const SvConfig *cfg,
+                                       const SvStrList *mon_en, const SvStrList *mon_dis,
+                                       SvDetectedGame **res, size_t *cnt, size_t *cap) {
+    if (!launcher || !launcher->steam_path[0]) return;
+    char ud_root[SV_MAX_PATH];
+    sv_path_join(ud_root, sizeof(ud_root), launcher->steam_path, "userdata");
+    sv_path_normalize_win(ud_root);
+    if (!sv_dir_exists(ud_root)) return;
+
+    if (!cfg->backup_all_accounts && launcher->steam_account_id[0]) {
+        char primary[SV_MAX_PATH];
+        sv_path_join(primary, sizeof(primary), ud_root, launcher->steam_account_id);
+        if (sv_dir_exists(primary)) {
+            scan_one_steam_userdata_uid(db, launcher, cfg, mon_en, mon_dis, ud_root, launcher->steam_account_id, res, cnt, cap);
+            return;
+        }
+    }
+
+    char pat[SV_MAX_PATH];
+    sv_path_join(pat, sizeof(pat), ud_root, "*");
+    wchar_t *wp = sv_utf8_to_wide(pat);
+    if (!wp) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wp, &fd);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char uid[64];
+        sv_wide_to_utf8_buf(fd.cFileName, uid, sizeof(uid));
+        if (!is_numeric_uid_dir(uid)) continue;
+        scan_one_steam_userdata_uid(db, launcher, cfg, mon_en, mon_dis, ud_root, uid, res, cnt, cap);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 void sv_scan_games(const SvGameDb *db, const SvLauncherInfo *launcher, const SvConfig *cfg,
                    const SvGameEntry *custom_games, size_t custom_count, bool deep_scan,
                    SvDetectedGame **out_games, size_t *out_count) {
@@ -1253,6 +1449,8 @@ void sv_scan_games(const SvGameDb *db, const SvLauncherInfo *launcher, const SvC
         }
     }
 
+    scan_steam_userdata_remote(db, launcher, cfg, &mon_en, &mon_dis, &res, &cnt, &cap);
+
     if (custom_games) {
         for (size_t i = 0; i < custom_count; ++i) {
             SvDetectedGame det;
@@ -1265,6 +1463,7 @@ void sv_scan_games(const SvGameDb *db, const SvLauncherInfo *launcher, const SvC
     sv_strlist_free(&mon_en);
     sv_strlist_free(&mon_dis);
 
+    sv_names_apply(res, cnt);
     *out_games = res;
     *out_count = cnt;
 }

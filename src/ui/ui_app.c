@@ -6,6 +6,7 @@
 #include "sv_i18n.h"
 #include "sv_launcher.h"
 #include "sv_log.h"
+#include "sv_names.h"
 #include "sv_poster.h"
 
 #include <imm.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 extern bool ui_pick_folder_dialog(HWND owner, const wchar_t *title, char *out_path, size_t cap);
 extern bool ui_pick_file_dialog(HWND owner, bool save_mode, const wchar_t *filter, const wchar_t *def_ext,
@@ -117,7 +119,9 @@ typedef enum HitAction {
     ACT_WEBDAV_PRESET,
     ACT_TOGGLE_WD_PASS_VIS,
     ACT_TOGGLE_SCHED_ENABLED,
+    ACT_SET_SCHED_TYPE,
     ACT_RUN_SCHED_NOW,
+    ACT_TOGGLE_INSTALLED_ONLY,
     ACT_SYNC_ALL_NOW,
     ACT_TOGGLE_WD,
     ACT_TEST_WD,
@@ -295,6 +299,7 @@ typedef struct AppState {
     volatile LONG scan_seq;
     volatile LONG agent_poll_busy;
     volatile LONG sched_worker_busy;
+    volatile LONG names_fetch_busy;
     volatile LONG prog_task_active;
     LONG applied_scan_seq;
     SRWLOCK db_lock;
@@ -350,6 +355,14 @@ typedef struct AppState {
         float card_en_vel[3];
         float card_en_target[3];
 
+        float sched_en;
+        float sched_en_vel;
+        float sched_en_target;
+
+        float sched_seg_pos;
+        float sched_seg_vel;
+        float sched_seg_target;
+
         float card_adv[2];
         float card_adv_vel[2];
         float card_adv_target[2];
@@ -376,6 +389,7 @@ typedef struct AppState {
 
 static AppState g_app;
 static void sync_edits_from_state(void);
+static void rebuild_display_order(void);
 static void notify_agent_reload_async(void);
 static void add_hit(float x, float y, float w, float h, HitAction act, int idx, const char *sarg);
 static bool is_hovered(float x, float y, float w, float h);
@@ -417,6 +431,7 @@ static void apply_language_live(SvLang lang, bool save_cfg) {
     if (save_cfg) {
         sv_config_save(&g_app.cfg, nullptr);
     }
+    rebuild_display_order();
     if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
 
@@ -486,6 +501,10 @@ static void anim_init_from_state(void) {
     g_app.anim.card_en[0] = g_app.anim.card_en_target[0] = g_app.cfg.gdrive.enabled ? 1.0f : 0.0f;
     g_app.anim.card_en[1] = g_app.anim.card_en_target[1] = g_app.cfg.onedrive.enabled ? 1.0f : 0.0f;
     g_app.anim.card_en[2] = g_app.anim.card_en_target[2] = g_app.cfg.webdav.enabled ? 1.0f : 0.0f;
+    g_app.anim.sched_en = g_app.anim.sched_en_target = g_app.cfg.scheduled_sync_enabled ? 1.0f : 0.0f;
+    g_app.anim.sched_en_vel = 0.0f;
+    g_app.anim.sched_seg_pos = g_app.anim.sched_seg_target = (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT) ? 1.0f : 0.0f;
+    g_app.anim.sched_seg_vel = 0.0f;
     g_app.anim.card_adv[0] = g_app.anim.card_adv_target[0] = g_app.gd_show_advanced ? 1.0f : 0.0f;
     g_app.anim.card_adv[1] = g_app.anim.card_adv_target[1] = g_app.od_show_advanced ? 1.0f : 0.0f;
 
@@ -545,6 +564,26 @@ static void anim_sync_cloud_targets(void) {
         if (!anim_system_enabled()) {
             g_app.anim.seg_pos = seg_t;
             g_app.anim.seg_vel = 0.0f;
+        } else {
+            anim_kick();
+        }
+    }
+    float sch_t = g_app.cfg.scheduled_sync_enabled ? 1.0f : 0.0f;
+    if (fabsf(sch_t - g_app.anim.sched_en_target) > 0.001f) {
+        g_app.anim.sched_en_target = sch_t;
+        if (!anim_system_enabled()) {
+            g_app.anim.sched_en = sch_t;
+            g_app.anim.sched_en_vel = 0.0f;
+        } else {
+            anim_kick();
+        }
+    }
+    float sseg_t = (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT) ? 1.0f : 0.0f;
+    if (fabsf(sseg_t - g_app.anim.sched_seg_target) > 0.001f) {
+        g_app.anim.sched_seg_target = sseg_t;
+        if (!anim_system_enabled()) {
+            g_app.anim.sched_seg_pos = sseg_t;
+            g_app.anim.sched_seg_vel = 0.0f;
         } else {
             anim_kick();
         }
@@ -699,6 +738,8 @@ static void anim_tick(void) {
     }
 
     // 6. Card enable/collapse & advanced accordion springs (omega=22, zeta=1.0)
+    if (anim_step_spring(&g_app.anim.sched_en, &g_app.anim.sched_en_vel, g_app.anim.sched_en_target, 22.0f, 1.0f, dt)) any = true;
+    if (anim_step_spring(&g_app.anim.sched_seg_pos, &g_app.anim.sched_seg_vel, g_app.anim.sched_seg_target, 26.0f, 1.0f, dt)) any = true;
     for (int i = 0; i < 3; ++i) {
         if (anim_step_spring(&g_app.anim.card_en[i], &g_app.anim.card_en_vel[i], g_app.anim.card_en_target[i], 22.0f, 1.0f, dt)) any = true;
         float spd = (g_app.anim.card_hov_target[i] > g_app.anim.card_hov[i]) ? 10.0f : 6.0f;
@@ -1500,6 +1541,76 @@ static void ensure_backup_posters(bool allow_network) {
     start_poster_fetch_batch(jobs, job_cnt);
 }
 
+static const char *backup_group_display_name(const SvBackupGameGroup *g, char *buf, size_t cap) {
+    if (!g || !buf || cap == 0) return "";
+    char target_norm[SV_MAX_ID];
+    normalize_poster_id(g->game_id, target_norm, sizeof(target_norm));
+    for (size_t i = 0; i < g_app.detected_count; ++i) {
+        char norm[SV_MAX_ID];
+        normalize_poster_id(g_app.detected[i].entry.id, norm, sizeof(norm));
+        if (sv_strcasecmp(norm, target_norm) == 0) {
+            const char *dn = sv_game_display_name(&g_app.detected[i].entry);
+            if (dn && dn[0]) {
+                sv_strlcpy(buf, dn, cap);
+                return buf;
+            }
+        }
+    }
+    sv_names_resolve_id(g->game_id, g->game_title, buf, cap);
+    if (!buf[0]) sv_strlcpy(buf, g->game_title[0] ? g->game_title : g->game_id, cap);
+    return buf;
+}
+
+typedef struct NamesFetchJob {
+    char ids[64][32];
+    size_t count;
+} NamesFetchJob;
+
+static DWORD WINAPI names_fetch_thread(LPVOID param) {
+    NamesFetchJob *job = (NamesFetchJob *)param;
+    bool any = false;
+    for (size_t i = 0; i < job->count && g_app.hwnd; ++i) {
+        if (sv_names_fetch(job->ids[i])) {
+            any = true;
+            if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_NAMES_READY, 0, 0);
+        }
+        Sleep(120);
+    }
+    free(job);
+    InterlockedExchange(&g_app.names_fetch_busy, 0);
+    if (any && g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_NAMES_READY, 0, 0);
+    return 0;
+}
+
+static void start_async_names_fetch(void) {
+    if (g_app.detected_count == 0) return;
+    if (InterlockedCompareExchange(&g_app.names_fetch_busy, 1, 0) != 0) return;
+    NamesFetchJob *job = (NamesFetchJob *)calloc(1, sizeof(NamesFetchJob));
+    if (!job) {
+        InterlockedExchange(&g_app.names_fetch_busy, 0);
+        return;
+    }
+    job->count = sv_names_missing(g_app.detected, g_app.detected_count, job->ids, 64);
+    if (job->count == 0) {
+        free(job);
+        InterlockedExchange(&g_app.names_fetch_busy, 0);
+        return;
+    }
+    HANDLE ht = CreateThread(nullptr, 0, names_fetch_thread, job, 0, nullptr);
+    if (ht) {
+        CloseHandle(ht);
+    } else {
+        free(job);
+        InterlockedExchange(&g_app.names_fetch_busy, 0);
+    }
+}
+
+void ui_app_on_names_ready(void) {
+    sv_names_apply(g_app.detected, g_app.detected_count);
+    rebuild_display_order();
+    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+}
+
 void ui_app_on_poster_ready(WPARAM wParam, LPARAM lParam) {
     PosterReadyMsg *msg = (PosterReadyMsg *)lParam;
     if (!msg) return;
@@ -1756,7 +1867,7 @@ static DWORD WINAPI parallel_backup_worker(LPVOID param) {
         SvProgressInfo pinfo = {0};
         pinfo.phase = SV_PROG_LOCAL_BACKUP;
         sv_strlcpy(pinfo.mode_label, "本地并行备份", sizeof(pinfo.mode_label));
-        sv_strlcpy(pinfo.cur_game_title, e->zh_cn[0] ? e->zh_cn : e->title, sizeof(pinfo.cur_game_title));
+        sv_strlcpy(pinfo.cur_game_title, sv_game_display_name(e), sizeof(pinfo.cur_game_title));
         sv_strlcpy(pinfo.cur_provider, "本地存储", sizeof(pinfo.cur_provider));
         pinfo.cur_done = (int)ctx->games[idx].path_count;
         pinfo.cur_total = (int)ctx->games[idx].path_count;
@@ -1967,8 +2078,9 @@ static DWORD WINAPI async_worker_thread(LPVOID param) {
         res->updated_last_sched_unix = job->cfg.last_scheduled_run_unix;
         if (st == SV_OK) {
             if (job->cfg.scheduled_action == SV_SCHED_BACKUP_AND_UPLOAD) {
-                snprintf(res->msg, sizeof(res->msg), "定时备份上传完成: 备份 %d 款，上传 %d 个%s",
-                         sres.games_backed_up, sres.uploaded, sres.cloud_skipped ? "（未启用网盘）" : "");
+                snprintf(res->msg, sizeof(res->msg), "定时备份上传完成: 新建 %d 款（检查 %d 款），上传 %d 个%s",
+                         sres.games_created, sres.games_backed_up, sres.uploaded,
+                         sres.cloud_skipped ? "（未启用网盘）" : "");
             } else {
                 snprintf(res->msg, sizeof(res->msg), "定时%s完成: 上传 %d 个，下载 %d 个",
                          job->cfg.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR ? "双向同步" : "仅上传",
@@ -2244,6 +2356,7 @@ void ui_app_on_worker_done(WPARAM wParam, LPARAM lParam) {
             g_app.detected_count = res->new_det_cnt;
             reload_backups_and_sync_state_ex(false);
             rebuild_poster_cache();
+            start_async_names_fetch();
             res->reload_backups = false;
         }
     } else if (res->task == WTASK_UPDATE_DB && res->has_new_db) {
@@ -2688,9 +2801,25 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     float rx = cx + cw;
+    size_t matched_cnt = 0;
+    for (size_t k = 0; k < g_app.display_order_count; ++k) {
+        const SvDetectedGame *dg = &g_app.detected[g_app.display_order[k]];
+        const char *dn = sv_game_display_name(&dg->entry);
+        if (g_app.cfg.installed_only && !dg->entry.is_installed) continue;
+        if (!platform_matches_filter(dg->entry.platform, g_app.platform_filter)) continue;
+        if (g_app.search_query[0] &&
+            !sv_strcasestr(dn, g_app.search_query) &&
+            !sv_strcasestr(dg->entry.title, g_app.search_query) &&
+            !sv_strcasestr(dg->entry.zh_cn, g_app.search_query)) {
+            continue;
+        }
+        ++matched_cnt;
+    }
     char stat[128];
-    snprintf(stat, sizeof(stat), "%zu", g_app.detected_count);
-    draw_badge(pal, cx + title_w + 4.0f, cy + 7.0f, 44.0f, 18.0f, stat, pal->accent, pal->badge_bg);
+    if (matched_cnt != g_app.detected_count) snprintf(stat, sizeof(stat), "%zu / %zu", matched_cnt, g_app.detected_count);
+    else snprintf(stat, sizeof(stat), "%zu", g_app.detected_count);
+    float stat_w = ui_btn_w(g_app.ren.tf_caption_bold, stat, 16.0f, 44.0f);
+    draw_badge(pal, cx + title_w + 4.0f, cy + 7.0f, stat_w, 18.0f, stat, pal->accent, pal->badge_bg);
 
     const char *vlbl = sv_tr(STR_LIB_VIEW_LABEL);
     float vlbl_w = ui_btn_w(g_app.ren.tf_caption, vlbl, 8.0f, 38.0f);
@@ -2751,8 +2880,16 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
         {sv_tr(STR_LIB_ALL_PLATFORMS), 0}, {"Steam", 1}, {"Epic", 2}, {"EA", 3},
         {"Ubisoft", 4}, {"Rockstar", 5}, {"Xbox", 6}, {"Other", 7},
     };
-    draw_dropdown(pal, DD_PLATFORM_FILTER, plat_lbl_x + plbl_w + 4.0f, filter_y, 152, 28, nullptr,
+    float plat_dd_x = plat_lbl_x + plbl_w + 4.0f;
+    draw_dropdown(pal, DD_PLATFORM_FILTER, plat_dd_x, filter_y, 152, 28, nullptr,
                   kPlatItems, 8, g_app.platform_filter, true);
+
+    const char *inst_lbl = sv_tr(STR_LIB_INSTALLED_ONLY);
+    float w_inst = ui_btn_w(g_app.ren.tf_body_bold, inst_lbl, 38.0f, 98.0f);
+    draw_button_ex(pal, plat_dd_x + 162.0f, filter_y, w_inst, 28.0f, inst_lbl,
+                   g_app.cfg.installed_only ? 0xE73E : 0xE71C, 0.0f,
+                   g_app.cfg.installed_only ? 1.0f : 0.0f, false, false,
+                   ACT_TOGGLE_INSTALLED_ONLY, 0, nullptr);
 
     float list_y = filter_y + 38.0f;
     float list_h = ch - (list_y - cy);
@@ -2773,11 +2910,13 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
         for (size_t k = 0; k < count; ++k) {
             size_t i = g_app.display_order[k];
             const SvDetectedGame *dg = &g_app.detected[i];
-            const char *disp_name = dg->entry.zh_cn[0] ? dg->entry.zh_cn : dg->entry.title;
+            const char *disp_name = sv_game_display_name(&dg->entry);
+            if (g_app.cfg.installed_only && !dg->entry.is_installed) continue;
             if (!platform_matches_filter(dg->entry.platform, g_app.platform_filter)) continue;
             if (g_app.search_query[0] &&
                 !sv_strcasestr(disp_name, g_app.search_query) &&
-                !sv_strcasestr(dg->entry.title, g_app.search_query)) {
+                !sv_strcasestr(dg->entry.title, g_app.search_query) &&
+                !sv_strcasestr(dg->entry.zh_cn, g_app.search_query)) {
                 continue;
             }
 
@@ -2852,11 +2991,13 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
         for (size_t k = 0; k < count; ++k) {
             size_t i = g_app.display_order[k];
             const SvDetectedGame *dg = &g_app.detected[i];
-            const char *disp_name = dg->entry.zh_cn[0] ? dg->entry.zh_cn : dg->entry.title;
+            const char *disp_name = sv_game_display_name(&dg->entry);
+            if (g_app.cfg.installed_only && !dg->entry.is_installed) continue;
             if (!platform_matches_filter(dg->entry.platform, g_app.platform_filter)) continue;
             if (g_app.search_query[0] &&
                 !sv_strcasestr(disp_name, g_app.search_query) &&
-                !sv_strcasestr(dg->entry.title, g_app.search_query)) {
+                !sv_strcasestr(dg->entry.title, g_app.search_query) &&
+                !sv_strcasestr(dg->entry.zh_cn, g_app.search_query)) {
                 continue;
             }
 
@@ -2984,10 +3125,12 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
                 ui_fill_round_rect(&g_app.ren, cx + 8, gy + 13, 3.0f, 28, 1.5f, pal->accent);
             }
 
+            char gdisp[SV_MAX_NAME];
+            backup_group_display_name(g, gdisp, sizeof(gdisp));
             const PosterSlot *ps = find_poster_slot_by_id(g->game_id);
-            draw_poster_artwork(ps, g->game_title, cx + 16, gy + 5, 32, 44, 4.0f);
+            draw_poster_artwork(ps, gdisp, cx + 16, gy + 5, 32, 44, 4.0f);
 
-            ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, g->game_title, cx + 56, gy + 7, left_w - 68, 20,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, gdisp, cx + 56, gy + 7, left_w - 68, 20,
                          pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             char meta[64], sz[32];
             sv_format_size(g->total_size, sz, sizeof(sz));
@@ -3006,7 +3149,9 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
         // Game-level actions ONLY (removed redundant "还原选中版本")
         float w_up  = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_UPLOAD_CLOUD), 24.0f, 100.0f);
         float w_exp = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_HIST_EXPORT_ALL), 24.0f, 96.0f);
-        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, g->game_title, right_x, top_y, right_w - w_up - w_exp - 20.0f, 28,
+        char gdisp[SV_MAX_NAME];
+        backup_group_display_name(g, gdisp, sizeof(gdisp));
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, gdisp, right_x, top_y, right_w - w_up - w_exp - 20.0f, 28,
                      pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         draw_button(pal, right_x + right_w - w_up - w_exp - 8.0f, top_y, w_exp, 28, sv_tr(STR_HIST_EXPORT_ALL), false, false, ACT_EXPORT_GAME_BACKUPS_ZIP, g_app.selected_restore_group, g->game_id);
@@ -3391,7 +3536,180 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
 
     draw_toggle(pal, bx + bw - 60.0f, y + (hero_h - 20.0f) * 0.5f,
                 g_app.cfg.redundant_cloud_backup, ACT_TOGGLE_REDUNDANT_CLOUD, 0, nullptr);
-    y += hero_h + 20.0f;
+    y += hero_h + 14.0f;
+
+    // ------------------------------------------------------------------
+    // 2b. Scheduled / Daily-Timepoint Backup Card (Zero Duplicate Controls)
+    // ------------------------------------------------------------------
+    {
+        float sch_t = g_app.anim.sched_en;
+        if (sch_t < 0.0f) sch_t = 0.0f;
+        if (sch_t > 1.0f) sch_t = 1.0f;
+        float sch_base_h = 68.0f;
+        float sch_body_h = 54.0f;
+        float sch_card_h = sch_base_h + sch_t * sch_body_h;
+
+        ui_fill_round_rect(&g_app.ren, bx, y, bw, sch_card_h, 8.0f, pal->card_bg);
+        ui_draw_round_rect(&g_app.ren, bx, y, bw, sch_card_h, 8.0f, pal->card_border, 1.0f);
+
+        // Clock icon tile (40x40)
+        D2D1_COLOR_F tile_bg = g_app.cfg.scheduled_sync_enabled ? pal->badge_bg : pal->neutral_pill_bg;
+        D2D1_COLOR_F tile_fg = g_app.cfg.scheduled_sync_enabled ? pal->accent : pal->text_secondary;
+        ui_fill_round_rect(&g_app.ren, bx + 20.0f, y + 14.0f, 40.0f, 40.0f, 9.0f, tile_bg);
+        ui_draw_icon(&g_app.ren, 0xE823, bx + 20.0f, y + 14.0f, 40.0f, 40.0f, tile_fg);
+
+        const char *stitle = sv_tr(STR_SCHED_TITLE);
+        float stitle_w = ui_btn_w(g_app.ren.tf_heading, stitle, 10.0f, 110.0f);
+        ui_draw_text(&g_app.ren, g_app.ren.tf_heading, stitle, col_x, y + 14.0f, stitle_w, 22.0f,
+                     g_app.cfg.scheduled_sync_enabled ? pal->text_primary : pal->text_secondary,
+                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Live status pill (Disabled OR next scheduled run time)
+        char spill[128] = "";
+        if (!g_app.cfg.scheduled_sync_enabled) {
+            sv_strlcpy(spill, sv_tr(STR_CLOUD_STATUS_DISABLED), sizeof(spill));
+            float pw = ui_btn_w(g_app.ren.tf_caption_bold, spill, 24.0f, 68.0f);
+            draw_status_pill(pal, col_x + stitle_w + 4.0f, y + 15.0f, pw, 20.0f, spill,
+                             pal->text_tertiary, pal->text_secondary, pal->neutral_pill_bg);
+        } else {
+            uint64_t nxt = sv_schedule_next_run_unix(&g_app.cfg, sv_now_unix_sec());
+            char next_hm[16] = "--:--";
+            if (nxt > 0) {
+                time_t tt = (time_t)nxt;
+                struct tm lt = {0};
+                if (localtime_s(&lt, &tt) == 0) {
+                    snprintf(next_hm, sizeof(next_hm), "%02d:%02d", lt.tm_hour, lt.tm_min);
+                }
+            }
+            if (g_app.cfg.scheduled_type == SV_SCHED_TYPE_DAILY_AT) {
+                snprintf(spill, sizeof(spill), "%s %02d:%02d · %s %s",
+                         sv_tr(STR_SCHED_DAILY_AT), g_app.cfg.scheduled_hour, g_app.cfg.scheduled_minute,
+                         sv_tr(STR_SCHED_NEXT), next_hm);
+            } else {
+                const char *ilbl = nullptr;
+                switch (g_app.cfg.scheduled_interval_min) {
+                    case 15:   ilbl = sv_tr(STR_SCHED_INT_15M); break;
+                    case 30:   ilbl = sv_tr(STR_SCHED_INT_30M); break;
+                    case 60:   ilbl = sv_tr(STR_SCHED_INT_1H);  break;
+                    case 120:  ilbl = sv_tr(STR_SCHED_INT_2H);  break;
+                    case 240:  ilbl = sv_tr(STR_SCHED_INT_4H);  break;
+                    case 360:  ilbl = sv_tr(STR_SCHED_INT_6H);  break;
+                    case 720:  ilbl = sv_tr(STR_SCHED_INT_12H); break;
+                    case 1440: ilbl = sv_tr(STR_SCHED_INT_24H); break;
+                    default:   break;
+                }
+                if (ilbl) {
+                    snprintf(spill, sizeof(spill), "%s · %s %s", ilbl, sv_tr(STR_SCHED_NEXT), next_hm);
+                } else {
+                    snprintf(spill, sizeof(spill), "%d min · %s %s",
+                             g_app.cfg.scheduled_interval_min, sv_tr(STR_SCHED_NEXT), next_hm);
+                }
+            }
+            float pw = ui_btn_w(g_app.ren.tf_caption_bold, spill, 24.0f, 110.0f);
+            draw_status_pill(pal, col_x + stitle_w + 4.0f, y + 15.0f, pw, 20.0f, spill,
+                             pal->success, pal->success, pal->success_bg);
+        }
+
+        // Subtitle
+        const char *act_desc = (g_app.cfg.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR)
+                                   ? sv_tr(STR_SCHED_ACT_BIDIR)
+                                   : (g_app.cfg.scheduled_action == SV_SCHED_CLOUD_UPLOAD_ONLY
+                                          ? sv_tr(STR_SCHED_ACT_UP_ONLY)
+                                          : sv_tr(STR_SCHED_ACT_BACKUP_UP));
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, act_desc, col_x, y + 38.0f, col_w - 220.0f, 18.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Right controls: [Run Now] (when enabled) + Toggle
+        if (g_app.cfg.scheduled_sync_enabled) {
+            const char *run_lbl = sv_tr(STR_SCHED_RUN_NOW);
+            float w_run = ui_btn_w(g_app.ren.tf_body, run_lbl, 34.0f, 88.0f);
+            draw_button_ex(pal, bx + bw - 60.0f - w_run - 12.0f, y + 19.0f, w_run, 30.0f,
+                           run_lbl, 0xE768, 0.0f, 0.0f, false, false, ACT_RUN_SCHED_NOW, 0, nullptr);
+        }
+        draw_toggle(pal, bx + bw - 60.0f, y + 24.0f, g_app.cfg.scheduled_sync_enabled,
+                    ACT_TOGGLE_SCHED_ENABLED, 0, nullptr);
+
+        // Collapsible single-row configuration (ONLY ONE value control per mode — zero duplication)
+        if (sch_t > 0.02f) {
+            ui_push_clip(&g_app.ren, bx, y + sch_base_h - 2.0f, bw, sch_card_h - sch_base_h + 2.0f);
+            float row_y = y + sch_base_h;
+            ui_draw_line(&g_app.ren, bx + 20.0f, row_y, bx + bw - 20.0f, row_y, pal->divider, 1.0f);
+            float ctrl_y = row_y + 11.0f;
+            bool row_vis = (sch_t > 0.65f) && (ctrl_y + 30.0f > clip_top) && (ctrl_y < clip_top + clip_h);
+
+            // 1) 2-way Segmented Trigger Switch: [ Interval | Daily time ]
+            const char *t0_lbl = sv_tr(STR_SCHED_BY_INTERVAL);
+            const char *t1_lbl = sv_tr(STR_SCHED_DAILY_AT);
+            float t_half = fmaxf(ui_btn_w(g_app.ren.tf_body_bold, t0_lbl, 22.0f, 76.0f),
+                                 ui_btn_w(g_app.ren.tf_body_bold, t1_lbl, 22.0f, 76.0f));
+            float t_seg_w = t_half * 2.0f + 4.0f;
+            float t_seg_x = col_x;
+            D2D1_COLOR_F tseg_bg = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.045f} : (D2D1_COLOR_F){0,0,0,0.045f};
+            ui_fill_round_rect(&g_app.ren, t_seg_x, ctrl_y, t_seg_w, 30.0f, 6.0f, tseg_bg);
+            ui_draw_round_rect(&g_app.ren, t_seg_x, ctrl_y, t_seg_w, 30.0f, 6.0f, pal->layer_border, 1.0f);
+            float ssp = g_app.anim.sched_seg_pos;
+            if (ssp < 0.0f) ssp = 0.0f;
+            if (ssp > 1.0f) ssp = 1.0f;
+            float t_thumb_x = t_seg_x + 2.0f + ssp * t_half;
+            D2D1_COLOR_F t_thumb_bg = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.12f} : (D2D1_COLOR_F){1,1,1,0.96f};
+            ui_fill_round_rect(&g_app.ren, t_thumb_x, ctrl_y + 2.0f, t_half, 26.0f, 4.0f, t_thumb_bg);
+            if (!pal->is_dark) {
+                ui_draw_round_rect(&g_app.ren, t_thumb_x, ctrl_y + 2.0f, t_half, 26.0f, 4.0f, pal->card_border, 0.8f);
+            }
+            ui_draw_text(&g_app.ren, ssp < 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                         t0_lbl, t_seg_x + 2.0f, ctrl_y, t_half, 30.0f,
+                         ui_lerp_color(pal->text_primary, pal->text_secondary, ssp),
+                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ui_draw_text(&g_app.ren, ssp >= 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                         t1_lbl, t_seg_x + 2.0f + t_half, ctrl_y, t_half, 30.0f,
+                         ui_lerp_color(pal->text_secondary, pal->text_primary, ssp),
+                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            add_hit(t_seg_x, ctrl_y, t_half + 2.0f, 30.0f, ACT_SET_SCHED_TYPE, SV_SCHED_TYPE_INTERVAL, nullptr);
+            add_hit(t_seg_x + t_half + 2.0f, ctrl_y, t_half + 2.0f, 30.0f, ACT_SET_SCHED_TYPE, SV_SCHED_TYPE_DAILY_AT, nullptr);
+
+            // 2) Mutually exclusive value control
+            float val_x = t_seg_x + t_seg_w + 12.0f;
+            if (g_app.cfg.scheduled_type == SV_SCHED_TYPE_INTERVAL) {
+                DropdownItem kIntItems[8] = {
+                    {sv_tr(STR_SCHED_INT_15M), 15},
+                    {sv_tr(STR_SCHED_INT_30M), 30},
+                    {sv_tr(STR_SCHED_INT_1H),  60},
+                    {sv_tr(STR_SCHED_INT_2H),  120},
+                    {sv_tr(STR_SCHED_INT_4H),  240},
+                    {sv_tr(STR_SCHED_INT_6H),  360},
+                    {sv_tr(STR_SCHED_INT_12H), 720},
+                    {sv_tr(STR_SCHED_INT_24H), 1440},
+                };
+                char custom_int_lbl[32] = "";
+                bool in_presets = false;
+                for (int k = 0; k < 8; ++k) {
+                    if (kIntItems[k].value == g_app.cfg.scheduled_interval_min) { in_presets = true; break; }
+                }
+                if (!in_presets) snprintf(custom_int_lbl, sizeof(custom_int_lbl), "%d min", g_app.cfg.scheduled_interval_min);
+                draw_dropdown(pal, DD_SCHED_PRESET, val_x, ctrl_y, 136.0f, 30.0f,
+                              in_presets ? nullptr : custom_int_lbl,
+                              kIntItems, 8, g_app.cfg.scheduled_interval_min, row_vis);
+            } else {
+                draw_textbox(pal, EDIT_SCHED_HOUR, val_x, ctrl_y, 48.0f, 30.0f, "22", row_vis);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, ":", val_x + 48.0f, ctrl_y, 14.0f, 30.0f,
+                             pal->text_primary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw_textbox(pal, EDIT_SCHED_MIN, val_x + 62.0f, ctrl_y, 48.0f, 30.0f, "00", row_vis);
+            }
+
+            // 3) Right-aligned Action Mode Dropdown
+            DropdownItem kActItems[3] = {
+                {sv_tr(STR_SCHED_ACT_BACKUP_UP), SV_SCHED_BACKUP_AND_UPLOAD},
+                {sv_tr(STR_SCHED_ACT_UP_ONLY),   SV_SCHED_CLOUD_UPLOAD_ONLY},
+                {sv_tr(STR_SCHED_ACT_BIDIR),     SV_SCHED_CLOUD_SYNC_BIDIR},
+            };
+            float act_dd_w = 154.0f;
+            draw_dropdown(pal, DD_SCHED_ACTION, bx + bw - 20.0f - act_dd_w, ctrl_y, act_dd_w, 30.0f,
+                          nullptr, kActItems, 3, (int)g_app.cfg.scheduled_action, row_vis);
+
+            ui_pop_clip(&g_app.ren);
+        }
+        y += sch_card_h + 18.0f;
+    }
 
     // Section Label
     ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_PROVIDERS_HEADING), bx + 2.0f, y, 220.0f, 20.0f,
@@ -4556,16 +4874,27 @@ static void execute_hit(const HitBox *hb) {
                 show_toast(0, "暂无可备份的游戏");
                 break;
             }
+            size_t take = 0;
+            for (size_t i = 0; i < g_app.detected_count; ++i) {
+                if (g_app.cfg.installed_only && !g_app.detected[i].entry.is_installed) continue;
+                ++take;
+            }
+            if (take == 0) {
+                show_toast(0, "当前筛选条件下暂无可备份的游戏");
+                break;
+            }
             WorkerJob *job = (WorkerJob *)calloc(1, sizeof(WorkerJob));
             if (!job) break;
             job->task = WTASK_BACKUP_ALL;
             job->cfg = g_app.cfg;
-            job->batch_games = (SvDetectedGame *)calloc(g_app.detected_count, sizeof(SvDetectedGame));
+            job->batch_games = (SvDetectedGame *)calloc(take, sizeof(SvDetectedGame));
             if (!job->batch_games) { free(job); break; }
+            size_t wi = 0;
             for (size_t i = 0; i < g_app.detected_count; ++i) {
-                job->batch_games[i] = clone_detected_game(&g_app.detected[i]);
+                if (g_app.cfg.installed_only && !g_app.detected[i].entry.is_installed) continue;
+                job->batch_games[wi++] = clone_detected_game(&g_app.detected[i]);
             }
-            job->batch_count = g_app.detected_count;
+            job->batch_count = wi;
             spawn_worker_job(job, "正在并行批量备份所有检测到存档的游戏...");
             break;
         }
@@ -4577,9 +4906,7 @@ static void execute_hit(const HitBox *hb) {
                 job->cfg = g_app.cfg;
                 job->single_game = clone_detected_game(&g_app.detected[hb->idx]);
                 job->has_single_game = true;
-                const char *nm = g_app.detected[hb->idx].entry.zh_cn[0]
-                                     ? g_app.detected[hb->idx].entry.zh_cn
-                                     : g_app.detected[hb->idx].entry.title;
+                const char *nm = sv_game_display_name(&g_app.detected[hb->idx].entry);
                 char msg[160];
                 snprintf(msg, sizeof(msg), "正在后台备份《%.80s》...", nm);
                 spawn_worker_job(job, msg);
@@ -4760,7 +5087,7 @@ static void execute_hit(const HitBox *hb) {
         case ACT_EXPORT_LIVE_GAME_ZIP:
             if (hb->idx >= 0 && hb->idx < (int)g_app.detected_count) {
                 const SvDetectedGame *dg = &g_app.detected[hb->idx];
-                const char *nm = dg->entry.zh_cn[0] ? dg->entry.zh_cn : dg->entry.title;
+                const char *nm = sv_game_display_name(&dg->entry);
                 char clean_nm[128], ver[32], init_nm[192], out_zip[SV_MAX_PATH];
                 sv_strlcpy(clean_nm, nm, sizeof(clean_nm));
                 for (char *p = clean_nm; *p; ++p) {
@@ -4786,7 +5113,7 @@ static void execute_hit(const HitBox *hb) {
             if (g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int)g_app.backup_group_count) {
                 const SvBackupGameGroup *g = &g_app.backups[g_app.selected_restore_group];
                 char clean_nm[128], ver[32], init_nm[192], out_zip[SV_MAX_PATH];
-                sv_strlcpy(clean_nm, g->game_title[0] ? g->game_title : g->game_id, sizeof(clean_nm));
+                backup_group_display_name(g, clean_nm, sizeof(clean_nm));
                 for (char *p = clean_nm; *p; ++p) {
                     if (*p == ':' || *p == '/' || *p == '\\' || *p == '*' || *p == '?' || *p == '"' || *p == '<' || *p == '>' || *p == '|') *p = '_';
                 }
@@ -4809,7 +5136,7 @@ static void execute_hit(const HitBox *hb) {
                 if (hb->idx >= 0 && hb->idx < (int)g->version_count) {
                     const SvBackupVersion *v = &g->versions[hb->idx];
                     char clean_nm[128], init_nm[192], out_zip[SV_MAX_PATH];
-                    sv_strlcpy(clean_nm, g->game_title[0] ? g->game_title : g->game_id, sizeof(clean_nm));
+                    backup_group_display_name(g, clean_nm, sizeof(clean_nm));
                     for (char *p = clean_nm; *p; ++p) {
                         if (*p == ':' || *p == '/' || *p == '\\' || *p == '*' || *p == '?' || *p == '"' || *p == '<' || *p == '>' || *p == '|') *p = '_';
                     }
@@ -4896,6 +5223,11 @@ static void execute_hit(const HitBox *hb) {
         case ACT_TOGGLE_WD_PASS_VIS:
             g_app.wd_pass_revealed = !g_app.wd_pass_revealed;
             break;
+        case ACT_TOGGLE_INSTALLED_ONLY:
+            g_app.cfg.installed_only = !g_app.cfg.installed_only;
+            g_app.scroll_y[TAB_BACKUP] = 0;
+            sv_config_save(&g_app.cfg, nullptr);
+            break;
         case ACT_TOGGLE_SCHED_ENABLED:
             g_app.cfg.scheduled_sync_enabled = !g_app.cfg.scheduled_sync_enabled;
             if (g_app.cfg.scheduled_sync_enabled) {
@@ -4903,9 +5235,20 @@ static void execute_hit(const HitBox *hb) {
             }
             sv_config_save(&g_app.cfg, nullptr);
             notify_agent_reload_async();
+            anim_sync_cloud_targets();
             show_toast(0, g_app.cfg.scheduled_sync_enabled
-                              ? "已开启定时同步 / 上传备份"
-                              : "已关闭定时同步 / 上传备份");
+                              ? "已开启定时 / 定点备份"
+                              : "已关闭定时 / 定点备份");
+            break;
+        case ACT_SET_SCHED_TYPE:
+            g_app.cfg.scheduled_type = (hb->idx == SV_SCHED_TYPE_DAILY_AT)
+                                           ? SV_SCHED_TYPE_DAILY_AT : SV_SCHED_TYPE_INTERVAL;
+            g_app.cfg.scheduled_anchor_unix = sv_now_unix_sec();
+            format_numeric_edit_from_cfg(EDIT_SCHED_HOUR);
+            format_numeric_edit_from_cfg(EDIT_SCHED_MIN);
+            sv_config_save(&g_app.cfg, nullptr);
+            notify_agent_reload_async();
+            anim_sync_cloud_targets();
             break;
         case ACT_RUN_SCHED_NOW: {
             if (g_app.agent_status.connected && g_app.agent_status.sched_running) {

@@ -7,6 +7,7 @@
 #include "sv_i18n.h"
 #include "sv_launcher.h"
 #include "sv_log.h"
+#include "sv_names.h"
 #include "sv_poster.h"
 #include "cJSON.h"
 
@@ -1234,7 +1235,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
     CHECK(sv_config_save(&def_cfg, scfg_path), "Save scheduled config");
     SvConfig loaded = {0};
     CHECK(sv_config_load(&loaded, scfg_path) &&
-          loaded.scheduled_sync_enabled == false &&
+          loaded.scheduled_sync_enabled == true &&
           loaded.scheduled_type == SV_SCHED_TYPE_DAILY_AT &&
           loaded.scheduled_interval_min == 30 &&
           loaded.scheduled_hour == 21 &&
@@ -1242,7 +1243,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
           loaded.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR &&
           loaded.scheduled_anchor_unix == 1796149000ULL &&
           loaded.last_scheduled_run_unix == 1796150000ULL,
-          "Load scheduled config forces scheduled_sync_enabled=false while preserving metadata");
+          "Load scheduled config preserves scheduled_sync_enabled=true and metadata");
 
     // Clamping test
     char sclamp_path[SV_MAX_PATH];
@@ -1477,17 +1478,54 @@ static void test_scheduled_sync_and_progress(const char *root) {
     bool launched = sv_agent_launch_if_needed();
     CHECK(launched, "Launch isolated gamesaver_agent.exe for scheduled E2E");
     if (launched) {
-        // Blind periodic scheduled sync is intentionally disabled; verify agent stays idle without blind backup.
-        Sleep(1200);
-        SvBackupGameGroup *bg = nullptr;
-        size_t bgc = 0;
-        CHECK(sv_list_backups(&acfg, &bg, &bgc) && bgc == 0,
-              "Background agent does not run blind periodic scheduled backups");
-        sv_backup_groups_free(bg, bgc);
+        SvConfig loaded_acfg;
+        CHECK(sv_config_load(&loaded_acfg, nullptr) && loaded_acfg.scheduled_sync_enabled,
+              "scheduled_sync_enabled=true persists through sv_config_save/sv_config_load");
+
+        // Wait up to 15s for due scheduled backup+upload to back up custom_sched_1 automatically in agent
+        bool ran = false;
+        for (int w = 0; w < 75; ++w) {
+            SvBackupGameGroup *bg = nullptr;
+            size_t bgc = 0;
+            if (sv_list_backups(&acfg, &bg, &bgc)) {
+                for (size_t gi = 0; gi < bgc; ++gi) {
+                    if (strcmp(bg[gi].game_id, "custom_sched_1") == 0 && bg[gi].version_count >= 1) {
+                        ran = true;
+                        break;
+                    }
+                }
+            }
+            sv_backup_groups_free(bg, bgc);
+            if (ran) break;
+            Sleep(200);
+        }
+        CHECK(ran, "Background agent automatically runs due scheduled backup+upload");
+
+        // Wait for sched_running to settle before testing subsequent RUN_SCHED dedup
+        for (int w = 0; w < 50; ++w) {
+            SvAgentStatus st_ag = {0};
+            if (sv_agent_query_status(&st_ag) && st_ag.connected && !st_ag.sched_running) break;
+            Sleep(200);
+        }
 
         char reply[64] = "";
         CHECK(sv_agent_send_cmd("RUN_SCHED", reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0,
-              "Agent safely acknowledges legacy RUN_SCHED IPC command");
+              "Agent acknowledges RUN_SCHED IPC command");
+        Sleep(1000);
+        SvBackupGameGroup *bg2 = nullptr;
+        size_t bgc2 = 0;
+        size_t custom_vers = 0;
+        if (sv_list_backups(&acfg, &bg2, &bgc2)) {
+            for (size_t gi = 0; gi < bgc2; ++gi) {
+                if (strcmp(bg2[gi].game_id, "custom_sched_1") == 0) {
+                    custom_vers = bg2[gi].version_count;
+                    break;
+                }
+            }
+        }
+        CHECK(custom_vers == 1,
+              "Subsequent RUN_SCHED skips unchanged save (SHA-256 dedup, no duplicate version)");
+        sv_backup_groups_free(bg2, bgc2);
 
         sv_agent_send_cmd("QUIT", nullptr, 0);
         Sleep(250);
@@ -2222,6 +2260,114 @@ static void test_v110_rclone_logs_sha256_integrity_i18n(const char *root) {
     CHECK(all_lang_ok, "All 6 languages (zh-CN, en, ja, ko, es, ru) have non-empty strings for every SvStrId");
 }
 
+static void test_userdata_bilingual_installed_and_3cloud_parallel(const char *root) {
+    printf("--- test_userdata_bilingual_installed_and_3cloud_parallel ---\n");
+    char uroot[SV_MAX_PATH], fake_steam[SV_MAX_PATH], remote_dir[SV_MAX_PATH], sav_file[SV_MAX_PATH];
+    sv_path_join(uroot, sizeof(uroot), root, "UserdataTest");
+    sv_path_join(fake_steam, sizeof(fake_steam), uroot, "Steam");
+    sv_path_join(remote_dir, sizeof(remote_dir), fake_steam, "userdata\\12345\\2407270\\remote");
+    sv_ensure_dir(remote_dir);
+    sv_path_join(sav_file, sizeof(sav_file), remote_dir, "slot0.sav");
+    sv_write_entire_file(sav_file, "AI_LIMIT_SAVE", 13);
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    sv_strlcpy(li.steam_path, fake_steam, sizeof(li.steam_path));
+    sv_strlcpy(li.steam_account_id, "12345", sizeof(li.steam_account_id));
+
+    SvGameDb empty_db;
+    sv_gamedb_init(&empty_db);
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), uroot, "Backups");
+    cfg.installed_only = true;
+    cfg.scheduled_sync_enabled = true;
+    char cfg_path[SV_MAX_PATH];
+    sv_path_join(cfg_path, sizeof(cfg_path), uroot, "cfg.json");
+    CHECK(sv_config_save(&cfg, cfg_path), "Save config with installed_only & scheduled_sync_enabled");
+    SvConfig cfg_reloaded;
+    CHECK(sv_config_load(&cfg_reloaded, cfg_path) && cfg_reloaded.installed_only && cfg_reloaded.scheduled_sync_enabled,
+          "Reload config preserves installed_only=true and scheduled_sync_enabled=true");
+
+    SvDetectedGame *det = nullptr;
+    size_t det_cnt = 0;
+    sv_scan_games(&empty_db, &li, &cfg, nullptr, 0, false, &det, &det_cnt);
+    CHECK(det_cnt == 1 && strcmp(det[0].entry.id, "steam_2407270") == 0 &&
+          !det[0].entry.is_installed && det[0].save_size == 13,
+          "Steam userdata/<uid>/<appid>/remote discovered directly even when uninstalled and DB empty");
+
+    if (det_cnt == 1) {
+        sv_i18n_set_lang(SV_LANG_ZH_CN);
+        CHECK(strcmp(sv_game_display_name(&det[0].entry), "无限机兵") == 0,
+              "Game name follows zh-CN -> Chinese (无限机兵)");
+        sv_i18n_set_lang(SV_LANG_EN);
+        CHECK(strcmp(sv_game_display_name(&det[0].entry), "AI Limit") == 0,
+              "Game name follows en -> English (AI Limit)");
+        sv_i18n_set_lang(SV_LANG_JA);
+        CHECK(strcmp(sv_game_display_name(&det[0].entry), "AI Limit") == 0,
+              "Game name under non-Chinese UI (ja) stays English only (AI Limit)");
+        char rbuf[128] = "";
+        sv_i18n_set_lang(SV_LANG_ZH_CN);
+        sv_names_resolve_id("steam_2407270", "AI Limit", rbuf, sizeof(rbuf));
+        CHECK(strcmp(rbuf, "无限机兵") == 0, "sv_names_resolve_id resolves zh-CN for History tab");
+        sv_i18n_set_lang(SV_LANG_EN);
+        sv_names_resolve_id("steam_2407270", "无限机兵", rbuf, sizeof(rbuf));
+        CHECK(strcmp(rbuf, "AI Limit") == 0, "sv_names_resolve_id resolves English for History tab");
+        sv_i18n_set_lang(SV_LANG_ZH_CN);
+    }
+
+    // Simultaneous 3-cloud parallel upload: Local OneDrive + Local Google Drive + Mock WebDAV
+    if (det_cnt == 1) {
+        char ver[32] = "", err[256] = "";
+        bool created = false;
+        CHECK(sv_backup_game_ex2(&cfg, &det[0], ver, sizeof(ver), nullptr, nullptr, 0, 1,
+                                 &created, true, err, sizeof(err)) == SV_OK && created,
+              "Backup userdata-discovered game locally");
+
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        MockDav md = {0};
+        sv_path_join(md.root_dir, sizeof(md.root_dir), uroot, "Dav3");
+        sv_ensure_dir(md.root_dir);
+        md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+        bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
+        listen(md.srv, 16);
+        int alen = sizeof(addr);
+        getsockname(md.srv, (struct sockaddr *)&addr, &alen);
+        md.port = ntohs(addr.sin_port);
+        HANDLE h_dav = CreateThread(nullptr, 0, mock_dav_thread, &md, 0, nullptr);
+
+        char loc_od[SV_MAX_PATH], loc_gd[SV_MAX_PATH], msg[256] = "";
+        sv_path_join(loc_od, sizeof(loc_od), uroot, "OD3");
+        sv_path_join(loc_gd, sizeof(loc_gd), uroot, "GD3");
+        sv_ensure_dir(loc_od);
+        sv_ensure_dir(loc_gd);
+        cfg.redundant_cloud_backup = true;
+        cfg.webdav.enabled = true;
+        snprintf(cfg.webdav.url, sizeof(cfg.webdav.url), "http://127.0.0.1:%d/GameSaver", md.port);
+        sv_strlcpy(cfg.webdav.username, "u", sizeof(cfg.webdav.username));
+        sv_strlcpy(cfg.webdav.password, "p", sizeof(cfg.webdav.password));
+        sv_onedrive_bind_local_dir(&cfg.onedrive, loc_od, msg, sizeof(msg));
+        sv_gdrive_bind_local_dir(&cfg.gdrive, loc_gd, msg, sizeof(msg));
+
+        int up = 0, down = 0;
+        CHECK(sv_cloud_sync_all(&cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof(msg)) == SV_OK && up == 3,
+              "Simultaneous 3-cloud upload (OneDrive + Google Drive + WebDAV) uploads all 3 in one pass");
+
+        InterlockedExchange(&md.stop, 1);
+        WaitForSingleObject(h_dav, 2000);
+        CloseHandle(h_dav);
+        closesocket(md.srv);
+        WSACleanup();
+    }
+
+    sv_detected_games_free(det, det_cnt);
+    sv_gamedb_free(&empty_db);
+    sv_launcher_free(&li);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && strcmp(argv[1], "--dummy-game") == 0) {
@@ -2268,6 +2414,7 @@ int main(int argc, char **argv) {
     test_pack_cache_zip_reuse(root);
     test_backup_ex2_noise_and_cloud_auto_route(root);
     test_v110_rclone_logs_sha256_integrity_i18n(root);
+    test_userdata_bilingual_installed_and_3cloud_parallel(root);
 
     sv_remove_tree(root);
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);

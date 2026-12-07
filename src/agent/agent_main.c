@@ -401,7 +401,7 @@ static void scan_running_processes(void) {
 }
 
 
-[[maybe_unused]] static DWORD WINAPI scheduled_task_thread(LPVOID param) {
+static DWORD WINAPI scheduled_task_thread(LPVOID param) {
     bool forced = (param != nullptr);
     SvConfig cfg_copy;
     sv_config_load(&cfg_copy, nullptr);
@@ -454,11 +454,13 @@ static void scan_running_processes(void) {
             LeaveCriticalSection(&g_agent.lock);
 
             if (st == SV_OK) {
-                char msg[240];
-                snprintf(msg, sizeof(msg), "定时任务完成: 备份 %d 款, 上传 %d 个, 下载 %d 个",
-                         sres.games_backed_up, sres.uploaded, sres.downloaded);
-                agent_log("%s", msg);
-                show_tray_balloon("Game Saver 定时任务完成", msg);
+                if (forced || sres.games_created > 0 || sres.uploaded > 0 || sres.downloaded > 0) {
+                    char msg[240];
+                    snprintf(msg, sizeof(msg), "定时任务完成: 新备份 %d 款, 上传 %d 个, 下载 %d 个",
+                             sres.games_created, sres.uploaded, sres.downloaded);
+                    agent_log("%s", msg);
+                    show_tray_balloon("Game Saver 定时任务完成", msg);
+                }
             } else {
                 agent_log("定时任务失败: %s", err[0] ? err : "网络或配置异常");
                 show_tray_balloon("Game Saver 定时任务异常", err[0] ? err : "请检查云端设置");
@@ -506,8 +508,20 @@ static DWORD WINAPI monitor_thread(LPVOID param) {
             LeaveCriticalSection(&g_agent.lock);
         }
 
-        // Periodic blind scheduled backup/sync removed: backups run strictly after game exit when saves change.
-        (void)InterlockedExchange(&g_agent.sched_force_flag, 0);
+        bool force_sched = (InterlockedExchange(&g_agent.sched_force_flag, 0) != 0);
+        bool due_sched = !InterlockedCompareExchange(&g_agent.paused, 0, 0) &&
+                         g_agent.cfg.scheduled_sync_enabled &&
+                         sv_schedule_is_due(&g_agent.cfg, sv_now_unix_sec());
+        if ((force_sched || due_sched) &&
+            InterlockedCompareExchange(&g_agent.sched_busy, 1, 0) == 0) {
+            HANDLE h_sched = CreateThread(nullptr, 0, scheduled_task_thread,
+                                          force_sched ? (LPVOID)1 : nullptr, 0, nullptr);
+            if (h_sched) {
+                CloseHandle(h_sched);
+            } else {
+                InterlockedExchange(&g_agent.sched_busy, 0);
+            }
+        }
 
         DWORD poll = g_agent.cfg.monitor_poll_ms >= 500 ? (DWORD)g_agent.cfg.monitor_poll_ms : 2000;
         HANDLE waits[33];

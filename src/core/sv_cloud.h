@@ -50,6 +50,7 @@ SvStatus sv_cloud_sync_all_ex(SvConfig *cfg, SvCloudProvider provider_filter, Sv
 
 typedef struct SvScheduleResult {
     int games_backed_up;
+    int games_created;
     int uploaded;
     int downloaded;
     bool cloud_skipped;

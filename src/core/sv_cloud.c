@@ -3355,6 +3355,7 @@ typedef struct CloudPoolCtx {
     const char *mode_label;
     ProviderSyncSlot *slots;
     SRWLOCK stat_lock;
+    SRWLOCK build_lock;
     SvProgressFn prog_fn;
     void *prog_ctx;
     char gdrive_root_id[128];
@@ -3383,7 +3384,7 @@ typedef struct CloudPoolCtx {
     volatile LONG next_del;
 } CloudPoolCtx;
 
-static int get_or_add_game_progress(CloudPoolCtx *ctx, const char *game_id, const char *title) {
+static int get_or_add_game_progress_nolock(CloudPoolCtx *ctx, const char *game_id, const char *title) {
     for (size_t i = 0; i < ctx->gitem_count; ++i) {
         if (sv_strcasecmp(ctx->gitems[i].game_id, game_id) == 0) {
             if (title && title[0] && sv_strcasecmp(ctx->gitems[i].game_title, game_id) == 0) {
@@ -3405,6 +3406,13 @@ static int get_or_add_game_progress(CloudPoolCtx *ctx, const char *game_id, cons
     sv_strlcpy(ge->game_id, game_id, sizeof(ge->game_id));
     sv_strlcpy(ge->game_title, (title && title[0]) ? title : game_id, sizeof(ge->game_title));
     return idx;
+}
+
+static int get_or_add_game_progress(CloudPoolCtx *ctx, const char *game_id, const char *title) {
+    AcquireSRWLockExclusive(&ctx->build_lock);
+    int r = get_or_add_game_progress_nolock(ctx, game_id, title);
+    ReleaseSRWLockExclusive(&ctx->build_lock);
+    return r;
 }
 
 static void emit_cloud_progress(CloudPoolCtx *ctx, SvProgressPhase phase, int game_prog_idx, SvCloudProvider prov) {
@@ -3451,7 +3459,7 @@ static void record_slot_error(CloudPoolCtx *ctx, int slot_idx, SvStatus st, cons
     ReleaseSRWLockExclusive(&ctx->stat_lock);
 }
 
-static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id, const SvBackupVersion *ver, const char *gdrive_folder_id, const char *replace_id, bool skip_existing_check) {
+static bool enqueue_upload_task_nolock(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id, const SvBackupVersion *ver, const char *gdrive_folder_id, const char *replace_id, bool skip_existing_check) {
     if (ctx->up_count == ctx->up_cap) {
         size_t ncap = ctx->up_cap ? ctx->up_cap * 2 : 32;
         CloudUploadTask *nb = (CloudUploadTask *)realloc(ctx->up_tasks, ncap * sizeof(CloudUploadTask));
@@ -3474,7 +3482,7 @@ static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_i
     return true;
 }
 
-static bool enqueue_download_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id,
+static bool enqueue_download_task_nolock(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id,
                                   const char *rname, const char *remote_id, const char *ver_id) {
     if (ctx->dl_count == ctx->dl_cap) {
         size_t ncap = ctx->dl_cap ? ctx->dl_cap * 2 : 32;
@@ -3497,7 +3505,7 @@ static bool enqueue_download_task(CloudPoolCtx *ctx, int slot_idx, int game_prog
     return true;
 }
 
-static bool enqueue_delete_task(CloudPoolCtx *ctx, int slot_idx, const char *game_id,
+static bool enqueue_delete_task_nolock(CloudPoolCtx *ctx, int slot_idx, const char *game_id,
                                 const char *rname, const char *remote_id) {
     if (ctx->del_count == ctx->del_cap) {
         size_t ncap = ctx->del_cap ? ctx->del_cap * 2 : 32;
@@ -3513,6 +3521,29 @@ static bool enqueue_delete_task(CloudPoolCtx *ctx, int slot_idx, const char *gam
     sv_strlcpy(t->rname, rname, sizeof(t->rname));
     if (remote_id) sv_strlcpy(t->remote_id, remote_id, sizeof(t->remote_id));
     return true;
+}
+
+static bool enqueue_upload_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id, const SvBackupVersion *ver, const char *gdrive_folder_id, const char *replace_id, bool skip_existing_check) {
+    AcquireSRWLockExclusive(&ctx->build_lock);
+    bool r = enqueue_upload_task_nolock(ctx, slot_idx, game_prog_idx, game_id, ver, gdrive_folder_id, replace_id, skip_existing_check);
+    ReleaseSRWLockExclusive(&ctx->build_lock);
+    return r;
+}
+
+static bool enqueue_download_task(CloudPoolCtx *ctx, int slot_idx, int game_prog_idx, const char *game_id,
+                                  const char *rname, const char *remote_id, const char *ver_id) {
+    AcquireSRWLockExclusive(&ctx->build_lock);
+    bool r = enqueue_download_task_nolock(ctx, slot_idx, game_prog_idx, game_id, rname, remote_id, ver_id);
+    ReleaseSRWLockExclusive(&ctx->build_lock);
+    return r;
+}
+
+static bool enqueue_delete_task(CloudPoolCtx *ctx, int slot_idx, const char *game_id,
+                                const char *rname, const char *remote_id) {
+    AcquireSRWLockExclusive(&ctx->build_lock);
+    bool r = enqueue_delete_task_nolock(ctx, slot_idx, game_id, rname, remote_id);
+    ReleaseSRWLockExclusive(&ctx->build_lock);
+    return r;
 }
 
 static DWORD WINAPI cloud_upload_worker(LPVOID param) {
@@ -3898,7 +3929,7 @@ static void run_worker_pool(LPTHREAD_START_ROUTINE fn, LPVOID param, size_t task
         fn(param);
         return;
     }
-    HANDLE hs[16] = {0};
+    HANDLE hs[32] = {0};
     for (size_t i = 1; i < nw; ++i) {
         hs[i] = CreateThread(nullptr, 0, fn, param, 0, nullptr);
     }
@@ -3909,6 +3940,151 @@ static void run_worker_pool(LPTHREAD_START_ROUTINE fn, LPVOID param, size_t task
             CloseHandle(hs[i]);
         }
     }
+}
+
+typedef struct ScanSlotArgs {
+    CloudPoolCtx *cp;
+    SvConfig *cfg;
+    int s;
+    int n_slots;
+    const SvCloudProvider *selected;
+    SvSyncMode mode;
+    const char *single_game_id;
+    const SvBackupGameGroup *groups;
+    size_t gcount;
+    const SvBackupGameGroup *single_grp;
+    const char *mname;
+    int total_scan_games;
+    SvProgressFn prog_fn;
+    void *prog_ctx;
+} ScanSlotArgs;
+
+// One provider's preflight + remote scan. Runs on its own thread so every enabled
+// cloud (OneDrive / Google Drive / WebDAV) is inspected in parallel, never one after another.
+static void cloud_scan_slot_proc(ScanSlotArgs *a) {
+    CloudPoolCtx *cp = a->cp;
+    SvConfig *cfg = a->cfg;
+    int s = a->s;
+    int n_slots = a->n_slots;
+    const SvCloudProvider *selected = a->selected;
+    SvSyncMode mode = a->mode;
+    const char *single_game_id = a->single_game_id;
+    const SvBackupGameGroup *groups = a->groups;
+    size_t gcount = a->gcount;
+    const SvBackupGameGroup *single_grp = a->single_grp;
+    const char *mname = a->mname;
+    int total_scan_games = a->total_scan_games;
+    SvProgressFn prog_fn = a->prog_fn;
+    void *prog_ctx = a->prog_ctx;
+    ProviderSyncSlot *slots = cp->slots;
+        slots[s].provider = selected[s];
+        slots[s].st = SV_OK;
+
+        if (selected[s] == SV_CLOUD_ONEDRIVE && !cfg->onedrive.use_local_sync) {
+            SvStatus tst = onedrive_ensure_valid_token(&cfg->onedrive, slots[s].err, sizeof(slots[s].err));
+            if (tst != SV_OK) { slots[s].st = tst; return; }
+        } else if (selected[s] == SV_CLOUD_GDRIVE && !cfg->gdrive.use_local_sync) {
+            SvStatus tst = gdrive_ensure_valid_token(&cfg->gdrive, slots[s].err, sizeof(slots[s].err));
+            if (tst != SV_OK) { slots[s].st = tst; return; }
+            bool need_create = (single_grp && single_grp->version_count > 0) || (!single_game_id && gcount > 0);
+            if (!gdrive_resolve_remote_root(&cfg->gdrive, need_create, cp->gdrive_root_id, sizeof(cp->gdrive_root_id),
+                                            slots[s].err, sizeof(slots[s].err))) {
+                if (slots[s].err[0]) { slots[s].st = SV_ERR_NET; return; }
+            }
+            if (!single_game_id && cp->gdrive_root_id[0]) {
+                if (!gdrive_load_root_subdirs(&cfg->gdrive, cp->gdrive_root_id,
+                                              &cp->gdrive_sub_names, &cp->gdrive_sub_ids,
+                                              slots[s].err, sizeof(slots[s].err))) {
+                    slots[s].st = SV_ERR_NET;
+                    return;
+                }
+                cp->gdrive_subs_loaded = true;
+                if (cp->gdrive_sub_ids.count > 1) {
+                    cp->gdrive_archive_inventory = gdrive_load_archive_inventory(&cfg->gdrive,
+                        &cp->gdrive_sub_ids, slots[s].err, sizeof(slots[s].err));
+                    if (!cp->gdrive_archive_inventory) {
+                        slots[s].st = SV_ERR_NET;
+                        return;
+                    }
+                }
+            }
+        }
+
+        if (single_game_id) {
+            if (prog_fn) {
+                SvProgressInfo pinfo = {0};
+                pinfo.phase = SV_PROG_CLOUD_SCAN;
+                sv_strlcpy(pinfo.mode_label, mname, sizeof(pinfo.mode_label));
+                sv_strlcpy(pinfo.cur_game_title, (single_grp && single_grp->game_title[0]) ? single_grp->game_title : single_game_id, sizeof(pinfo.cur_game_title));
+                sv_strlcpy(pinfo.cur_provider, provider_display_name(selected[s]), sizeof(pinfo.cur_provider));
+                pinfo.cur_done = s + 1;
+                pinfo.cur_total = n_slots;
+                pinfo.overall_games_done = 0;
+                pinfo.overall_games_total = 1;
+                pinfo.overall_items_done = s;
+                pinfo.overall_items_total = n_slots;
+                prog_fn(prog_ctx, &pinfo);
+            }
+            inspect_game_for_provider(cp, s, mode, single_game_id, single_grp);
+        } else {
+            for (size_t g = 0; g < gcount; ++g) {
+                if (prog_fn) {
+                    SvProgressInfo pinfo = {0};
+                    pinfo.phase = SV_PROG_CLOUD_SCAN;
+                    sv_strlcpy(pinfo.mode_label, mname, sizeof(pinfo.mode_label));
+                    sv_strlcpy(pinfo.cur_game_title, groups[g].game_title[0] ? groups[g].game_title : groups[g].game_id, sizeof(pinfo.cur_game_title));
+                    sv_strlcpy(pinfo.cur_provider, provider_display_name(selected[s]), sizeof(pinfo.cur_provider));
+                    pinfo.cur_done = s + 1;
+                    pinfo.cur_total = n_slots;
+                    pinfo.overall_games_done = (int)g;
+                    pinfo.overall_games_total = total_scan_games;
+                    pinfo.overall_items_done = s * total_scan_games + (int)g;
+                    pinfo.overall_items_total = n_slots * total_scan_games;
+                    prog_fn(prog_ctx, &pinfo);
+                }
+                inspect_game_for_provider(cp, s, mode, groups[g].game_id, &groups[g]);
+            }
+            if (mode == SV_SYNC_BIDIRECTIONAL || cfg->max_backups > 0) {
+                SvStrList rdirs;
+                sv_strlist_init(&rdirs);
+                const SvStrList *rlist = &rdirs;
+                if (selected[s] == SV_CLOUD_WEBDAV) webdav_list_subdirs(&cfg->webdav, &rdirs);
+                else if (selected[s] == SV_CLOUD_ONEDRIVE) {
+                    if (cfg->onedrive.use_local_sync) {
+                        char root[SV_MAX_PATH];
+                        local_cloud_root(&cfg->onedrive, root, sizeof(root));
+                        local_cloud_list_subdirs(root, &rdirs);
+                    } else {
+                        char err[256] = "";
+                        SvStatus st = onedrive_list_children(&cfg->onedrive, nullptr, &rdirs, err, sizeof(err));
+                        if (st != SV_OK) {
+                            record_slot_error(cp, s, st, err);
+                            sv_strlist_free(&rdirs);
+                            return;
+                        }
+                    }
+                }
+                else if (selected[s] == SV_CLOUD_GDRIVE) {
+                    if (cp->gdrive_subs_loaded) rlist = &cp->gdrive_sub_names;
+                    else gdrive_list_subdirs_with_root(&cfg->gdrive, cp->gdrive_root_id, &rdirs);
+                }
+                for (size_t r = 0; r < rlist->count; ++r) {
+                    bool seen_local = false;
+                    for (size_t g = 0; g < gcount; ++g) {
+                        if (sv_strcasecmp(groups[g].game_id, rlist->items[r]) == 0) { seen_local = true; break; }
+                    }
+                    if (!seen_local) {
+                        inspect_game_for_provider(cp, s, mode, rlist->items[r], nullptr);
+                    }
+                }
+                sv_strlist_free(&rdirs);
+            }
+        }
+}
+
+static DWORD WINAPI cloud_scan_slot_thread(LPVOID p) {
+    cloud_scan_slot_proc((ScanSlotArgs *)p);
+    return 0;
 }
 
 static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_filter, SvSyncMode mode,
@@ -3939,118 +4115,48 @@ static SvStatus execute_cloud_sync_pool(SvConfig *cfg, SvCloudProvider provider_
         .mode_label = mname,
         .slots = slots,
         .stat_lock = SRWLOCK_INIT,
+        .build_lock = SRWLOCK_INIT,
         .prog_fn = prog_fn,
         .prog_ctx = prog_ctx,
     };
 
     // 1. Preflight tokens & list files per enabled provider to build upload/download queues
     int total_scan_games = single_game_id ? 1 : (int)(gcount > 0 ? gcount : 1);
+    ScanSlotArgs sargs[3];
+    HANDLE sth[3] = {0};
     for (int s = 0; s < n_slots; ++s) {
+        sargs[s] = (ScanSlotArgs){
+            .cp = &ctx, .cfg = cfg, .s = s, .n_slots = n_slots, .selected = selected, .mode = mode,
+            .single_game_id = single_game_id, .groups = groups, .gcount = gcount, .single_grp = single_grp,
+            .mname = mname, .total_scan_games = total_scan_games, .prog_fn = prog_fn, .prog_ctx = prog_ctx,
+        };
         slots[s].provider = selected[s];
         slots[s].st = SV_OK;
-
-        if (selected[s] == SV_CLOUD_ONEDRIVE && !cfg->onedrive.use_local_sync) {
-            SvStatus tst = onedrive_ensure_valid_token(&cfg->onedrive, slots[s].err, sizeof(slots[s].err));
-            if (tst != SV_OK) { slots[s].st = tst; continue; }
-        } else if (selected[s] == SV_CLOUD_GDRIVE && !cfg->gdrive.use_local_sync) {
-            SvStatus tst = gdrive_ensure_valid_token(&cfg->gdrive, slots[s].err, sizeof(slots[s].err));
-            if (tst != SV_OK) { slots[s].st = tst; continue; }
-            bool need_create = (single_grp && single_grp->version_count > 0) || (!single_game_id && gcount > 0);
-            if (!gdrive_resolve_remote_root(&cfg->gdrive, need_create, ctx.gdrive_root_id, sizeof(ctx.gdrive_root_id),
-                                            slots[s].err, sizeof(slots[s].err))) {
-                if (slots[s].err[0]) { slots[s].st = SV_ERR_NET; continue; }
-            }
-            if (!single_game_id && ctx.gdrive_root_id[0]) {
-                if (!gdrive_load_root_subdirs(&cfg->gdrive, ctx.gdrive_root_id,
-                                              &ctx.gdrive_sub_names, &ctx.gdrive_sub_ids,
-                                              slots[s].err, sizeof(slots[s].err))) {
-                    slots[s].st = SV_ERR_NET;
-                    continue;
-                }
-                ctx.gdrive_subs_loaded = true;
-                if (ctx.gdrive_sub_ids.count > 1) {
-                    ctx.gdrive_archive_inventory = gdrive_load_archive_inventory(&cfg->gdrive,
-                        &ctx.gdrive_sub_ids, slots[s].err, sizeof(slots[s].err));
-                    if (!ctx.gdrive_archive_inventory) {
-                        slots[s].st = SV_ERR_NET;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if (single_game_id) {
-            if (prog_fn) {
-                SvProgressInfo pinfo = {0};
-                pinfo.phase = SV_PROG_CLOUD_SCAN;
-                sv_strlcpy(pinfo.mode_label, mname, sizeof(pinfo.mode_label));
-                sv_strlcpy(pinfo.cur_game_title, (single_grp && single_grp->game_title[0]) ? single_grp->game_title : single_game_id, sizeof(pinfo.cur_game_title));
-                sv_strlcpy(pinfo.cur_provider, provider_display_name(selected[s]), sizeof(pinfo.cur_provider));
-                pinfo.cur_done = s + 1;
-                pinfo.cur_total = n_slots;
-                pinfo.overall_games_done = 0;
-                pinfo.overall_games_total = 1;
-                pinfo.overall_items_done = s;
-                pinfo.overall_items_total = n_slots;
-                prog_fn(prog_ctx, &pinfo);
-            }
-            inspect_game_for_provider(&ctx, s, mode, single_game_id, single_grp);
-        } else {
-            for (size_t g = 0; g < gcount; ++g) {
-                if (prog_fn) {
-                    SvProgressInfo pinfo = {0};
-                    pinfo.phase = SV_PROG_CLOUD_SCAN;
-                    sv_strlcpy(pinfo.mode_label, mname, sizeof(pinfo.mode_label));
-                    sv_strlcpy(pinfo.cur_game_title, groups[g].game_title[0] ? groups[g].game_title : groups[g].game_id, sizeof(pinfo.cur_game_title));
-                    sv_strlcpy(pinfo.cur_provider, provider_display_name(selected[s]), sizeof(pinfo.cur_provider));
-                    pinfo.cur_done = s + 1;
-                    pinfo.cur_total = n_slots;
-                    pinfo.overall_games_done = (int)g;
-                    pinfo.overall_games_total = total_scan_games;
-                    pinfo.overall_items_done = s * total_scan_games + (int)g;
-                    pinfo.overall_items_total = n_slots * total_scan_games;
-                    prog_fn(prog_ctx, &pinfo);
-                }
-                inspect_game_for_provider(&ctx, s, mode, groups[g].game_id, &groups[g]);
-            }
-            if (mode == SV_SYNC_BIDIRECTIONAL || cfg->max_backups > 0) {
-                SvStrList rdirs;
-                sv_strlist_init(&rdirs);
-                const SvStrList *rlist = &rdirs;
-                if (selected[s] == SV_CLOUD_WEBDAV) webdav_list_subdirs(&cfg->webdav, &rdirs);
-                else if (selected[s] == SV_CLOUD_ONEDRIVE) {
-                    if (cfg->onedrive.use_local_sync) {
-                        char root[SV_MAX_PATH];
-                        local_cloud_root(&cfg->onedrive, root, sizeof(root));
-                        local_cloud_list_subdirs(root, &rdirs);
-                    } else {
-                        char err[256] = "";
-                        SvStatus st = onedrive_list_children(&cfg->onedrive, nullptr, &rdirs, err, sizeof(err));
-                        if (st != SV_OK) {
-                            record_slot_error(&ctx, s, st, err);
-                            sv_strlist_free(&rdirs);
-                            continue;
-                        }
-                    }
-                }
-                else if (selected[s] == SV_CLOUD_GDRIVE) {
-                    if (ctx.gdrive_subs_loaded) rlist = &ctx.gdrive_sub_names;
-                    else gdrive_list_subdirs_with_root(&cfg->gdrive, ctx.gdrive_root_id, &rdirs);
-                }
-                for (size_t r = 0; r < rlist->count; ++r) {
-                    bool seen_local = false;
-                    for (size_t g = 0; g < gcount; ++g) {
-                        if (sv_strcasecmp(groups[g].game_id, rlist->items[r]) == 0) { seen_local = true; break; }
-                    }
-                    if (!seen_local) {
-                        inspect_game_for_provider(&ctx, s, mode, rlist->items[r], nullptr);
-                    }
-                }
-                sv_strlist_free(&rdirs);
-            }
-        }
+    }
+    for (int s = 1; s < n_slots; ++s) {
+        sth[s] = CreateThread(nullptr, 0, cloud_scan_slot_thread, &sargs[s], 0, nullptr);
+        if (!sth[s]) cloud_scan_slot_proc(&sargs[s]);
+    }
+    cloud_scan_slot_proc(&sargs[0]);
+    for (int s = 1; s < n_slots; ++s) {
+        if (sth[s]) { WaitForSingleObject(sth[s], INFINITE); CloseHandle(sth[s]); }
     }
 
+    // Interleave queued uploads across providers so all clouds receive data at the same time.
+    if (n_slots > 1 && ctx.up_count > 1) {
+        CloudUploadTask *mixed = (CloudUploadTask *)malloc(ctx.up_count * sizeof(CloudUploadTask));
+        size_t pos[3] = {0, 0, 0}, out = 0;
+        if (mixed) {
+            while (out < ctx.up_count) {
+                for (int s = 0; s < n_slots; ++s) {
+                    while (pos[s] < ctx.up_count && ctx.up_tasks[pos[s]].slot_idx != s) ++pos[s];
+                    if (pos[s] < ctx.up_count) mixed[out++] = ctx.up_tasks[pos[s]++];
+                }
+            }
+            memcpy(ctx.up_tasks, mixed, ctx.up_count * sizeof(CloudUploadTask));
+            free(mixed);
+        }
+    }
     ctx.total_games = (int)ctx.gitem_count;
     ctx.done_games = 0;
     ctx.total_ops = (int)(ctx.up_count + (mode == SV_SYNC_BIDIRECTIONAL ? ctx.dl_count : 0));
@@ -4300,6 +4406,7 @@ typedef struct SchedBackupPoolCtx {
     void *prog_ctx;
     volatile LONG next_idx;
     volatile LONG ok_count;
+    volatile LONG created_count;
     volatile LONG done_count;
     SRWLOCK prog_lock;
     int max_reported_done;
@@ -4340,6 +4447,7 @@ static DWORD WINAPI sched_backup_worker(LPVOID param) {
                                &created, true,
                                err, sizeof(err)) == SV_OK) {
             InterlockedIncrement(&ctx->ok_count);
+            if (created) InterlockedIncrement(&ctx->created_count);
         }
         LONG done = InterlockedIncrement(&ctx->done_count);
         if (ctx->prog_fn) {
@@ -4429,29 +4537,36 @@ SvStatus sv_run_scheduled_task(SvConfig *cfg, const struct SvGameDb *db, const S
             if (nw <= 1) {
                 sched_backup_worker(&bctx);
             } else {
-                HANDLE hs[16] = {0};
+                HANDLE hs[32] = {0};
                 for (size_t i = 0; i < nw; ++i) hs[i] = CreateThread(nullptr, 0, sched_backup_worker, &bctx, 0, nullptr);
                 for (size_t i = 0; i < nw; ++i) {
                     if (hs[i]) { WaitForSingleObject(hs[i], INFINITE); CloseHandle(hs[i]); }
                 }
             }
             res.games_backed_up = (int)bctx.ok_count;
+            res.games_created = (int)bctx.created_count;
         }
         sv_detected_games_free(det, det_cnt);
         if (local_custom) sv_game_entries_free(local_custom, local_custom_cnt);
         if (!launcher) sv_launcher_free(&local_li);
         if (!db) sv_gamedb_free(&local_db);
 
-        if (any_cloud) {
+        // Unchanged saves are skipped silently: only touch the cloud when something new was
+        // written, or when every enabled cloud is a local sync folder (free, no API quota).
+        bool cloud_cheap = (!cfg->gdrive.enabled || cfg->gdrive.use_local_sync) &&
+                           (!cfg->onedrive.enabled || cfg->onedrive.use_local_sync) && !cfg->webdav.enabled;
+        if (any_cloud && (res.games_created > 0 || cloud_cheap)) {
             final_st = sv_cloud_sync_all_ex(cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL,
                                             prog_fn, prog_ctx,
                                             &res.uploaded, &res.downloaded, err_buf, err_cap);
-        } else {
+        } else if (!any_cloud) {
             res.cloud_skipped = true;
         }
-        SV_LOG_INFO("定时任务", "定时备份并上传完成: 备份 %d 款, 上传 %d 个%s",
-                    res.games_backed_up, res.uploaded,
-                    res.cloud_skipped ? " (未启用网盘, 仅本地备份)" : "");
+        if (res.games_created > 0 || res.uploaded > 0 || res.cloud_skipped) {
+            SV_LOG_INFO("定时任务", "定时备份并上传完成: 新备份 %d 款, 上传 %d 个%s",
+                        res.games_created, res.uploaded,
+                        res.cloud_skipped ? " (未启用网盘, 仅本地备份)" : "");
+        }
     } else if (cfg->scheduled_action == SV_SCHED_CLOUD_UPLOAD_ONLY) {
         final_st = sv_cloud_sync_all_ex(cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL,
                                         prog_fn, prog_ctx,
