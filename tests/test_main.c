@@ -8,9 +8,11 @@
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_poster.h"
+#include "cJSON.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <bcrypt.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -508,6 +510,8 @@ typedef struct MockDav {
     SOCKET srv;
     int port;
     char root_dir[SV_MAX_PATH];
+    char expected_auth[128];
+    volatile LONG auth_hits;
     volatile LONG stop;
 } MockDav;
 
@@ -542,6 +546,19 @@ static DWORD WINAPI mock_dav_thread(LPVOID param) {
 
                 char method[32] = "", req_path[512] = "";
                 sscanf(buf, "%31s %511s", method, req_path);
+                if (md->expected_auth[0]) {
+                    char expected_hdr[160];
+                    snprintf(expected_hdr, sizeof(expected_hdr), "Authorization: %s", md->expected_auth);
+                    if (!hdr_end || !sv_strcasestr(buf, expected_hdr) ||
+                        sv_strcasestr(buf, expected_hdr) > hdr_end) {
+                        const char *res = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"GameSaver\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send(cli, res, (int)strlen(res), 0);
+                        free(buf);
+                        closesocket(cli);
+                        continue;
+                    }
+                    InterlockedIncrement(&md->auth_hits);
+                }
                 char disk_path[SV_MAX_PATH];
                 sv_path_join(disk_path, sizeof(disk_path), md->root_dir, req_path[0] == '/' ? req_path + 1 : req_path);
 
@@ -671,6 +688,7 @@ static void test_webdav_sync_roundtrip(const char *root) {
     MockDav md = {0};
     sv_path_join(md.root_dir, sizeof(md.root_dir), root, "WebDavServer");
     sv_ensure_dir(md.root_dir);
+    sv_strlcpy(md.expected_auth, "Basic dTpw", sizeof(md.expected_auth)); // "u:p"
     md.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
     bind(md.srv, (struct sockaddr *)&addr, sizeof(addr));
@@ -702,6 +720,7 @@ static void test_webdav_sync_roundtrip(const char *root) {
     sv_path_join(srv_sv, sizeof(srv_sv), md.root_dir, "GameSaver");
     sv_ensure_dir(srv_sv);
     CHECK(sv_webdav_test(&cfg.webdav, msg, sizeof(msg)) == SV_OK, "WebDAV PROPFIND test OK");
+    CHECK(md.auth_hits > 0, "rclone WebDAV authenticated with real Basic Auth header decoded from sv_obscure_encode");
 
     SvDetectedGame dg = {0};
     sv_strlcpy(dg.entry.id, "custom_dav_1", sizeof(dg.entry.id));
@@ -1812,18 +1831,140 @@ static void test_backup_ex2_noise_and_cloud_auto_route(const char *root) {
     CHECK(!rcfg.gdrive.use_local_sync, "sv_cloud_auto_resolve_modes honors force_api_mode=true");
 }
 
+// Minimal local Mock Google Drive v3 API server to test upload MD5 integrity + corrupt remote DELETE
+typedef struct MockGDrive {
+    SOCKET srv;
+    int port;
+    volatile LONG stop;
+    volatile LONG return_bad_md5;
+    volatile LONG delete_corrupt_count;
+    volatile LONG upload_count;
+    char expected_md5[64];
+    uint64_t expected_size;
+} MockGDrive;
+
+static DWORD WINAPI mock_gdrive_thread(LPVOID param) {
+    MockGDrive *mg = (MockGDrive *)param;
+    while (!InterlockedCompareExchange(&mg->stop, 0, 0)) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(mg->srv, &fds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+        SOCKET cli = accept(mg->srv, nullptr, nullptr);
+        if (cli == INVALID_SOCKET) continue;
+
+        char *buf = (char *)malloc(262144);
+        int total = 0;
+        if (buf) {
+            int r = recv(cli, buf, 262143, 0);
+            if (r > 0) {
+                total = r;
+                buf[total] = '\0';
+                char *hdr_end = strstr(buf, "\r\n\r\n");
+                int content_len = 0;
+                char *cl = (char *)sv_strcasestr(buf, "Content-Length:");
+                if (cl && hdr_end && cl < hdr_end) content_len = atoi(cl + 15);
+                while (hdr_end && (total - (int)(hdr_end + 4 - buf)) < content_len && total < 262140) {
+                    int r2 = recv(cli, buf + total, 262143 - total, 0);
+                    if (r2 <= 0) break;
+                    total += r2;
+                    buf[total] = '\0';
+                }
+                char method[32] = "", req_path[1024] = "";
+                sscanf(buf, "%31s %1023s", method, req_path);
+
+                char body[512] = "{}";
+                const char *status = "200 OK";
+                if (strcmp(method, "DELETE") == 0 && strstr(req_path, "corrupt_file_id_999")) {
+                    InterlockedIncrement(&mg->delete_corrupt_count);
+                    status = "204 No Content";
+                    body[0] = '\0';
+                } else if (strcmp(method, "POST") == 0 && strstr(req_path, "/upload/drive/v3/files")) {
+                    InterlockedIncrement(&mg->upload_count);
+                    if (InterlockedCompareExchange(&mg->return_bad_md5, 0, 0)) {
+                        snprintf(body, sizeof(body),
+                                 "{\"id\":\"corrupt_file_id_999\",\"size\":\"%llu\",\"md5Checksum\":\"00000000000000000000000000000000\"}",
+                                 (unsigned long long)mg->expected_size);
+                    } else {
+                        snprintf(body, sizeof(body),
+                                 "{\"id\":\"good_file_id_777\",\"size\":\"%llu\",\"md5Checksum\":\"%s\"}",
+                                 (unsigned long long)mg->expected_size, mg->expected_md5);
+                    }
+                } else if (strcmp(method, "GET") == 0 && strstr(req_path, "/drive/v3/files")) {
+                    if (strstr(req_path, "GameSaver") || strstr(req_path, "gameSaverRole")) {
+                        sv_strlcpy(body, "{\"files\":[{\"id\":\"root_dir_id\",\"name\":\"GameSaver\",\"mimeType\":\"application/vnd.google-apps.folder\"}]}", sizeof(body));
+                    } else if (strstr(req_path, "custom_gd_test")) {
+                        sv_strlcpy(body, "{\"files\":[{\"id\":\"game_dir_id\",\"name\":\"custom_gd_test\",\"mimeType\":\"application/vnd.google-apps.folder\"}]}", sizeof(body));
+                    } else {
+                        sv_strlcpy(body, "{\"files\":[]}", sizeof(body));
+                    }
+                } else if (strcmp(method, "POST") == 0 && strstr(req_path, "/drive/v3/files")) {
+                    sv_strlcpy(body, "{\"id\":\"created_dir_id\",\"name\":\"folder\",\"mimeType\":\"application/vnd.google-apps.folder\"}", sizeof(body));
+                }
+                char resp[1024];
+                int rn = snprintf(resp, sizeof(resp),
+                                  "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                  status, strlen(body), body);
+                send(cli, resp, rn, 0);
+            }
+            free(buf);
+        }
+        closesocket(cli);
+    }
+    return 0;
+}
+
+static bool run_rclone_reveal(const char *rclone_exe, const char *obscured, char *out_plain, size_t cap) {
+    out_plain[0] = '\0';
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --config NUL reveal \"%s\"", rclone_exe, obscured);
+    wchar_t *wcmd = sv_utf8_to_wide(cmd);
+    if (!wcmd) return false;
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(sa), .bInheritHandle = TRUE };
+    HANDLE hRd = nullptr, hWr = nullptr;
+    if (!CreatePipe(&hRd, &hWr, &sa, 0)) { free(wcmd); return false; }
+    SetHandleInformation(hRd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE, .hStdOutput = hWr, .hStdError = hWr };
+    PROCESS_INFORMATION pi = {0};
+    BOOL ok = CreateProcessW(nullptr, wcmd, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWr);
+    free(wcmd);
+    if (!ok) { CloseHandle(hRd); return false; }
+    char buf[512] = "";
+    DWORD total = 0;
+    for (;;) {
+        DWORD rd = 0;
+        if (!ReadFile(hRd, buf + total, (DWORD)(sizeof(buf) - 1 - total), &rd, nullptr) || rd == 0) break;
+        total += rd;
+        if (total >= sizeof(buf) - 1) break;
+    }
+    buf[total] = '\0';
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(hRd);
+    while (total > 0 && (buf[total - 1] == '\r' || buf[total - 1] == '\n')) buf[--total] = '\0';
+    sv_strlcpy(out_plain, buf, cap);
+    return code == 0;
+}
+
 static void test_v110_rclone_logs_sha256_integrity_i18n(const char *root) {
     printf("--- test_v110_rclone_logs_sha256_integrity_i18n ---\n");
 
-    // 1. sv_obscure_encode <-> sv_obscure_reveal roundtrip + rclone binary discovery
+    // 1. sv_obscure_encode <-> sv_obscure_reveal + real rclone.exe reveal cross-interop
     const char *secret = "P@ssw0rd!_GameSaver_rclone_2026";
-    char obs[256] = "", rev[256] = "";
+    char obs[256] = "", rev[256] = "", rc_rev[256] = "";
     CHECK(sv_obscure_encode(secret, obs, sizeof(obs)) && obs[0] != '\0', "sv_obscure_encode succeeds");
     CHECK(strcmp(obs, secret) != 0, "Obscured password differs from plaintext");
     CHECK(sv_obscure_reveal(obs, rev, sizeof(rev)) && strcmp(rev, secret) == 0, "sv_obscure_reveal recovers exact plaintext");
     char rclone_path[SV_MAX_PATH] = "";
     CHECK(sv_find_rclone_exe(rclone_path, sizeof(rclone_path)) && sv_file_exists(rclone_path),
           "Official rclone.exe discovered on machine");
+    CHECK(run_rclone_reveal(rclone_path, obs, rc_rev, sizeof(rc_rev)) && strcmp(rc_rev, secret) == 0,
+          "Official rclone.exe reveal decodes sv_obscure_encode() output to exact plaintext");
 
     // 2. Log retention (age + total MB) under GAMESAVER_LOG_DIR
     char log_dir[SV_MAX_PATH];
@@ -1916,6 +2057,28 @@ static void test_v110_rclone_logs_sha256_integrity_i18n(const char *root) {
     CHECK(sv_backup_game_ex2(&cfg, &dg, v3, sizeof(v3), nullptr, nullptr, 0, 1, &created3, true, err, sizeof(err)) == SV_OK && created3,
           "1-byte actual save content change triggers new backup");
 
+    // 3b. Legacy backup fallback: strip content_sha256 & replace source_fingerprint with 16-char FNV-1a
+    char v3_game[SV_MAX_PATH], v3_dir[SV_MAX_PATH], v3_info[SV_MAX_PATH];
+    sv_path_join(v3_game, sizeof(v3_game), bak_dir, "custom_sha_test");
+    sv_path_join(v3_dir, sizeof(v3_dir), v3_game, v3);
+    sv_path_join(v3_info, sizeof(v3_info), v3_dir, "backup_info.json");
+    char *info_txt = nullptr;
+    if (sv_read_entire_file(v3_info, &info_txt, nullptr)) {
+        cJSON *ij = cJSON_Parse(info_txt);
+        free(info_txt);
+        if (ij) {
+            cJSON_DeleteItemFromObjectCaseSensitive(ij, "content_sha256");
+            cJSON_ReplaceItemInObjectCaseSensitive(ij, "source_fingerprint", cJSON_CreateString("0123456789abcdef"));
+            char *patched = cJSON_Print(ij);
+            if (patched) { sv_write_entire_file(v3_info, patched, strlen(patched)); free(patched); }
+            cJSON_Delete(ij);
+        }
+    }
+    char v4[32] = "";
+    bool created4 = true;
+    CHECK(sv_backup_game_ex2(&cfg, &dg, v4, sizeof(v4), nullptr, nullptr, 0, 1, &created4, true, err, sizeof(err)) == SV_OK && !created4,
+          "Legacy backup without content_sha256 computes fallback SHA-256 over path1 and skips duplicate backup");
+
     // 4. Local cloud sync folder atomic staging + auto-replace 0-byte corrupt archive
     char sync_root[SV_MAX_PATH], corrupt_dir[SV_MAX_PATH], corrupt_zip[SV_MAX_PATH];
     sv_path_join(sync_root, sizeof(sync_root), root, "LocalCloudIntegrity");
@@ -1937,6 +2100,114 @@ static void test_v110_rclone_logs_sha256_integrity_i18n(const char *root) {
     CHECK(sv_read_entire_file(corrupt_zip, &zbuf, &zlen) && zlen > 32,
           "Replaced archive in local cloud sync folder is non-empty and valid");
     free(zbuf);
+
+    // 4b. Google Drive OAuth API upload MD5 integrity verification + corrupt remote DELETE
+    {
+        // Create a dedicated 1-version game so the exact zip size & MD5 are deterministic
+        char gd_bak_dir[SV_MAX_PATH];
+        sv_path_join(gd_bak_dir, sizeof(gd_bak_dir), root, "GDriveMockBackups");
+        sv_ensure_dir(gd_bak_dir);
+
+        SvConfig gcfg;
+        sv_config_defaults(&gcfg);
+        sv_strlcpy(gcfg.backup_dir, gd_bak_dir, sizeof(gcfg.backup_dir));
+
+        SvDetectedGame gdg = {0};
+        sv_strlcpy(gdg.entry.id, "custom:gd_test", sizeof(gdg.entry.id));
+        sv_strlcpy(gdg.entry.title, "GD Integrity Game", sizeof(gdg.entry.title));
+        gdg.paths = &rp;
+        gdg.path_count = 1;
+        char gv1[32] = "";
+        bool gcr = false;
+        CHECK(sv_backup_game_ex2(&gcfg, &gdg, gv1, sizeof(gv1), nullptr, nullptr, 0, 1, &gcr, false, err, sizeof(err)) == SV_OK && gcr,
+              "Created single-version backup for Google Drive OAuth integrity test");
+
+        // Pre-pack once via local sync folder to obtain exact cached zip size & MD5
+        char pre_sync[SV_MAX_PATH], pre_zip[SV_MAX_PATH], pre_zname[64];
+        sv_path_join(pre_sync, sizeof(pre_sync), root, "GDrivePrePack");
+        sv_ensure_dir(pre_sync);
+        gcfg.gdrive.enabled = true;
+        gcfg.gdrive.use_local_sync = true;
+        sv_strlcpy(gcfg.gdrive.local_sync_dir, pre_sync, sizeof(gcfg.gdrive.local_sync_dir));
+        sv_strlcpy(gcfg.gdrive.remote_folder, "GameSaver", sizeof(gcfg.gdrive.remote_folder));
+        int pup = 0, pdown = 0;
+        sv_cloud_sync_game(&gcfg, SV_CLOUD_GDRIVE, SV_SYNC_INCREMENTAL, "custom:gd_test", &pup, &pdown, err, sizeof(err));
+        snprintf(pre_zname, sizeof(pre_zname), "GameSaver\\custom_gd_test\\%s.zip", gv1);
+        sv_path_join(pre_zip, sizeof(pre_zip), pre_sync, pre_zname);
+
+        char actual_md5[33] = "";
+        size_t actual_zlen = 0;
+        BCRYPT_ALG_HANDLE halg = nullptr;
+        BCRYPT_HASH_HANDLE hh = nullptr;
+        if (BCryptOpenAlgorithmProvider(&halg, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0) {
+            DWORD hobj_len = 0, rlen = 0;
+            BCryptGetProperty(halg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&hobj_len, sizeof(hobj_len), &rlen, 0);
+            uint8_t *hobj = (uint8_t *)malloc(hobj_len);
+            char *zb = nullptr;
+            if (hobj && sv_read_entire_file(pre_zip, &zb, &actual_zlen) &&
+                BCryptCreateHash(halg, &hh, hobj, hobj_len, nullptr, 0, 0) == 0) {
+                BCryptHashData(hh, (PUCHAR)zb, (ULONG)actual_zlen, 0);
+                uint8_t dig[16];
+                BCryptFinishHash(hh, dig, 16, 0);
+                static const char hx[] = "0123456789abcdef";
+                for (int bi = 0; bi < 16; ++bi) {
+                    actual_md5[bi * 2] = hx[(dig[bi] >> 4) & 0xF];
+                    actual_md5[bi * 2 + 1] = hx[dig[bi] & 0xF];
+                }
+                actual_md5[32] = '\0';
+                BCryptDestroyHash(hh);
+            }
+            free(zb);
+            free(hobj);
+            BCryptCloseAlgorithmProvider(halg, 0);
+        }
+
+        WSADATA wsa_gd;
+        WSAStartup(MAKEWORD(2, 2), &wsa_gd);
+        MockGDrive mg = {0};
+        mg.expected_size = actual_zlen;
+        sv_strlcpy(mg.expected_md5, actual_md5, sizeof(mg.expected_md5));
+        mg.return_bad_md5 = 1;
+        mg.srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in gaddr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = 0 };
+        bind(mg.srv, (struct sockaddr *)&gaddr, sizeof(gaddr));
+        listen(mg.srv, 16);
+        int galen = sizeof(gaddr);
+        getsockname(mg.srv, (struct sockaddr *)&gaddr, &galen);
+        mg.port = ntohs(gaddr.sin_port);
+        HANDLE hmg = CreateThread(nullptr, 0, mock_gdrive_thread, &mg, 0, nullptr);
+
+        char gbase[128];
+        snprintf(gbase, sizeof(gbase), "http://127.0.0.1:%d", mg.port);
+        SetEnvironmentVariableA("GAMESAVER_GDRIVE_API_BASE", gbase);
+
+        gcfg.gdrive.use_local_sync = false;
+        gcfg.gdrive.local_sync_dir[0] = '\0';
+        gcfg.gdrive.force_api_mode = true;
+        sv_strlcpy(gcfg.gdrive.access_token, "mock_token", sizeof(gcfg.gdrive.access_token));
+        gcfg.gdrive.expires_at_unix = sv_now_unix_sec() + 3600;
+
+        int gup = 0, gdown = 0;
+        err[0] = '\0';
+        SvStatus bad_st = sv_cloud_sync_game(&gcfg, SV_CLOUD_GDRIVE, SV_SYNC_INCREMENTAL, "custom:gd_test", &gup, &gdown, err, sizeof(err));
+        CHECK(bad_st != SV_OK && mg.upload_count >= 1 && mg.delete_corrupt_count >= 1,
+              "Google Drive OAuth upload detects MD5 mismatch, deletes corrupt remote file ID, and fails cleanly");
+
+        InterlockedExchange(&mg.return_bad_md5, 0);
+        LONG del_before = mg.delete_corrupt_count;
+        gup = 0; gdown = 0;
+        err[0] = '\0';
+        SvStatus ok_st = sv_cloud_sync_game(&gcfg, SV_CLOUD_GDRIVE, SV_SYNC_INCREMENTAL, "custom:gd_test", &gup, &gdown, err, sizeof(err));
+        CHECK(ok_st == SV_OK && gup >= 1 && mg.delete_corrupt_count == del_before,
+              "Google Drive OAuth upload succeeds when server returns matching size and md5Checksum");
+
+        SetEnvironmentVariableA("GAMESAVER_GDRIVE_API_BASE", nullptr);
+        InterlockedExchange(&mg.stop, 1);
+        WaitForSingleObject(hmg, 3000);
+        CloseHandle(hmg);
+        closesocket(mg.srv);
+        WSACleanup();
+    }
 
     // 5. 6-language i18n coverage check
     bool all_lang_ok = true;

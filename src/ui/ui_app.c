@@ -69,6 +69,7 @@ typedef enum DropdownId {
     DD_LOG_FILTER,
     DD_THEME_MODE,
     DD_LANGUAGE,
+    DD_TITLEBAR_LANG,
 } DropdownId;
 
 typedef struct DropdownItem {
@@ -2799,16 +2800,20 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
             bool is_running = g_app.agent_status.connected &&
                               is_game_active_in_list(g_app.agent_status.active_list, disp_name);
             if (is_running) {
-                draw_badge(pal, info_x + info_w - 126, y + 11, 54, 20, "运行中",
+                const char *run_txt = sv_tr(STR_BADGE_RUNNING);
+                float rw = ui_btn_w(g_app.ren.tf_caption_bold, run_txt, 14.0f, 54.0f);
+                draw_badge(pal, info_x + info_w - 72.0f - rw, y + 11, rw, 20, run_txt,
                            (D2D1_COLOR_F){1,1,1,1}, (D2D1_COLOR_F){0.12f, 0.62f, 0.28f, 0.90f});
             }
 
-            char sz_str[32], mt_str[32], bak_disp[32], sub[160];
+            char sz_str[32], mt_str[32], bak_disp[32], sub[192];
             sv_format_size(dg->save_size, sz_str, sizeof(sz_str));
             sv_format_time_ms(dg->latest_mtime_ms, mt_str, sizeof(mt_str));
             sv_format_version_display(dg->latest_backup_str, bak_disp, sizeof(bak_disp));
-            snprintf(sub, sizeof(sub), "存档: %s · 更新于 %s   |   最新备份: %s",
-                     sz_str, mt_str, bak_disp[0] ? bak_disp : "暂无");
+            snprintf(sub, sizeof(sub), "%s: %s · %s %s   |   %s: %s",
+                     sv_tr(STR_LIB_SAVE_LBL), sz_str,
+                     sv_tr(STR_LIB_UPDATED_LBL), mt_str,
+                     sv_tr(STR_LIB_LATEST_BACKUP_LBL), bak_disp[0] ? bak_disp : sv_tr(STR_LIB_NONE));
             ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub, info_x, y + 36, info_w, 20,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -2878,7 +2883,9 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
             bool is_running = g_app.agent_status.connected &&
                               is_game_active_in_list(g_app.agent_status.active_list, disp_name);
             if (is_running) {
-                draw_badge(pal, px + inner_w - 64, py + 8, 56, 20, "运行中",
+                const char *run_txt = sv_tr(STR_BADGE_RUNNING);
+                float rw = ui_btn_w(g_app.ren.tf_caption_bold, run_txt, 14.0f, 56.0f);
+                draw_badge(pal, px + inner_w - rw - 8.0f, py + 8, rw, 20, run_txt,
                            (D2D1_COLOR_F){1.0f, 1.0f, 1.0f, 1.0f},
                            (D2D1_COLOR_F){0.12f, 0.62f, 0.28f, 0.90f});
             }
@@ -2907,7 +2914,7 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
             sv_format_version_display(dg->latest_backup_str, bak_disp, sizeof(bak_disp));
-            snprintf(line2, sizeof(line2), "备份: %s", bak_disp[0] ? bak_disp : "暂无");
+            snprintf(line2, sizeof(line2), "%s: %s", sv_tr(STR_LIB_BACKUP_SHORT), bak_disp[0] ? bak_disp : sv_tr(STR_LIB_NONE));
             ui_draw_text(&g_app.ren, g_app.ren.tf_caption, line2, tx, ty0 + 40, tw, 18,
                          bak_disp[0] ? pal->accent : pal->text_tertiary,
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2927,8 +2934,8 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
 
     if (shown == 0) {
         const char *empty_msg = (InterlockedCompareExchange(&g_app.active_workers, 0, 0) > 0 && g_app.detected_count == 0)
-                                    ? "正在扫描本机游戏存档，请稍候..."
-                                    : "未检测到匹配游戏存档。可点击「全库深度扫描」或在「自定义与导出」中手动添加游戏路径。";
+                                    ? sv_tr(STR_LIB_SCANNING)
+                                    : sv_tr(STR_LIB_NO_GAMES);
         ui_draw_text(&g_app.ren, g_app.ren.tf_body, empty_msg,
                      cx, list_y + 40, cw, 40, pal->text_secondary,
                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3505,26 +3512,28 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                 bool vis_inputs = (adv_t > 0.65f) && (ay + 40.0f > clip_top) && (ay < clip_top + clip_h);
                 float fw = (bw - 40.0f - 12.0f) * 0.5f;
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Google Client ID（留空使用内置 OAuth）", bx + 20.0f, ay + 12.0f, fw, 16.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_GD_CID_LBL), bx + 20.0f, ay + 12.0f, fw, 16.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                draw_textbox(pal, EDIT_GD_CID, bx + 20.0f, ay + 32.0f, fw, 32.0f, "留空自动使用内置桌面 OAuth", vis_inputs);
+                draw_textbox(pal, EDIT_GD_CID, bx + 20.0f, ay + 32.0f, fw, 32.0f, sv_tr(STR_CLOUD_GD_CID_HINT), vis_inputs);
 
                 ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Client Secret", bx + 20.0f + fw + 12.0f, ay + 12.0f, fw, 16.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                draw_textbox(pal, EDIT_GD_SECRET, bx + 20.0f + fw + 12.0f, ay + 32.0f, fw, 32.0f, "留空使用内置配置", vis_inputs);
+                draw_textbox(pal, EDIT_GD_SECRET, bx + 20.0f + fw + 12.0f, ay + 32.0f, fw, 32.0f, sv_tr(STR_CLOUD_GD_SECRET_HINT), vis_inputs);
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "远程目录名", bx + 20.0f, ay + 74.0f, 120.0f, 16.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_REMOTE_DIR), bx + 20.0f, ay + 74.0f, 160.0f, 16.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 draw_textbox(pal, EDIT_GD_FOLDER, bx + 20.0f, ay + 94.0f, 200.0f, 32.0f, "GameSaver", vis_inputs);
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_body, "强制使用 OAuth API（忽略本地客户端）", bx + 240.0f, ay + 94.0f, 280.0f, 32.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_CLOUD_FORCE_OAUTH), bx + 240.0f, ay + 94.0f, bw - 310.0f, 32.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 draw_toggle(pal, bx + bw - 60.0f, ay + 100.0f, g_app.cfg.gdrive.force_api_mode, ACT_TOGGLE_GD_FORCE_API, 0, nullptr);
 
                 // Bottom row inside advanced: Import JSON (left) + Disconnect (right, subtle danger)
-                draw_button_ex(pal, bx + 20.0f, ay + 132.0f, 108.0f, 28.0f, "导入 OAuth JSON", 0, 0.0f, 0.0f, false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
+                float w_imp = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_IMPORT_JSON), 22.0f, 108.0f);
+                draw_button_ex(pal, bx + 20.0f, ay + 132.0f, w_imp, 28.0f, sv_tr(STR_CLOUD_IMPORT_JSON), 0, 0.0f, 0.0f, false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
                 if (g_app.cfg.gdrive.account_email[0] || gd_local) {
-                    draw_button_ex(pal, bx + bw - 116.0f, ay + 132.0f, 96.0f, 28.0f, "解绑账号", 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_GD, 0, nullptr);
+                    float w_dis = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 34.0f, 96.0f);
+                    draw_button_ex(pal, bx + bw - w_dis - 20.0f, ay + 132.0f, w_dis, 28.0f, sv_tr(STR_CLOUD_DISCONNECT), 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_GD, 0, nullptr);
                 }
                 ui_pop_clip(&g_app.ren);
             }
@@ -3662,20 +3671,21 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                 bool vis_inputs = (adv_t > 0.65f) && (ay + 40.0f > clip_top) && (ay < clip_top + clip_h);
                 float cid_w = bw - 40.0f - 212.0f;
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "Azure 应用 Client ID（留空使用内置 OAuth）", bx + 20.0f, ay + 12.0f, cid_w, 16.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_OD_CID_LBL), bx + 20.0f, ay + 12.0f, cid_w, 16.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                draw_textbox(pal, EDIT_OD_CID, bx + 20.0f, ay + 32.0f, cid_w, 32.0f, "留空自动使用内置浏览器 OAuth 登录", vis_inputs);
+                draw_textbox(pal, EDIT_OD_CID, bx + 20.0f, ay + 32.0f, cid_w, 32.0f, sv_tr(STR_CLOUD_OD_CID_HINT), vis_inputs);
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "远程目录名", bx + 20.0f + cid_w + 12.0f, ay + 12.0f, 200.0f, 16.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_REMOTE_DIR), bx + 20.0f + cid_w + 12.0f, ay + 12.0f, 200.0f, 16.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 draw_textbox(pal, EDIT_OD_FOLDER, bx + 20.0f + cid_w + 12.0f, ay + 32.0f, 200.0f, 32.0f, "game_saver", vis_inputs);
 
-                ui_draw_text(&g_app.ren, g_app.ren.tf_body, "强制使用 OAuth API（忽略本地客户端）", bx + 20.0f, ay + 78.0f, 300.0f, 28.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_CLOUD_FORCE_OAUTH), bx + 20.0f, ay + 78.0f, bw - 90.0f, 28.0f,
                              pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 draw_toggle(pal, bx + bw - 60.0f, ay + 82.0f, g_app.cfg.onedrive.force_api_mode, ACT_TOGGLE_OD_FORCE_API, 0, nullptr);
 
                 if (g_app.cfg.onedrive.account_email[0] || od_local) {
-                    draw_button_ex(pal, bx + bw - 116.0f, ay + 116.0f, 96.0f, 28.0f, "解绑账号", 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_OD, 0, nullptr);
+                    float w_dis = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 34.0f, 96.0f);
+                    draw_button_ex(pal, bx + bw - w_dis - 20.0f, ay + 116.0f, w_dis, 28.0f, sv_tr(STR_CLOUD_DISCONNECT), 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_OD, 0, nullptr);
                 }
                 ui_pop_clip(&g_app.ren);
             }
@@ -3751,20 +3761,22 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
             ui_draw_line(&g_app.ren, bx + 20.0f, fy, bx + bw - 20.0f, fy, pal->divider, 1.0f);
 
             // Preset Chips row
-            static const char *kPresets[4] = { "坚果云", "Nextcloud", "Alist", "NAS" };
-            static const float kPresetW[4] = { 62.0f, 82.0f, 52.0f, 52.0f };
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "快捷预设：", bx + 20.0f, fy + 12.0f, 64.0f, 22.0f,
+            const char *kPresets[4] = { (sv_i18n_get_lang() == SV_LANG_ZH_CN) ? "坚果云" : "Nutstore", "Nextcloud", "Alist", "NAS" };
+            const char *pr_lbl = sv_tr(STR_CLOUD_WD_PRESETS);
+            float pr_w = ui_measure_text_width(&g_app.ren, g_app.ren.tf_caption, pr_lbl) + 8.0f;
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, pr_lbl, bx + 20.0f, fy + 12.0f, pr_w, 22.0f,
                          pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            float chip_x = bx + 86.0f;
+            float chip_x = bx + 24.0f + pr_w;
             for (int p = 0; p < 4; ++p) {
-                bool chov = is_hovered(chip_x, fy + 11.0f, kPresetW[p], 24.0f);
-                ui_fill_round_rect(&g_app.ren, chip_x, fy + 11.0f, kPresetW[p], 24.0f, 12.0f,
+                float cw_p = ui_btn_w(g_app.ren.tf_caption_bold, kPresets[p], 18.0f, 52.0f);
+                bool chov = is_hovered(chip_x, fy + 11.0f, cw_p, 24.0f);
+                ui_fill_round_rect(&g_app.ren, chip_x, fy + 11.0f, cw_p, 24.0f, 12.0f,
                                    chov ? pal->ctrl_hover : pal->neutral_pill_bg);
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, kPresets[p], chip_x, fy + 11.0f, kPresetW[p], 24.0f,
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, kPresets[p], chip_x, fy + 11.0f, cw_p, 24.0f,
                              chov ? pal->text_primary : pal->text_secondary,
                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                add_hit(chip_x, fy + 11.0f, kPresetW[p], 24.0f, ACT_WEBDAV_PRESET, p, nullptr);
-                chip_x += kPresetW[p] + 8.0f;
+                add_hit(chip_x, fy + 11.0f, cw_p, 24.0f, ACT_WEBDAV_PRESET, p, nullptr);
+                chip_x += cw_p + 8.0f;
             }
 
             bool vis_wd = (en_t > 0.65f) && (fy + 160.0f > clip_top) && (fy < clip_top + clip_h);
@@ -3772,31 +3784,31 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
             float col2_w = (inner_w - 12.0f) * 0.5f;
 
             // URL row
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "服务器地址 (URL)", bx + 20.0f, fy + 44.0f, 200.0f, 16.0f,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_WD_URL_LBL), bx + 20.0f, fy + 44.0f, 260.0f, 16.0f,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             draw_textbox(pal, EDIT_WD_URL, bx + 20.0f, fy + 64.0f, inner_w, 32.0f,
-                         "例如：https://dav.jianguoyun.com/dav/game_saver", vis_wd);
+                         sv_tr(STR_CLOUD_WD_URL_HINT), vis_wd);
 
             // 2-col Username & Password
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "用户名", bx + 20.0f, fy + 106.0f, col2_w, 16.0f,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_WD_USER_LBL), bx + 20.0f, fy + 106.0f, col2_w, 16.0f,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             draw_textbox(pal, EDIT_WD_USER, bx + 20.0f, fy + 126.0f, col2_w, 32.0f,
-                         "WebDAV 用户名 / 邮箱", vis_wd);
+                         sv_tr(STR_CLOUD_WD_USER_HINT), vis_wd);
 
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, "密码 / 应用专用密码", bx + 20.0f + col2_w + 12.0f, fy + 106.0f, col2_w, 16.0f,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_CLOUD_WD_PASS_LBL), bx + 20.0f + col2_w + 12.0f, fy + 106.0f, col2_w, 16.0f,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             draw_textbox(pal, EDIT_WD_PASS, bx + 20.0f + col2_w + 12.0f, fy + 126.0f, col2_w, 32.0f,
-                         "输入密码或应用专用密码", vis_wd);
+                         sv_tr(STR_CLOUD_WD_PASS_HINT), vis_wd);
 
             // Bottom row: DPAPI security hint (left) + Test & Save/Backup (right)
-            ui_draw_icon(&g_app.ren, 0xE72E, bx + 18.0f, fy + 174.0f, 16.0f, 20.0f, pal->text_tertiary);
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, "凭据通过 Windows DPAPI 本机加密存储",
-                         bx + 38.0f, fy + 174.0f, 280.0f, 20.0f,
-                         pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
             const char *wd_up = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
             float w_wdu = ui_btn_w(g_app.ren.tf_body_bold, wd_up, 38.0f, 100.0f);
             float w_wdt = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
+            ui_draw_icon(&g_app.ren, 0xE72E, bx + 18.0f, fy + 174.0f, 16.0f, 20.0f, pal->text_tertiary);
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CLOUD_WD_DPAPI_HINT),
+                         bx + 38.0f, fy + 174.0f, bw - w_wdu - w_wdt - 78.0f, 20.0f,
+                         pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
             draw_button_ex(pal, bx + bw - w_wdu - w_wdt - 28.0f, fy + 168.0f, w_wdt, 32.0f, sv_tr(STR_CLOUD_TEST_CONN), 0, 0.0f, 0.0f, false, false, ACT_TEST_WD, 0, nullptr);
             draw_button_ex(pal, bx + bw - w_wdu - 20.0f, fy + 168.0f, w_wdu, 32.0f, wd_up,
                            0xE898, 0.0f, ht, false, false, ACT_SYNC_WD, 0, nullptr);
@@ -3899,7 +3911,7 @@ static void draw_tab_logs(const UiPalette *pal, float cx, float cy, float cw, fl
 
     if (shown == 0) {
         ui_draw_text(&g_app.ren, g_app.ren.tf_body,
-                     "暂无运行日志。执行扫描、备份、还原、压缩包导出或云同步后，详细记录将显示在此处。",
+                     sv_tr(STR_LOG_EMPTY),
                      cx + 16.0f, box_y + 36.0f, cw - 36.0f, 36.0f,
                      pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
@@ -3933,9 +3945,9 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
 
     char info[512];
     if (g_app.agent_status.connected) {
-        snprintf(info, sizeof(info), "PID %u  ·  %.2f MB  ·  %d games  ·  %.140s",
+        snprintf(info, sizeof(info), "PID %u  ·  %.2f MB  ·  %d %s  ·  %.140s",
                  g_app.agent_status.pid, (double)g_app.agent_status.working_set_kb / 1024.0,
-                 g_app.agent_status.watched_games,
+                 g_app.agent_status.watched_games, sv_tr(STR_UNIT_GAMES),
                  g_app.agent_status.active_list[0] ? g_app.agent_status.active_list : "-");
     } else {
         sv_strlcpy(info, sv_tr(STR_AGENT_STOPPED), sizeof(info));
@@ -4166,14 +4178,15 @@ void ui_app_on_paint(void) {
     };
     float lang_dd_w = 104.0f;
     float lang_dd_x = w - cap_w * 3.0f - lang_dd_w - 10.0f;
-    draw_dropdown(&pal, DD_LANGUAGE, lang_dd_x, 7.0f, lang_dd_w, 26.0f, nullptr,
+    draw_dropdown(&pal, DD_TITLEBAR_LANG, lang_dd_x, 7.0f, lang_dd_w, 26.0f, nullptr,
                   kTbLangItems, SV_LANG_COUNT, (int)sv_i18n_get_lang(), true);
 
     LONG active_cnt = InterlockedCompareExchange(&g_app.active_workers, 0, 0);
     if (active_cnt > 0) {
-        char busy_lbl[48];
-        snprintf(busy_lbl, sizeof(busy_lbl), "%ld active", active_cnt);
-        draw_badge(&pal, lang_dd_x - 94.0f, 10, 84, 20, busy_lbl, pal.accent, pal.badge_bg);
+        char busy_lbl[64];
+        snprintf(busy_lbl, sizeof(busy_lbl), "%ld %s", active_cnt, sv_tr(STR_BADGE_ACTIVE));
+        float bw_b = ui_btn_w(g_app.ren.tf_caption_bold, busy_lbl, 16.0f, 76.0f);
+        draw_badge(&pal, lang_dd_x - bw_b - 10.0f, 10, bw_b, 20, busy_lbl, pal.accent, pal.badge_bg);
     }
 
     bool min_hov = (g_app.nc_hover_ht == HTMINBUTTON) || is_hovered(w - cap_w * 3, 0, cap_w, 40);
@@ -4236,7 +4249,7 @@ void ui_app_on_paint(void) {
                  g_app.agent_status.connected ? (g_app.agent_status.paused ? sv_tr(STR_AGENT_PAUSED) : sv_tr(STR_AGENT_RUNNING)) : sv_tr(STR_AGENT_STOPPED),
                  38, pill_y + 8, nav_w - 54, 20, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     char sub_ag[64];
-    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "%d games", g_app.agent_status.watched_games);
+    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "%d %s", g_app.agent_status.watched_games, sv_tr(STR_UNIT_GAMES));
     else sv_strlcpy(sub_ag, sv_tr(STR_AGENT_CLICK_SETUP), sizeof(sub_ag));
     ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub_ag, 38, pill_y + 27, nav_w - 54, 18,
                  pal.text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -4455,6 +4468,7 @@ static void apply_dropdown_selection(DropdownId dd, int val) {
             sv_config_save(&g_app.cfg, nullptr);
             break;
         case DD_LANGUAGE:
+        case DD_TITLEBAR_LANG:
             apply_language_live((SvLang)val, true);
             break;
         default: break;

@@ -143,10 +143,11 @@ bool sv_obscure_encode(const char *plain, char *out, size_t out_cap) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_KEY_HANDLE hkey = nullptr;
     uint8_t *kobj = nullptr;
+    DWORD obj_len = 0;
     bool ok = false;
 
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) == 0) {
-        DWORD obj_len = 0, res_len = 0;
+        DWORD res_len = 0;
         if (BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB,
                               sizeof(BCRYPT_CHAIN_MODE_ECB), 0) == 0 &&
             BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &res_len, 0) == 0 &&
@@ -179,7 +180,7 @@ bool sv_obscure_encode(const char *plain, char *out, size_t out_cap) {
         BCryptCloseAlgorithmProvider(alg, 0);
     }
     if (kobj) {
-        SecureZeroMemory(kobj, 64);
+        SecureZeroMemory(kobj, obj_len);
         free(kobj);
     }
     if (ok) {
@@ -2270,6 +2271,17 @@ static bool gdrive_retry_quota(unsigned attempt, ULONGLONG start, const char *bo
 static bool gdrive_request_to(const char *method, const char *url, const SvHttpHeader *hdrs, size_t count,
                               const void *data, size_t size, DWORD send_timeout_ms, DWORD recv_timeout_ms,
                               SvHttpResponse *resp) {
+    char rewritten[2048];
+    const char *eff_url = url;
+    static const char kGapiPrefix[] = "https://www.googleapis.com";
+    if (url && strncmp(url, kGapiPrefix, sizeof(kGapiPrefix) - 1) == 0) {
+        char base_ovr[256] = "";
+        DWORD n = GetEnvironmentVariableA("GAMESAVER_GDRIVE_API_BASE", base_ovr, (DWORD)sizeof(base_ovr));
+        if (n > 0 && n < sizeof(base_ovr)) {
+            snprintf(rewritten, sizeof(rewritten), "%s%s", base_ovr, url + (sizeof(kGapiPrefix) - 1));
+            eff_url = rewritten;
+        }
+    }
     ULONGLONG start = GetTickCount64();
     ULONGLONG deadline = start + 600000; // wait out quota cooldowns for up to 10 minutes
     for (unsigned attempt = 0;; ++attempt) {
@@ -2278,7 +2290,7 @@ static bool gdrive_request_to(const char *method, const char *url, const SvHttpH
             resp->status_code = 429;
             return true;
         }
-        bool ok = sv_http_request_ex(method, url, hdrs, count, data, size, send_timeout_ms, recv_timeout_ms, resp);
+        bool ok = sv_http_request_ex(method, eff_url, hdrs, count, data, size, send_timeout_ms, recv_timeout_ms, resp);
         if (!ok || !gdrive_quota_response(resp->status_code, resp->body)) return ok;
         bool retry = gdrive_retry_quota(attempt, start, resp->body, resp->retry_after_ms, resp->status_code,
                                         resp->error_msg, sizeof(resp->error_msg));

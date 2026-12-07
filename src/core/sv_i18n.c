@@ -66,6 +66,9 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_AGENT_PAUSED]      = { "后台守护已暂停", "Background paused", "バックグラウンド一時停止", "백그라운드 일시정지", "En pausa", "На паузе" },
     [STR_AGENT_STOPPED]     = { "后台服务未启动", "Background stopped", "バックグラウンド停止中", "백그라운드 중지됨", "Servicio detenido", "Служба остановлена" },
     [STR_AGENT_CLICK_SETUP] = { "点击前往设置", "Click to configure", "クリックして設定", "클릭하여 설정", "Clic para configurar", "Нажмите для настройки" },
+    [STR_UNIT_GAMES]        = { "款游戏", "games", "本", "개 게임", "juegos", "игр" },
+    [STR_BADGE_ACTIVE]      = { "运行中任务", "active", "実行中", "실행 중", "activas", "активно" },
+    [STR_BADGE_RUNNING]     = { "运行中", "Running", "実行中", "실행 중", "En curso", "Запущена" },
 
     // Tab 0: Library
     [STR_LIB_TITLE]           = { "游戏库", "Game Library", "ゲームライブラリ", "게임 라이브러리", "Biblioteca de juegos", "Библиотека игр" },
@@ -84,6 +87,12 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_LIB_EXPORT]          = { "导出", "Export", "書出", "내보내기", "Exportar", "Экспорт" },
     [STR_LIB_RESTORE]         = { "还原", "Restore", "復元", "복원", "Restaurar", "Восст." },
     [STR_LIB_NO_GAMES]        = { "未检测到匹配的游戏存档", "No matching save data found", "該当するセーブデータがありません", "일치하는 세이브가 없습니다", "No se encontraron partidas", "Сохранения не найдены" },
+    [STR_LIB_SCANNING]        = { "正在扫描本机游戏存档，请稍候...", "Scanning local game saves, please wait...", "セーブデータをスキャン中です...", "로컬 게임 세이브를 검색하는 중...", "Escaneando partidas locales...", "Сканирование локальных сохранений..." },
+    [STR_LIB_SAVE_LBL]        = { "存档", "Save", "セーブ", "세이브", "Partida", "Сохранение" },
+    [STR_LIB_UPDATED_LBL]     = { "更新于", "Updated", "更新", "수정", "Actualizado", "Обновлено" },
+    [STR_LIB_LATEST_BACKUP_LBL] = { "最新备份", "Latest backup", "最新バックアップ", "최근 백업", "Última copia", "Посл. копия" },
+    [STR_LIB_BACKUP_SHORT]    = { "备份", "Backup", "バックアップ", "백업", "Copia", "Копия" },
+    [STR_LIB_NONE]            = { "暂无", "None", "なし", "없음", "Ninguna", "Нет" },
 
     // Tab 1: History & Restore
     [STR_HIST_TITLE]        = { "版本与还原", "History & Restore", "履歴と復元", "기록 및 복원", "Historial y restauración", "История и восстановление" },
@@ -149,6 +158,21 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_CLOUD_LOCAL_DESC]        = { "已写入同步文件夹，由本机云盘客户端后台上传（写入前 SHA-256 校验）", "Written atomically with SHA-256 verification; uploaded by desktop client", "SHA-256 検証後に同期フォルダへ書込、クライアントが自動送信", "SHA-256 검증 후 동기화 폴더에 저장, 클라이언트가 자동 업로드", "Verificado con SHA-256; subido por la app de escritorio", "Запись с проверкой SHA-256; отправка через приложение ПК" },
     [STR_CLOUD_REMOTE_DIR]        = { "远程目录", "Remote folder", "リモートフォルダ", "원격 폴더", "Carpeta remota", "Удалённая папка" },
     [STR_CLOUD_SAVE_BTN]          = { "保存配置", "Save", "保存", "저장", "Guardar", "Сохранить" },
+    [STR_CLOUD_GD_CID_LBL]        = { "Google Client ID (留空使用内置 OAuth)", "Google Client ID (blank = built-in OAuth)", "Google Client ID (空欄=内蔵OAuth)", "Google Client ID (비우면 내장 OAuth)", "Google Client ID (vacío = OAuth integrado)", "Google Client ID (пусто = встроенный OAuth)" },
+    [STR_CLOUD_GD_CID_HINT]       = { "留空自动使用内置桌面 OAuth", "Leave blank for built-in desktop OAuth", "空欄で内蔵デスクトップ OAuth を使用", "비우면 내장 데스크톱 OAuth 사용", "Vacío para usar OAuth integrado", "Пусто — встроенный OAuth" },
+    [STR_CLOUD_GD_SECRET_HINT]    = { "留空使用内置配置", "Leave blank for built-in config", "空欄で内蔵設定を使用", "비우면 내장 설정 사용", "Vacío para configuración integrada", "Пусто — встроенная настройка" },
+    [STR_CLOUD_OD_CID_LBL]        = { "Azure Client ID (留空使用内置 OAuth)", "Azure Client ID (blank = built-in OAuth)", "Azure Client ID (空欄=内蔵OAuth)", "Azure Client ID (비우면 내장 OAuth)", "Azure Client ID (vacío = OAuth integrado)", "Azure Client ID (пусто = встроенный OAuth)" },
+    [STR_CLOUD_OD_CID_HINT]       = { "留空自动使用内置浏览器 OAuth 登录", "Leave blank for built-in browser OAuth", "空欄で内蔵ブラウザ OAuth を使用", "비우면 내장 브라우저 OAuth 사용", "Vacío para OAuth en navegador", "Пусто — встроенный вход OAuth" },
+    [STR_CLOUD_FORCE_OAUTH]       = { "强制使用 OAuth API (忽略本地客户端)", "Force OAuth API (ignore desktop app)", "OAuth API を強制 (デスクトップ版を無視)", "OAuth API 강제 사용 (로컬 앱 무시)", "Forzar API OAuth (ignorar app local)", "Принудительно OAuth API (без приложения ПК)" },
+    [STR_CLOUD_IMPORT_JSON]       = { "导入 OAuth JSON", "Import OAuth JSON", "OAuth JSON 読込", "OAuth JSON 가져오기", "Importar JSON OAuth", "Импорт OAuth JSON" },
+    [STR_CLOUD_WD_PRESETS]        = { "快捷预设:", "Presets:", "プリセット:", "프리셋:", "Preajustes:", "Пресеты:" },
+    [STR_CLOUD_WD_URL_LBL]        = { "服务器地址 (URL)", "Server URL", "サーバー URL", "서버 주소 (URL)", "URL del servidor", "URL сервера" },
+    [STR_CLOUD_WD_URL_HINT]       = { "例如: https://dav.jianguoyun.com/dav/game_saver", "e.g. https://cloud.example.com/remote.php/dav/files/user/GameSaver", "例: https://cloud.example.com/dav/GameSaver", "예: https://cloud.example.com/dav/GameSaver", "Ej.: https://nube.ejemplo.com/dav/GameSaver", "Напр.: https://cloud.example.com/dav/GameSaver" },
+    [STR_CLOUD_WD_USER_LBL]       = { "用户名", "Username", "ユーザー名", "사용자 이름", "Usuario", "Пользователь" },
+    [STR_CLOUD_WD_USER_HINT]      = { "WebDAV 用户名 / 邮箱", "WebDAV username or email", "WebDAV ユーザー名 / メール", "WebDAV 사용자 이름 / 이메일", "Usuario o correo WebDAV", "Логин или email WebDAV" },
+    [STR_CLOUD_WD_PASS_LBL]       = { "密码 / 应用专用密码", "Password / App password", "パスワード / アプリパスワード", "비밀번호 / 앱 비밀번호", "Contraseña / Clave de app", "Пароль / пароль приложения" },
+    [STR_CLOUD_WD_PASS_HINT]      = { "输入密码或应用专用密码", "Enter password or app password", "パスワードを入力", "비밀번호 입력", "Introduce la contraseña", "Введите пароль" },
+    [STR_CLOUD_WD_DPAPI_HINT]     = { "凭据通过 Windows DPAPI 本机加密存储", "Credentials encrypted locally via Windows DPAPI", "認証情報は Windows DPAPI でローカル暗号化", "자격 증명은 Windows DPAPI로 로컬 암호화", "Credenciales cifradas con Windows DPAPI", "Данные шифруются локально через Windows DPAPI" },
 
     // Tab 4: Logs
     [STR_LOG_TITLE]        = { "运行日志", "Activity Logs", "動作ログ", "실행 로그", "Registro de actividad", "Журнал событий" },
@@ -161,6 +185,7 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_LOG_COPY_ALL]     = { "复制全部", "Copy all", "すべてコピー", "전체 복사", "Copiar todo", "Копировать" },
     [STR_LOG_OPEN_DIR]     = { "打开日志目录", "Open folder", "フォルダを開く", "폴더 열기", "Abrir carpeta", "Папка логов" },
     [STR_LOG_CLEAR]        = { "清空日志", "Clear logs", "ログ削除", "로그 지우기", "Limpiar", "Очистить" },
+    [STR_LOG_EMPTY]        = { "暂无运行日志。执行扫描、备份、还原、导出或云同步后将显示在此处。", "No activity logs yet. Scan, backup, restore, export, or cloud sync events will appear here.", "ログはまだありません。スキャンやバックアップ、クラウド同期の記録がここに表示されます。", "실행 로그가 없습니다. 검색, 백업, 복원 또는 클라우드 동기화 기록이 여기에 표시됩니다.", "Aún no hay registros. Los eventos de escaneo, copia y sincronización aparecerán aquí.", "Записей пока нет. События сканирования, копирования и синхронизации появятся здесь." },
 
     // Tab 5: Settings
     [STR_SET_TITLE]        = { "设置", "Settings", "設定", "설정", "Ajustes", "Настройки" },
