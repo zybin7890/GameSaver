@@ -2755,15 +2755,7 @@ static void draw_stylized_poster_fallback(const PosterSlot *ps, const char *titl
 static void draw_poster_artwork(const PosterSlot *ps, const char *title,
                                 float x, float y, float w, float h, float rad) {
     if (ps && ps->has_poster && ps->poster_bmp.bmp) {
-        bool wide_in_tall = (ps->poster_bmp.w > ps->poster_bmp.h * 1.35f) && (h > w * 1.05f);
-        if (wide_in_tall) {
-            float pad_x = w < 64.0f ? 2.0f : 4.0f;
-            ui_fill_round_rect(&g_app.ren, x, y, w, h, rad, (D2D1_COLOR_F){0.08f, 0.09f, 0.12f, 1.0f});
-            ui_draw_bitmap_round(&g_app.ren, &ps->poster_bmp, x, y, w, h, rad, 0.25f, true);
-            ui_draw_bitmap_round(&g_app.ren, &ps->poster_bmp, x + pad_x, y, w - pad_x * 2.0f, h, rad, 1.0f, false);
-        } else {
-            ui_draw_bitmap_round(&g_app.ren, &ps->poster_bmp, x, y, w, h, rad, 1.0f, true);
-        }
+        ui_draw_bitmap_round(&g_app.ren, &ps->poster_bmp, x, y, w, h, rad, 1.0f, true);
         if (w >= 80.0f) {
             ui_fill_gradient_round_rect(&g_app.ren, x, y + h * 0.58f, w, h * 0.42f, rad,
                                         (D2D1_COLOR_F){0.0f, 0.0f, 0.0f, 0.0f},
@@ -2976,15 +2968,15 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
     } else {
         // Poster Grid View Mode
         float avail_w = cw - 12.0f;
-        float gap_x = 16.0f;
-        float gap_y = 18.0f;
+        float gap_x = 14.0f;
+        float gap_y = 16.0f;
         int cols = (int)floorf((avail_w + gap_x) / (196.0f + gap_x));
         if (cols < 2) cols = 2;
         if (cols > 6) cols = 6;
         float card_w = (avail_w - gap_x * (float)(cols - 1)) / (float)cols;
-        float poster_pad = 8.0f;
+        float poster_pad = 3.0f;
         float inner_w = card_w - poster_pad * 2.0f;
-        float poster_h = floorf(inner_w * 1.36f);
+        float poster_h = floorf(inner_w * 1.46f);
         float text_area_h = 104.0f;
         float card_h = poster_pad + poster_h + text_area_h;
 

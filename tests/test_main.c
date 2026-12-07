@@ -2314,6 +2314,42 @@ static void test_userdata_bilingual_installed_and_3cloud_parallel(const char *ro
         sv_i18n_set_lang(SV_LANG_EN);
         sv_names_resolve_id("steam_2407270", "无限机兵", rbuf, sizeof(rbuf));
         CHECK(strcmp(rbuf, "AI Limit") == 0, "sv_names_resolve_id resolves English for History tab");
+
+        // Verify Dispatch (2592160), PRAGMATA (3357650), 007 First Light (3768760), Like a Dragon Gaiden (2375550)
+        // official Chinese-only names in zh-CN and English-only names in non-zh, plus bilingual stripping
+        SvDetectedGame pair[4] = {0};
+        sv_strlcpy(pair[0].entry.id, "steam_2592160", sizeof(pair[0].entry.id));
+        sv_strlcpy(pair[0].entry.steam_id, "2592160", sizeof(pair[0].entry.steam_id));
+        sv_strlcpy(pair[0].entry.title, "Dispatch", sizeof(pair[0].entry.title));
+        sv_strlcpy(pair[0].entry.zh_cn, "Dispatch", sizeof(pair[0].entry.zh_cn)); // ASCII-only must be upgraded
+        sv_strlcpy(pair[1].entry.id, "steam_3357650", sizeof(pair[1].entry.id));
+        sv_strlcpy(pair[1].entry.steam_id, "3357650", sizeof(pair[1].entry.steam_id));
+        sv_strlcpy(pair[1].entry.title, "Steam App 3357650", sizeof(pair[1].entry.title));
+        sv_strlcpy(pair[2].entry.id, "steam_3768760", sizeof(pair[2].entry.id));
+        sv_strlcpy(pair[2].entry.steam_id, "3768760", sizeof(pair[2].entry.steam_id));
+        sv_strlcpy(pair[2].entry.title, "007 First Light", sizeof(pair[2].entry.title));
+        sv_strlcpy(pair[3].entry.id, "steam_99999991", sizeof(pair[3].entry.id));
+        sv_strlcpy(pair[3].entry.steam_id, "99999991", sizeof(pair[3].entry.steam_id));
+        sv_strlcpy(pair[3].entry.title, "Example Quest", sizeof(pair[3].entry.title));
+        sv_strlcpy(pair[3].entry.zh_cn, "《示例冒险》 Example Quest", sizeof(pair[3].entry.zh_cn));
+        sv_names_apply(pair, 4);
+
+        sv_i18n_set_lang(SV_LANG_ZH_CN);
+        CHECK(strcmp(sv_game_display_name(&pair[0].entry), "超英派遣中心") == 0,
+              "Dispatch (2592160) displays Chinese-only official name 超英派遣中心 under zh-CN");
+        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "识质存在") == 0,
+              "PRAGMATA (3357650) displays official Chinese name 识质存在 under zh-CN");
+        CHECK(strcmp(sv_game_display_name(&pair[2].entry), "007 初露锋芒") == 0,
+              "007 First Light (3768760) displays official Chinese name 007 初露锋芒 under zh-CN");
+        CHECK(strcmp(sv_game_display_name(&pair[3].entry), "示例冒险") == 0,
+              "Bilingual Steam schinese string strips duplicated English & brackets to Chinese-only");
+        sv_i18n_set_lang(SV_LANG_EN);
+        CHECK(strcmp(sv_game_display_name(&pair[0].entry), "Dispatch") == 0,
+              "Dispatch (2592160) displays Dispatch under en");
+        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "PRAGMATA") == 0,
+              "PRAGMATA (3357650) displays PRAGMATA under en");
+        CHECK(strcmp(sv_game_display_name(&pair[2].entry), "007 First Light") == 0,
+              "007 First Light (3768760) displays 007 First Light under en");
         sv_i18n_set_lang(SV_LANG_ZH_CN);
     }
 

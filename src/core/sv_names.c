@@ -20,7 +20,7 @@ static const BuiltinNamePair k_builtin_names[] = {
     {"582160",  "Assassin's Creed Origins", "刺客信条：起源"},
     {"805550",  "Assetto Corsa Competizione", "神力科莎：竞速"},
     {"3058630", "Assetto Corsa EVO", "神力科莎 EVO"},
-    {"3768760", "007 First Light", "007：曙光"},
+    {"3768760", "007 First Light", "007 初露锋芒"},
     {"2369390", "Far Cry 6", "孤岛惊魂 6"},
     {"1517290", "Battlefield 2042", "战地风云 2042"},
     {"2807960", "Battlefield 6", "战地风云 6"},
@@ -30,12 +30,12 @@ static const BuiltinNamePair k_builtin_names[] = {
     {"1903340", "Clair Obscur: Expedition 33", "光与影：33号远征队"},
     {"2277560", "Wuchang: Fallen Feathers", "明末：渊虚之羽"},
     {"2358720", "Black Myth: Wukong", "黑神话：悟空"},
-    {"2375550", "Like a Dragon Gaiden: The Man Who Erased His Name", "如龙7外传 无名之龙"},
+    {"2375550", "Like a Dragon Gaiden: The Man Who Erased His Name", "人中之龙7外传 无名之龙"},
     {"2379780", "Balatro", "小丑牌"},
-    {"2440510", "Forza Motorsport", "极限竞速（仅本地设置，生涯进度由服务器保存）"},
+    {"2440510", "Forza Motorsport", "极限竞速"},
     {"2488620", "F1 24", "F1 24"},
     {"2515020", "Final Fantasy XVI", "最终幻想16"},
-    {"2592160", "Dispatch", "Dispatch"},
+    {"2592160", "Dispatch", "超英派遣中心"},
     {"2909400", "Final Fantasy VII Rebirth", "最终幻想7 重生"},
     {"3489700", "Stellar Blade", "剑星"},
     {"359870",  "Final Fantasy X/X-2 HD Remaster", "最终幻想 X/X-2 HD 重制版"},
@@ -54,7 +54,7 @@ static const BuiltinNamePair k_builtin_names[] = {
     {"570",     "Dota 2", "Dota 2"},
     {"730",     "Counter-Strike 2", "反恐精英 2"},
     {"3059520", "F1 25", "F1 25"},
-    {"3357650", "F1 26", "F1 26"},
+    {"3357650", "PRAGMATA", "识质存在"},
     {nullptr, nullptr, nullptr},
 };
 
@@ -62,6 +62,81 @@ static SRWLOCK g_names_lock = SRWLOCK_INIT;
 static cJSON *g_zh = nullptr;
 static cJSON *g_en = nullptr;
 static bool g_loaded = false;
+
+static bool has_cjk(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p >= 0xE4 && *p <= 0xE9 && p[1] && p[2]) return true;
+    }
+    return false;
+}
+
+static void strip_tm_symbols(const char *src, char *out, size_t cap) {
+    size_t w = 0;
+    for (size_t i = 0; src && src[i] && w + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == 0xE2 && (unsigned char)src[i + 1] == 0x84 && (unsigned char)src[i + 2] == 0xA2) { i += 2; continue; } // ™
+        if (c == 0xC2 && ((unsigned char)src[i + 1] == 0xAE || (unsigned char)src[i + 1] == 0xA9)) { i += 1; continue; } // ® ©
+        out[w++] = src[i];
+    }
+    out[w] = '\0';
+}
+
+// Many Steam schinese titles concatenate both languages (e.g. "Dispatch 超英派遣中心",
+// "庄园领主 Manor Lords", "《神力科莎EVO》 Assetto Corsa EVO"). Strip the duplicated
+// English title and outer 《》 brackets so Chinese UI displays the official Chinese name only.
+static void clean_zh_official_name(const char *zh, const char *en, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!zh || !zh[0]) return;
+    char zbuf[SV_MAX_NAME] = "", ebuf[SV_MAX_NAME] = "";
+    strip_tm_symbols(zh, zbuf, sizeof(zbuf));
+    if (en && en[0]) strip_tm_symbols(en, ebuf, sizeof(ebuf));
+
+    // Trim leading/trailing whitespace
+    char *s = zbuf;
+    while (*s == ' ' || *s == '\t') ++s;
+    size_t slen = strlen(s);
+    while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t')) s[--slen] = '\0';
+
+    if (ebuf[0] && has_cjk(s)) {
+        size_t elen = strlen(ebuf);
+        // Check prefix match: "<EN> <ZH>" or "<EN> - <ZH>"
+        if (slen > elen && sv_strncasecmp(s, ebuf, elen) == 0) {
+            const char *rest = s + elen;
+            while (*rest == ' ' || *rest == '\t' || *rest == '-' || *rest == '/' || *rest == '|' || *rest == ':') ++rest;
+            if (has_cjk(rest)) {
+                memmove(s, rest, strlen(rest) + 1);
+                slen = strlen(s);
+            }
+        }
+        // Check suffix match: "<ZH> <EN>" or "<ZH> - <EN>"
+        if (slen > elen && sv_strncasecmp(s + slen - elen, ebuf, elen) == 0) {
+            size_t nlen = slen - elen;
+            while (nlen > 0 && (s[nlen - 1] == ' ' || s[nlen - 1] == '\t' || s[nlen - 1] == '-' ||
+                                s[nlen - 1] == '/' || s[nlen - 1] == '|' || s[nlen - 1] == ':')) {
+                --nlen;
+            }
+            char saved = s[nlen];
+            s[nlen] = '\0';
+            if (has_cjk(s)) {
+                slen = nlen;
+            } else {
+                s[nlen] = saved;
+            }
+        }
+    }
+
+    // Strip outer 《 (E3 80 8A) ... 》 (E3 80 8B) if wrapping the entire name
+    if (slen >= 6 &&
+        (unsigned char)s[0] == 0xE3 && (unsigned char)s[1] == 0x80 && (unsigned char)s[2] == 0x8A &&
+        (unsigned char)s[slen - 3] == 0xE3 && (unsigned char)s[slen - 2] == 0x80 && (unsigned char)s[slen - 1] == 0x8B) {
+        s[slen - 3] = '\0';
+        s += 3;
+    }
+
+    sv_strlcpy(out, s, cap);
+}
 
 static const BuiltinNamePair *find_builtin_pair(const char *appid) {
     if (!appid || !appid[0]) return nullptr;
@@ -148,10 +223,19 @@ void sv_names_resolve_id(const char *game_id, const char *fallback_title, char *
         const char *cen = (cJSON_IsString(en) && en->valuestring[0]) ? en->valuestring : nullptr;
         const BuiltinNamePair *bp = find_builtin_pair(appid);
         if (want_zh) {
-            if (czh) sv_strlcpy(out, czh, cap);
-            else if (bp && bp->zh && bp->zh[0]) sv_strlcpy(out, bp->zh, cap);
-            else if (cen) sv_strlcpy(out, cen, cap);
-            else if (bp && bp->en && bp->en[0]) sv_strlcpy(out, bp->en, cap);
+            if (bp && bp->zh && has_cjk(bp->zh)) {
+                sv_strlcpy(out, bp->zh, cap);
+            } else if (czh && has_cjk(czh)) {
+                clean_zh_official_name(czh, cen ? cen : (bp ? bp->en : nullptr), out, cap);
+            } else if (czh) {
+                sv_strlcpy(out, czh, cap);
+            } else if (bp && bp->zh && bp->zh[0]) {
+                sv_strlcpy(out, bp->zh, cap);
+            } else if (cen) {
+                sv_strlcpy(out, cen, cap);
+            } else if (bp && bp->en && bp->en[0]) {
+                sv_strlcpy(out, bp->en, cap);
+            }
         } else {
             if (cen) sv_strlcpy(out, cen, cap);
             else if (bp && bp->en && bp->en[0]) sv_strlcpy(out, bp->en, cap);
@@ -175,19 +259,30 @@ void sv_names_apply(SvDetectedGame *games, size_t count) {
         const cJSON *en = cJSON_GetObjectItemCaseSensitive(g_en, appid);
         const BuiltinNamePair *bp = find_builtin_pair(appid);
 
-        if (!e->zh_cn[0]) {
-            if (cJSON_IsString(zh) && zh->valuestring[0]) {
-                sv_strlcpy(e->zh_cn, zh->valuestring, sizeof(e->zh_cn));
-            } else if (bp && bp->zh && bp->zh[0]) {
-                sv_strlcpy(e->zh_cn, bp->zh, sizeof(e->zh_cn));
-            }
-        }
+        const char *czh = (cJSON_IsString(zh) && zh->valuestring[0]) ? zh->valuestring : nullptr;
+        const char *cen = (cJSON_IsString(en) && en->valuestring[0]) ? en->valuestring : nullptr;
+
         if (!e->title[0] || strncmp(e->title, "Steam App ", 10) == 0) {
-            if (cJSON_IsString(en) && en->valuestring[0]) {
-                sv_strlcpy(e->title, en->valuestring, sizeof(e->title));
+            if (cen) {
+                sv_strlcpy(e->title, cen, sizeof(e->title));
             } else if (bp && bp->en && bp->en[0]) {
                 sv_strlcpy(e->title, bp->en, sizeof(e->title));
             }
+        }
+
+        if (bp && bp->zh && has_cjk(bp->zh)) {
+            sv_strlcpy(e->zh_cn, bp->zh, sizeof(e->zh_cn));
+        } else if (!e->zh_cn[0] || !has_cjk(e->zh_cn)) {
+            if (czh && has_cjk(czh)) {
+                clean_zh_official_name(czh, cen ? cen : e->title, e->zh_cn, sizeof(e->zh_cn));
+            } else if (!e->zh_cn[0]) {
+                if (czh) sv_strlcpy(e->zh_cn, czh, sizeof(e->zh_cn));
+                else if (bp && bp->zh && bp->zh[0]) sv_strlcpy(e->zh_cn, bp->zh, sizeof(e->zh_cn));
+            }
+        } else if (e->zh_cn[0] && has_cjk(e->zh_cn)) {
+            char cleaned[SV_MAX_NAME];
+            clean_zh_official_name(e->zh_cn, cen ? cen : e->title, cleaned, sizeof(cleaned));
+            if (cleaned[0]) sv_strlcpy(e->zh_cn, cleaned, sizeof(e->zh_cn));
         }
     }
     ReleaseSRWLockExclusive(&g_names_lock);

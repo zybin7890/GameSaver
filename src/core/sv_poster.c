@@ -276,6 +276,67 @@ static bool try_download_url_checked(const char *url, const char *dest_path) {
     return false;
 }
 
+static void build_steam_asset_url(const char *steam_id, const char *fmt, const char *filename,
+                                  char *out, size_t cap) {
+    out[0] = '\0';
+    if (!filename || !filename[0]) return;
+    const char *ph = fmt ? strstr(fmt, "${FILENAME}") : nullptr;
+    if (ph) {
+        size_t pre_len = (size_t)(ph - fmt);
+        snprintf(out, cap, "https://shared.akamai.steamstatic.com/store_item_assets/%.*s%s%s",
+                 (int)pre_len, fmt, filename, ph + 11);
+    } else {
+        snprintf(out, cap, "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/%s",
+                 steam_id, filename);
+    }
+}
+
+static bool download_steam_store_browse_portrait(const char *steam_id, const char *dest_path) {
+    char url[512];
+    snprintf(url, sizeof(url),
+             "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json="
+             "%%7B%%22ids%%22%%3A%%5B%%7B%%22appid%%22%%3A%s%%7D%%5D%%2C"
+             "%%22context%%22%%3A%%7B%%22language%%22%%3A%%22schinese%%22%%2C%%22country_code%%22%%3A%%22CN%%22%%7D%%2C"
+             "%%22data_request%%22%%3A%%7B%%22include_assets%%22%%3Atrue%%7D%%7D",
+             steam_id);
+    SvHttpResponse resp;
+    if (!sv_http_request("GET", url, nullptr, 0, nullptr, 0, &resp)) {
+        sv_http_response_free(&resp);
+        return false;
+    }
+    char fmt[256] = "", cap2x[256] = "", cap1x[256] = "";
+    if (resp.status_code == 200 && resp.body) {
+        cJSON *j = cJSON_Parse(resp.body);
+        if (j) {
+            const cJSON *r = cJSON_GetObjectItemCaseSensitive(j, "response");
+            const cJSON *items = r ? cJSON_GetObjectItemCaseSensitive(r, "store_items") : nullptr;
+            const cJSON *item = cJSON_GetArrayItem(items, 0);
+            const cJSON *assets = item ? cJSON_GetObjectItemCaseSensitive(item, "assets") : nullptr;
+            if (assets) {
+                const cJSON *af = cJSON_GetObjectItemCaseSensitive(assets, "asset_url_format");
+                const cJSON *c2 = cJSON_GetObjectItemCaseSensitive(assets, "library_capsule_2x");
+                const cJSON *c1 = cJSON_GetObjectItemCaseSensitive(assets, "library_capsule");
+                if (cJSON_IsString(af) && af->valuestring) sv_strlcpy(fmt, af->valuestring, sizeof(fmt));
+                if (cJSON_IsString(c2) && c2->valuestring) sv_strlcpy(cap2x, c2->valuestring, sizeof(cap2x));
+                if (cJSON_IsString(c1) && c1->valuestring) sv_strlcpy(cap1x, c1->valuestring, sizeof(cap1x));
+            }
+            cJSON_Delete(j);
+        }
+    }
+    sv_http_response_free(&resp);
+
+    char asset_url[768];
+    if (cap2x[0]) {
+        build_steam_asset_url(steam_id, fmt, cap2x, asset_url, sizeof(asset_url));
+        if (try_download_url_checked(asset_url, dest_path)) return true;
+    }
+    if (cap1x[0]) {
+        build_steam_asset_url(steam_id, fmt, cap1x, asset_url, sizeof(asset_url));
+        if (try_download_url_checked(asset_url, dest_path)) return true;
+    }
+    return false;
+}
+
 static bool download_steam_appdetails_image(const char *steam_id, const char *dest_path) {
     char url[256];
     snprintf(url, sizeof(url), "https://store.steampowered.com/api/appdetails?appids=%s&l=schinese", steam_id);
@@ -323,7 +384,12 @@ static bool download_steam_to_path(const char *steam_id, const char *dest_path) 
         if (try_download_url_checked(url, dest_path)) return true;
     }
 
-    // Modern Steam games use content-hashed asset URLs returned by appdetails API
+    // Modern Steam games use content-hashed portrait capsule URLs returned by IStoreBrowseService
+    if (download_steam_store_browse_portrait(steam_id, dest_path)) {
+        return true;
+    }
+
+    // Fallback: appdetails API (header_image / capsule_image)
     if (download_steam_appdetails_image(steam_id, dest_path)) {
         return true;
     }
