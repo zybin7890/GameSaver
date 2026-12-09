@@ -4529,7 +4529,7 @@ SvStatus sv_run_scheduled_task(SvConfig *cfg, const struct SvGameDb *db, const S
             if (missing) {
                 size_t mc = sv_names_missing(det, det_cnt, missing, det_cnt);
                 if (mc > 0) {
-                    sv_names_fetch_batch(missing, mc);
+                    sv_names_fetch_exclude_batch(missing, mc);
                     det_cnt = sv_names_prune_excluded(det, det_cnt);
                     sv_names_apply(det, det_cnt);
                 }

@@ -44,6 +44,10 @@ size_t sv_names_missing_titles(const SvDetectedGame *games, size_t count,
 // via Steam IStoreBrowseService + Wikidata/zh.wikipedia (variant=zh-cn). Returns count updated.
 size_t sv_names_fetch_batch(const char ids[][32], size_t count);
 
+// Fast Steam-only classification batch for headless/scheduled tasks: updates online-only
+// exclusions via IStoreBrowseService without blocking on Wikidata/Wikipedia name lookups.
+size_t sv_names_fetch_exclude_batch(const char ids[][32], size_t count);
+
 // Convenience wrapper: downloads metadata for a single Steam app id.
 bool sv_names_fetch(const char *steam_id);
 

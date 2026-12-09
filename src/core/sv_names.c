@@ -780,6 +780,40 @@ size_t sv_names_fetch_batch(const char ids[][32], size_t count) {
     return updated;
 }
 
+size_t sv_names_fetch_exclude_batch(const char ids[][32], size_t count) {
+    if (!ids || count == 0) return 0;
+    size_t updated = 0;
+    const size_t CHUNK = 25;
+    for (size_t off = 0; off < count; off += CHUNK) {
+        size_t n = (count - off > CHUNK) ? CHUNK : (count - off);
+        SteamBatchMeta batch[25];
+        memset(batch, 0, sizeof(batch));
+        size_t valid = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const char *s = ids[off + i];
+            if (!s[0]) continue;
+            bool digits = true;
+            for (const char *p = s; *p; ++p) if (*p < '0' || *p > '9') { digits = false; break; }
+            if (!digits) continue;
+            sv_strlcpy(batch[valid++].appid, s, sizeof(batch[0].appid));
+        }
+        if (valid == 0) continue;
+        if (!fetch_steam_browse_chunk(batch, valid, "schinese", "CN", true)) continue;
+
+        AcquireSRWLockExclusive(&g_names_lock);
+        ensure_loaded();
+        for (size_t i = 0; i < valid; ++i) {
+            const char *aid = batch[i].appid;
+            cJSON_DeleteItemFromObjectCaseSensitive(g_exclude, aid);
+            if (batch[i].excluded) cJSON_AddBoolToObject(g_exclude, aid, true);
+            ++updated;
+        }
+        save_locked();
+        ReleaseSRWLockExclusive(&g_names_lock);
+    }
+    return updated;
+}
+
 bool sv_names_fetch(const char *steam_id) {
     if (!steam_id || !steam_id[0]) return false;
     char ids[1][32];

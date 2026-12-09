@@ -1042,6 +1042,7 @@ static void test_agent_e2e_game_exit_backup(const char *root) {
     sv_strlist_push(&cg.exe_names, "sv_dummy_game_test.exe");
     sv_custom_games_save(nullptr, &cg, 1);
     sv_game_entry_free(&cg);
+    SetEnvironmentVariableA("GAMESAVER_SKIP_LAUNCHERS", nullptr);
 
     sv_agent_send_cmd("QUIT", nullptr, 0);
     Sleep(250);
@@ -1454,6 +1455,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
     sv_path_join(agent_bk, sizeof(agent_bk), sched_root, "AgentBackups");
     sv_ensure_dir(agent_app);
     SetEnvironmentVariableA("GAMESAVER_APPDATA_DIR", agent_app);
+    SetEnvironmentVariableA("GAMESAVER_SKIP_LAUNCHERS", "1");
 
     SvConfig acfg;
     sv_config_defaults(&acfg);
@@ -1532,6 +1534,7 @@ static void test_scheduled_sync_and_progress(const char *root) {
     }
 
     sv_game_entry_free(&cg);
+    SetEnvironmentVariableA("GAMESAVER_SKIP_LAUNCHERS", nullptr);
     sv_gamedb_free(&empty_db);
     sv_launcher_free(&empty_li);
     InterlockedExchange(&md.stop, 1);

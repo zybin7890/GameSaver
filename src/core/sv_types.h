@@ -20,7 +20,7 @@ static_assert(sizeof(void *) == 8, "SaveVault requires 64-bit pointers");
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.1.0"
+#define SV_APP_VERSION "1.1.1"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION

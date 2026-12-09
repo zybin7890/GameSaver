@@ -838,6 +838,10 @@ void sv_launcher_detect(SvLauncherInfo *info) {
     if (!info) return;
     sv_launcher_free(info);
     sv_launcher_init(info);
+    char skip[8] = "";
+    if (GetEnvironmentVariableA("GAMESAVER_SKIP_LAUNCHERS", skip, sizeof(skip)) > 0 && skip[0] == '1') {
+        return;
+    }
 
     char localappdata[SV_MAX_PATH], appdata[SV_MAX_PATH], programdata[SV_MAX_PATH], userprofile[SV_MAX_PATH];
     get_env_fallback("LOCALAPPDATA", "AppData\\Local", localappdata, sizeof(localappdata));

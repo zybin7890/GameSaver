@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GameSaver VERSION 1.1.0 LANGUAGES C RC)
+project(GameSaver VERSION 1.1.1 LANGUAGES C RC)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
