@@ -108,8 +108,8 @@ static const BuiltinGameDef BUILTIN_GAMES[] = {
     {"steam_892970", "Valheim", "英灵神殿", "Valheim", "892970", "Steam", "{{p|userprofile/appdata/locallow}}\\IronGate\\Valheim", nullptr, nullptr, "valheim.exe", nullptr},
     {"steam_548430", "Deep Rock Galactic", "深岩银河", "Deep Rock Galactic", "548430", "Steam", "{{p|game}}\\FSD\\Saved\\SaveGames", nullptr, nullptr, "FSD.exe", "FSD-Win64-Shipping.exe"},
     {"steam_1938090", "Call of Duty", "使命召唤", "Call of Duty HQ", "1938090", "Steam", "{{p|userprofile/documents}}\\Call of Duty\\players", nullptr, nullptr, "cod.exe", nullptr},
-    {"steam_1203220", "NARAKA: BLADEPOINT", "永劫无间", "NARAKA BLADEPOINT", "1203220", "Steam", "{{p|game}}\\NarakaBladepoint_Data", nullptr, "{{p|hkcu}}\\Software\\24 Entertainment\\NarakaBladepoint", "NarakaBladepoint.exe", nullptr},
-    {"steam_1172470", "Apex Legends", "Apex 英雄", "Apex Legends", "1172470", "Steam", "{{p|userprofile}}\\Saved Games\\Respawn\\Apex", nullptr, nullptr, "r5apex.exe", nullptr},
+
+
     {"steam_227300", "Euro Truck Simulator 2", "欧洲卡车模拟 2", "Euro Truck Simulator 2", "227300", "Steam", "{{p|userprofile/documents}}\\Euro Truck Simulator 2\\profiles", nullptr, nullptr, "eurotrucks2.exe", nullptr},
     {"steam_1364780", "Street Fighter 6", "街头霸王 6", "Street Fighter 6", "1364780", "Steam", "{{p|steam}}\\userdata\\{{p|uid}}\\1364780\\remote\\win64_save", nullptr, nullptr, "StreetFighter6.exe", nullptr},
     {"steam_990080", "Hogwarts Legacy", "霍格沃茨之遗", "Hogwarts Legacy", "990080", "Steam", "{{p|localappdata}}\\Hogwarts Legacy\\Saved\\SaveGames", nullptr, nullptr, "HogwartsLegacy.exe", nullptr},
@@ -224,10 +224,22 @@ bool sv_gamedb_save(const SvGameDb *db, const char *svdb_path) {
     return true;
 }
 
+static uint64_t svdb_file_mtime(const char *path) {
+    if (!path || !path[0]) return 0;
+    wchar_t *wp = sv_utf8_to_wide(path);
+    if (!wp) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    bool ok = GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) != 0;
+    free(wp);
+    if (!ok) return 0;
+    ULARGE_INTEGER ui = { .LowPart = fad.ftLastWriteTime.dwLowDateTime, .HighPart = fad.ftLastWriteTime.dwHighDateTime };
+    return ui.QuadPart;
+}
+
 bool sv_gamedb_load(SvGameDb *db, const char *svdb_path) {
     sv_gamedb_free(db);
     char seed_path[SV_MAX_PATH] = "";
-    if (svdb_path && !sv_file_exists(svdb_path)) {
+    if (svdb_path) {
         char exe_dir[SV_MAX_PATH];
         sv_get_exe_dir(exe_dir, sizeof(exe_dir));
         sv_path_join(seed_path, sizeof(seed_path), exe_dir, "data\\games_db.svdb");
@@ -236,7 +248,8 @@ bool sv_gamedb_load(SvGameDb *db, const char *svdb_path) {
             sv_path_dirname(parent_dir, sizeof(parent_dir), exe_dir);
             sv_path_join(seed_path, sizeof(seed_path), parent_dir, "data\\games_db.svdb");
         }
-        if (sv_file_exists(seed_path)) {
+        if (sv_file_exists(seed_path) &&
+            (!sv_file_exists(svdb_path) || svdb_file_mtime(seed_path) > svdb_file_mtime(svdb_path))) {
             sv_copy_file(seed_path, svdb_path);
         }
     }
@@ -1463,6 +1476,7 @@ void sv_scan_games(const SvGameDb *db, const SvLauncherInfo *launcher, const SvC
     sv_strlist_free(&mon_en);
     sv_strlist_free(&mon_dis);
 
+    cnt = sv_names_prune_excluded(res, cnt);
     sv_names_apply(res, cnt);
     *out_games = res;
     *out_count = cnt;

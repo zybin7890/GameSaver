@@ -430,6 +430,11 @@ static bool download_steam_portrait_only(const char *steam_id, const char *dest_
     for (size_t i = 0; steam_id[i]; ++i) {
         if (steam_id[i] < '0' || steam_id[i] > '9') return false;
     }
+    // Prefer IStoreBrowseService first: returns localized schinese 600x900 portraits and modern content-hashed URLs.
+    if (download_steam_store_browse_portrait(steam_id, dest_path)) {
+        return true;
+    }
+
     static const char *const portrait_urls[] = {
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/library_600x900_2x.jpg",
         "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/library_600x900.jpg",
@@ -438,11 +443,6 @@ static bool download_steam_portrait_only(const char *steam_id, const char *dest_
         char url[512];
         snprintf(url, sizeof(url), portrait_urls[i], steam_id);
         if (try_download_url_checked(url, dest_path)) return true;
-    }
-
-    // Modern Steam games use content-hashed portrait capsule URLs returned by IStoreBrowseService
-    if (download_steam_store_browse_portrait(steam_id, dest_path)) {
-        return true;
     }
 
     char legacy_url[512];
@@ -570,6 +570,20 @@ bool sv_poster_download_by_title(const char *game_id, const char *title, char *o
     sv_path_join(dest, sizeof(dest), cache_dir, fname);
     if (sv_file_exists(dest)) {
         if (is_valid_image_file(dest)) {
+            if (is_landscape_image_file(dest)) {
+                char tmp_dest[SV_MAX_PATH + 32];
+                snprintf(tmp_dest, sizeof(tmp_dest), "%s.portrait.tmp", dest);
+                if (search_steam_store_term(title, tmp_dest) && !is_landscape_image_file(tmp_dest)) {
+                    wchar_t *wsrc = sv_utf8_to_wide(tmp_dest);
+                    wchar_t *wdst = sv_utf8_to_wide(dest);
+                    if (wsrc && wdst) {
+                        MoveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING);
+                    }
+                    free(wsrc);
+                    free(wdst);
+                }
+                DeleteFileA(tmp_dest);
+            }
             sv_strlcpy(out_path, dest, cap);
             return true;
         }

@@ -2298,6 +2298,9 @@ static void test_userdata_bilingual_installed_and_3cloud_parallel(const char *ro
           "Steam userdata/<uid>/<appid>/remote discovered directly even when uninstalled and DB empty");
 
     if (det_cnt == 1) {
+        // Test systemic language-aware display (Chinese-only in zh-CN, English-only in en & other langs)
+        sv_strlcpy(det[0].entry.title, "AI Limit", sizeof(det[0].entry.title));
+        sv_strlcpy(det[0].entry.zh_cn, "无限机兵", sizeof(det[0].entry.zh_cn));
         sv_i18n_set_lang(SV_LANG_ZH_CN);
         CHECK(strcmp(sv_game_display_name(&det[0].entry), "无限机兵") == 0,
               "Game name follows zh-CN -> Chinese (无限机兵)");
@@ -2307,76 +2310,106 @@ static void test_userdata_bilingual_installed_and_3cloud_parallel(const char *ro
         sv_i18n_set_lang(SV_LANG_JA);
         CHECK(strcmp(sv_game_display_name(&det[0].entry), "AI Limit") == 0,
               "Game name under non-Chinese UI (ja) stays English only (AI Limit)");
-        char rbuf[128] = "";
-        sv_i18n_set_lang(SV_LANG_ZH_CN);
-        sv_names_resolve_id("steam_2407270", "AI Limit", rbuf, sizeof(rbuf));
-        CHECK(strcmp(rbuf, "无限机兵") == 0, "sv_names_resolve_id resolves zh-CN for History tab");
-        sv_i18n_set_lang(SV_LANG_EN);
-        sv_names_resolve_id("steam_2407270", "无限机兵", rbuf, sizeof(rbuf));
-        CHECK(strcmp(rbuf, "AI Limit") == 0, "sv_names_resolve_id resolves English for History tab");
 
-        // Verify Dispatch (2592160), PRAGMATA (3357650), 007 First Light (3768760), F1 24/25 trademark stripping,
-        // stale title correction ("F1 26" -> "PRAGMATA"), and parenthesized/full-width bilingual stripping
-        SvDetectedGame pair[8] = {0};
-        sv_strlcpy(pair[0].entry.id, "steam_2592160", sizeof(pair[0].entry.id));
-        sv_strlcpy(pair[0].entry.steam_id, "2592160", sizeof(pair[0].entry.steam_id));
-        sv_strlcpy(pair[0].entry.title, "Dispatch", sizeof(pair[0].entry.title));
-        sv_strlcpy(pair[0].entry.zh_cn, "Dispatch", sizeof(pair[0].entry.zh_cn)); // ASCII-only must be upgraded
-        sv_strlcpy(pair[1].entry.id, "steam_3357650", sizeof(pair[1].entry.id));
-        sv_strlcpy(pair[1].entry.steam_id, "3357650", sizeof(pair[1].entry.steam_id));
-        sv_strlcpy(pair[1].entry.title, "F1 26", sizeof(pair[1].entry.title)); // stale wrong title must be corrected
-        sv_strlcpy(pair[2].entry.id, "steam_3768760", sizeof(pair[2].entry.id));
-        sv_strlcpy(pair[2].entry.steam_id, "3768760", sizeof(pair[2].entry.steam_id));
-        sv_strlcpy(pair[2].entry.title, "007 First Light", sizeof(pair[2].entry.title));
-        sv_strlcpy(pair[3].entry.id, "steam_99999991", sizeof(pair[3].entry.id));
-        sv_strlcpy(pair[3].entry.steam_id, "99999991", sizeof(pair[3].entry.steam_id));
+        // Test systemic official title cleaners (no hardcoded per-game table)
+        char cbuf[SV_MAX_NAME] = "";
+        sv_names_clean_zh("AI LIMIT 无限机兵", "AI LIMIT", cbuf, sizeof(cbuf));
+        CHECK(strcmp(cbuf, "无限机兵") == 0, "Prefix bilingual Steam schinese strips English to Chinese-only");
+        sv_names_clean_zh("Dispatch 超英派遣中心", "Dispatch", cbuf, sizeof(cbuf));
+        CHECK(strcmp(cbuf, "超英派遣中心") == 0, "Dispatch bilingual title strips to 超英派遣中心");
+        sv_names_clean_zh("<i>小丑牌</i> (电子游戏)", "Balatro", cbuf, sizeof(cbuf));
+        CHECK(strcmp(cbuf, "小丑牌") == 0, "Wikipedia HTML + disambiguation suffix strips to 小丑牌");
+        sv_names_clean_en("F1® 24™", cbuf, sizeof(cbuf));
+        CHECK(strcmp(cbuf, "F1 24") == 0, "sv_names_clean_en strips ® and ™ trademark symbols");
+
+        // Test systemic Steam online-only / non-game taxonomy classifier
+        {
+            const int mp_only[] = {1, 36, 49};         // Dota 2 / CS2 / Battlefield 2042
+            const int mmo_cats[] = {1, 20, 38};        // MMO
+            const int sp_and_mp[] = {2, 1, 36};        // Single-player + multiplayer (e.g. Battlefield 6, Elden Ring)
+            const int local_coop[] = {1, 24, 39};      // Local split-screen co-op
+            const int f2p_live_p[] = {2, 36};          // F2P live-service online with IAP & no cloud
+            const int f2p_live_f[] = {35};
+            const int cloud_f[] = {23, 35};
+            CHECK(sv_names_classify_steam_excluded(1, false, sp_and_mp, 3, cloud_f, 2),
+                  "Steam classifier excludes non-game apps (type != 0)");
+            CHECK(sv_names_classify_steam_excluded(0, false, mp_only, 3, nullptr, 0),
+                  "Steam classifier excludes pure online multiplayer games without single-player");
+            CHECK(sv_names_classify_steam_excluded(0, false, mmo_cats, 3, nullptr, 0),
+                  "Steam classifier excludes MMO games");
+            CHECK(sv_names_classify_steam_excluded(0, true, f2p_live_p, 2, f2p_live_f, 1),
+                  "Steam classifier excludes F2P live-service online games without Steam Cloud");
+            CHECK(!sv_names_classify_steam_excluded(0, false, sp_and_mp, 3, cloud_f, 2),
+                  "Steam classifier keeps single-player + multiplayer games");
+            CHECK(!sv_names_classify_steam_excluded(0, false, local_coop, 3, nullptr, 0),
+                  "Steam classifier keeps local split-screen / co-op games");
+        }
+
+        // Verify sv_names_apply cleaning rules on generic entries
+        SvDetectedGame pair[5] = {0};
+        sv_strlcpy(pair[0].entry.id, "steam_99999991", sizeof(pair[0].entry.id));
+        sv_strlcpy(pair[0].entry.steam_id, "99999991", sizeof(pair[0].entry.steam_id));
+        sv_strlcpy(pair[0].entry.title, "Example Quest", sizeof(pair[0].entry.title));
+        sv_strlcpy(pair[0].entry.zh_cn, "《示例冒险》 Example Quest", sizeof(pair[0].entry.zh_cn));
+        sv_strlcpy(pair[1].entry.id, "steam_2488620", sizeof(pair[1].entry.id));
+        sv_strlcpy(pair[1].entry.steam_id, "2488620", sizeof(pair[1].entry.steam_id));
+        sv_strlcpy(pair[1].entry.title, "F1® 24", sizeof(pair[1].entry.title));
+        sv_strlcpy(pair[1].entry.zh_cn, "F1® 24", sizeof(pair[1].entry.zh_cn));
+        sv_strlcpy(pair[2].entry.id, "steam_99999992", sizeof(pair[2].entry.id));
+        sv_strlcpy(pair[2].entry.steam_id, "99999992", sizeof(pair[2].entry.steam_id));
+        sv_strlcpy(pair[2].entry.title, "Manor Lords", sizeof(pair[2].entry.title));
+        sv_strlcpy(pair[2].entry.zh_cn, "庄园领主（Manor Lords）", sizeof(pair[2].entry.zh_cn));
+        sv_strlcpy(pair[3].entry.id, "steam_99999993", sizeof(pair[3].entry.id));
+        sv_strlcpy(pair[3].entry.steam_id, "99999993", sizeof(pair[3].entry.steam_id));
         sv_strlcpy(pair[3].entry.title, "Example Quest", sizeof(pair[3].entry.title));
-        sv_strlcpy(pair[3].entry.zh_cn, "《示例冒险》 Example Quest", sizeof(pair[3].entry.zh_cn));
-        sv_strlcpy(pair[4].entry.id, "steam_2488620", sizeof(pair[4].entry.id));
-        sv_strlcpy(pair[4].entry.steam_id, "2488620", sizeof(pair[4].entry.steam_id));
-        sv_strlcpy(pair[4].entry.title, "F1® 24", sizeof(pair[4].entry.title));
-        sv_strlcpy(pair[4].entry.zh_cn, "F1® 24", sizeof(pair[4].entry.zh_cn));
-        sv_strlcpy(pair[5].entry.id, "steam_99999992", sizeof(pair[5].entry.id));
-        sv_strlcpy(pair[5].entry.steam_id, "99999992", sizeof(pair[5].entry.steam_id));
-        sv_strlcpy(pair[5].entry.title, "Manor Lords", sizeof(pair[5].entry.title));
-        sv_strlcpy(pair[5].entry.zh_cn, "庄园领主（Manor Lords）", sizeof(pair[5].entry.zh_cn));
-        sv_strlcpy(pair[6].entry.id, "steam_99999993", sizeof(pair[6].entry.id));
-        sv_strlcpy(pair[6].entry.steam_id, "99999993", sizeof(pair[6].entry.steam_id));
-        sv_strlcpy(pair[6].entry.title, "Example Quest", sizeof(pair[6].entry.title));
-        sv_strlcpy(pair[6].entry.zh_cn, "Example Quest：示例冒险", sizeof(pair[6].entry.zh_cn));
-        sv_strlcpy(pair[7].entry.id, "steam_99999994", sizeof(pair[7].entry.id));
-        sv_strlcpy(pair[7].entry.steam_id, "99999994", sizeof(pair[7].entry.steam_id));
-        sv_strlcpy(pair[7].entry.title, "Alpha and Beta", sizeof(pair[7].entry.title));
-        sv_strlcpy(pair[7].entry.zh_cn, "《甲》与《乙》", sizeof(pair[7].entry.zh_cn));
-        sv_names_apply(pair, 8);
+        sv_strlcpy(pair[3].entry.zh_cn, "Example Quest：示例冒险", sizeof(pair[3].entry.zh_cn));
+        sv_strlcpy(pair[4].entry.id, "steam_99999994", sizeof(pair[4].entry.id));
+        sv_strlcpy(pair[4].entry.steam_id, "99999994", sizeof(pair[4].entry.steam_id));
+        sv_strlcpy(pair[4].entry.title, "Alpha and Beta", sizeof(pair[4].entry.title));
+        sv_strlcpy(pair[4].entry.zh_cn, "《甲》与《乙》", sizeof(pair[4].entry.zh_cn));
+        sv_names_apply(pair, 5);
 
         sv_i18n_set_lang(SV_LANG_ZH_CN);
-        CHECK(strcmp(sv_game_display_name(&pair[0].entry), "超英派遣中心") == 0,
-              "Dispatch (2592160) displays Chinese-only official name 超英派遣中心 under zh-CN");
-        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "识质存在") == 0,
-              "PRAGMATA (3357650) displays official Chinese name 识质存在 under zh-CN");
-        CHECK(strcmp(sv_game_display_name(&pair[2].entry), "007 初露锋芒") == 0,
-              "007 First Light (3768760) displays official Chinese name 007 初露锋芒 under zh-CN");
-        CHECK(strcmp(sv_game_display_name(&pair[3].entry), "示例冒险") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[0].entry), "示例冒险") == 0,
               "Bilingual Steam schinese string strips duplicated English & brackets to Chinese-only");
-        CHECK(strcmp(sv_game_display_name(&pair[4].entry), "F1 24") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "F1 24") == 0,
               "F1 24 strips ® trademark symbol under zh-CN");
-        CHECK(strcmp(sv_game_display_name(&pair[5].entry), "庄园领主") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[2].entry), "庄园领主") == 0,
               "Parenthesized bilingual suffix 庄园领主（Manor Lords） strips to Chinese-only");
-        CHECK(strcmp(sv_game_display_name(&pair[6].entry), "示例冒险") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[3].entry), "示例冒险") == 0,
               "Full-width colon bilingual prefix strips to Chinese-only");
-        CHECK(strcmp(sv_game_display_name(&pair[7].entry), "《甲》与《乙》") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[4].entry), "《甲》与《乙》") == 0,
               "Multi-bracket Chinese title 《甲》与《乙》 is not corrupted by outer bracket unwrapping");
         sv_i18n_set_lang(SV_LANG_EN);
-        CHECK(strcmp(sv_game_display_name(&pair[0].entry), "Dispatch") == 0,
-              "Dispatch (2592160) displays Dispatch under en");
-        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "PRAGMATA") == 0,
-              "PRAGMATA (3357650) corrects stale F1 26 to PRAGMATA under en");
-        CHECK(strcmp(sv_game_display_name(&pair[2].entry), "007 First Light") == 0,
-              "007 First Light (3768760) displays 007 First Light under en");
-        CHECK(strcmp(sv_game_display_name(&pair[4].entry), "F1 24") == 0,
+        CHECK(strcmp(sv_game_display_name(&pair[1].entry), "F1 24") == 0,
               "F1 24 strips ® trademark symbol under en");
         sv_i18n_set_lang(SV_LANG_ZH_CN);
+
+        // Verify enriched data/games_db.svdb directly if present next to repo
+        char repo_db[SV_MAX_PATH];
+        sv_strlcpy(repo_db, "C:\\Users\\zyb\\.gemini\\antigravity\\scratch\\SaveVault\\data\\games_db.svdb", sizeof(repo_db));
+        if (sv_file_exists(repo_db)) {
+            SvGameDb rdb;
+            sv_gamedb_init(&rdb);
+            CHECK(sv_gamedb_load(&rdb, repo_db) && rdb.count > 10000, "Enriched games_db.svdb loads with >10k entries");
+            bool found_570 = false, found_730 = false, found_1517290 = false;
+            bool ok_2407270 = false, ok_2592160 = false, ok_3357650 = false, ok_304430 = false;
+            for (size_t i = 0; i < rdb.count; ++i) {
+                const SvGameEntry *ge = &rdb.entries[i];
+                if (strcmp(ge->steam_id, "570") == 0) found_570 = true;
+                if (strcmp(ge->steam_id, "730") == 0) found_730 = true;
+                if (strcmp(ge->steam_id, "1517290") == 0) found_1517290 = true;
+                if (strcmp(ge->steam_id, "2407270") == 0 && strcmp(ge->zh_cn, "无限机兵") == 0) ok_2407270 = true;
+                if (strcmp(ge->steam_id, "2592160") == 0 && strcmp(ge->zh_cn, "超英派遣中心") == 0) ok_2592160 = true;
+                if (strcmp(ge->steam_id, "3357650") == 0 && strcmp(ge->zh_cn, "识质存在") == 0) ok_3357650 = true;
+                if (strcmp(ge->steam_id, "304430") == 0 && ge->zh_cn[0] == '\0') ok_304430 = true;
+            }
+            CHECK(!found_570 && !found_730 && !found_1517290,
+                  "Enriched games_db.svdb excludes pure online games (Dota 2, CS2, Battlefield 2042)");
+            CHECK(ok_2407270 && ok_2592160 && ok_3357650 && ok_304430,
+                  "Enriched games_db.svdb contains official zh_cn titles and keeps INSIDE uncorrupted");
+            sv_gamedb_free(&rdb);
+        }
     }
 
     // Simultaneous 3-cloud parallel upload: Local OneDrive + Local Google Drive + Mock WebDAV

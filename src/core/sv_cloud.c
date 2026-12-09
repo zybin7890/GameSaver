@@ -6,6 +6,7 @@
 #include "sv_http.h"
 #include "sv_launcher.h"
 #include "sv_log.h"
+#include "sv_names.h"
 #include "cJSON.h"
 
 #include <winsock2.h>
@@ -4523,6 +4524,18 @@ SvStatus sv_run_scheduled_task(SvConfig *cfg, const struct SvGameDb *db, const S
         SvDetectedGame *det = nullptr;
         size_t det_cnt = 0;
         sv_scan_games(use_db, use_li, cfg, use_custom, use_custom_cnt, false, &det, &det_cnt);
+        if (det_cnt > 0) {
+            char (*missing)[32] = (char (*)[32])calloc(det_cnt, 32);
+            if (missing) {
+                size_t mc = sv_names_missing(det, det_cnt, missing, det_cnt);
+                if (mc > 0) {
+                    sv_names_fetch_batch(missing, mc);
+                    det_cnt = sv_names_prune_excluded(det, det_cnt);
+                    sv_names_apply(det, det_cnt);
+                }
+                free(missing);
+            }
+        }
 
         if (det_cnt > 0) {
             SchedBackupPoolCtx bctx = {

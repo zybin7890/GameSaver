@@ -1458,7 +1458,7 @@ static void populate_poster_slot(PosterSlot *ps, const SvGameEntry *e,
     if (!eff_steam_id[0] && sv_strncasecmp(e->id, "steam_", 6) == 0 && e->id[6] >= '0' && e->id[6] <= '9') {
         eff_steam_id = e->id + 6;
     }
-    bool landscape_upgrade = ps->has_poster && !e->is_custom && eff_steam_id[0] &&
+    bool landscape_upgrade = ps->has_poster && !e->is_custom && (eff_steam_id[0] || e->title[0]) &&
                              ps->poster_bmp.w > ps->poster_bmp.h * 1.15f;
     if ((!ps->has_poster || landscape_upgrade) && jobs && job_cnt && (eff_steam_id[0] || e->title[0])) {
         sv_strlcpy(jobs[*job_cnt].game_id, e->id, sizeof(jobs[*job_cnt].game_id));
@@ -1562,26 +1562,51 @@ static const char *backup_group_display_name(const SvBackupGameGroup *g, char *b
             }
         }
     }
+    AcquireSRWLockShared(&g_app.db_lock);
+    for (size_t i = 0; i < g_app.db.count; ++i) {
+        char norm[SV_MAX_ID];
+        normalize_poster_id(g_app.db.entries[i].id, norm, sizeof(norm));
+        if (sv_strcasecmp(norm, target_norm) == 0) {
+            const char *dn = sv_game_display_name(&g_app.db.entries[i]);
+            if (dn && dn[0]) {
+                sv_strlcpy(buf, dn, cap);
+                ReleaseSRWLockShared(&g_app.db_lock);
+                return buf;
+            }
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_app.db_lock);
     sv_names_resolve_id(g->game_id, g->game_title, buf, cap);
     if (!buf[0]) sv_strlcpy(buf, g->game_title[0] ? g->game_title : g->game_id, cap);
     return buf;
 }
 
 typedef struct NamesFetchJob {
-    char ids[64][32];
+    char (*ids)[32];
     size_t count;
+    char (*titles)[SV_MAX_NAME];
+    size_t title_count;
 } NamesFetchJob;
 
 static DWORD WINAPI names_fetch_thread(LPVOID param) {
     NamesFetchJob *job = (NamesFetchJob *)param;
     bool any = false;
-    for (size_t i = 0; i < job->count && g_app.hwnd; ++i) {
-        if (sv_names_fetch(job->ids[i])) {
+    if (job->count > 0 && job->ids && g_app.hwnd) {
+        if (sv_names_fetch_batch(job->ids, job->count) > 0) {
             any = true;
             if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_NAMES_READY, 0, 0);
         }
-        Sleep(120);
     }
+    for (size_t i = 0; i < job->title_count && g_app.hwnd; ++i) {
+        if (sv_names_fetch_title_zh(job->titles[i])) {
+            any = true;
+            if (g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_NAMES_READY, 0, 0);
+        }
+        Sleep(80);
+    }
+    free(job->ids);
+    free(job->titles);
     free(job);
     InterlockedExchange(&g_app.names_fetch_busy, 0);
     if (any && g_app.hwnd) PostMessageW(g_app.hwnd, WM_APP_NAMES_READY, 0, 0);
@@ -1596,8 +1621,18 @@ static void start_async_names_fetch(void) {
         InterlockedExchange(&g_app.names_fetch_busy, 0);
         return;
     }
-    job->count = sv_names_missing(g_app.detected, g_app.detected_count, job->ids, 64);
-    if (job->count == 0) {
+    size_t cap = g_app.detected_count;
+    job->ids = (char (*)[32])calloc(cap, 32);
+    job->titles = (char (*)[SV_MAX_NAME])calloc(cap, SV_MAX_NAME);
+    if (job->ids) {
+        job->count = sv_names_missing(g_app.detected, g_app.detected_count, job->ids, cap);
+    }
+    if (job->titles) {
+        job->title_count = sv_names_missing_titles(g_app.detected, g_app.detected_count, job->titles, cap);
+    }
+    if (job->count == 0 && job->title_count == 0) {
+        free(job->ids);
+        free(job->titles);
         free(job);
         InterlockedExchange(&g_app.names_fetch_busy, 0);
         return;
@@ -1606,14 +1641,22 @@ static void start_async_names_fetch(void) {
     if (ht) {
         CloseHandle(ht);
     } else {
+        free(job->ids);
+        free(job->titles);
         free(job);
         InterlockedExchange(&g_app.names_fetch_busy, 0);
     }
 }
 
 void ui_app_on_names_ready(void) {
+    size_t pruned = sv_names_prune_excluded(g_app.detected, g_app.detected_count);
+    bool removed_any = (pruned != g_app.detected_count);
+    g_app.detected_count = pruned;
     sv_names_apply(g_app.detected, g_app.detected_count);
     rebuild_display_order();
+    if (removed_any) {
+        rebuild_poster_cache();
+    }
     if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
 
