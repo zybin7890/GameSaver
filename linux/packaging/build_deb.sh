@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="${1:-$(cd "$SCRIPT_DIR/.." && pwd)}"
@@ -67,13 +68,13 @@ Source: GameSaver v1.1.1 (Linux x86_64 C23 port)
 
 Files: *
 Copyright: 2026 GameSaver Contributors
-License: GPL-3.0-or-later
+License: AGPL-3.0-or-later
  See /usr/share/doc/gamesaver/LICENSE for full license text.
 EOF
 chmod 0644 "$STAGE/usr/share/doc/gamesaver/copyright"
 
 INSTALLED_KB=$(du -sk "$STAGE" --exclude="$STAGE/DEBIAN" | awk '{print $1}')
-DEPS="libc6 (>= 2.38), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libcairo2, libpango-1.0-0, libssl3t64 | libssl3, zlib1g, curl"
+DEPS="libc6 (>= 2.38), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0, libgdk-pixbuf-2.0-0, libcairo2, libpango-1.0-0, libssl3t64 | libssl3, zlib1g, curl"
 
 cat > "$STAGE/DEBIAN/control" << EOF
 Package: gamesaver

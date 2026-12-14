@@ -8,6 +8,7 @@
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_names.h"
+#include "sv_poster.h"
 #include "cJSON.h"
 
 #include <dirent.h>
@@ -33,21 +34,27 @@ static void setup_test_env(char *root, size_t cap) {
     sv_remove_tree(root);
     sv_ensure_dir(root);
 
-    char home[SV_MAX_PATH], cfg[SV_MAX_PATH], data[SV_MAX_PATH], logs[SV_MAX_PATH], steam[SV_MAX_PATH];
+    char home[SV_MAX_PATH], cfg[SV_MAX_PATH], data[SV_MAX_PATH], cache[SV_MAX_PATH], logs[SV_MAX_PATH], steam[SV_MAX_PATH];
     sv_path_join(home, sizeof(home), root, "home");
     sv_path_join(cfg, sizeof(cfg), root, "config");
     sv_path_join(data, sizeof(data), root, "data");
+    sv_path_join(cache, sizeof(cache), root, "cache");
     sv_path_join(logs, sizeof(logs), root, "logs");
     sv_path_join(steam, sizeof(steam), root, "steam");
     sv_ensure_dir(home);
     sv_ensure_dir(cfg);
     sv_ensure_dir(data);
+    sv_ensure_dir(cache);
     sv_ensure_dir(logs);
     sv_ensure_dir(steam);
 
+    unsetenv("WINEPREFIX");
+    setenv("XDG_CONFIG_HOME", cfg, 1);
+    setenv("XDG_CACHE_HOME", cache, 1);
     setenv("GAMESAVER_HOME", home, 1);
     setenv("GAMESAVER_CONFIG_DIR", cfg, 1);
     setenv("GAMESAVER_DATA_DIR", data, 1);
+    setenv("GAMESAVER_CACHE_DIR", cache, 1);
     setenv("GAMESAVER_LOG_DIR", logs, 1);
     setenv("GAMESAVER_STEAM_ROOT", steam, 1);
     setenv("GAMESAVER_RUNTIME_DIR", root, 1);
@@ -404,6 +411,155 @@ static void test_log_rotation(const char *root) {
     free(tail);
 }
 
+static void test_external_launchers(const char *root) {
+    printf("--- test_external_launchers ---\n");
+    const char *home = getenv("GAMESAVER_HOME");
+    char file[SV_MAX_PATH], body[SV_MAX_PATH * 2];
+    // Heroic GOG + Flatpak Epic/Legendary + Lutris + Bottles + default ~/.wine
+    sv_path_join(file, sizeof(file), home, ".config/heroic/gog_store/installed.json");
+    snprintf(body, sizeof(body), "{\"installed\":[{\"appName\":\"1001\",\"title\":\"Hero Quest\","
+             "\"install_path\":\"%s/Games/Hero Quest\"}]}", home);
+    sv_write_entire_file(file, body, strlen(body));
+    sv_path_join(file, sizeof(file), home, "Games/Hero Quest");
+    sv_ensure_dir(file);
+    sv_path_join(file, sizeof(file), home, ".config/heroic/GamesConfig/1001.json");
+    snprintf(body, sizeof(body), "{\"1001\":{\"winePrefix\":\"%s/hero\"}}", home);
+    sv_write_entire_file(file, body, strlen(body));
+
+    sv_path_join(file, sizeof(file), home,
+                 ".var/app/com.heroicgameslauncher.hgl/config/heroic/legendaryConfig/legendary/installed.json");
+    snprintf(body, sizeof(body), "{\"epic_app\":{\"app_name\":\"epic_app\",\"title\":\"Epic Flatpak\","
+             "\"install_path\":\"%s/Games/EpicFlatpak\"}}", home);
+    sv_write_entire_file(file, body, strlen(body));
+    sv_path_join(file, sizeof(file), home, "Games/EpicFlatpak");
+    sv_ensure_dir(file);
+
+    sv_path_join(file, sizeof(file), home, ".config/lutris/games/test.yml");
+    const char *lutris = "name: Lutris Quest\ngame:\n  prefix: ~/lutris\n  exe: ~/Games/Lutris Quest/game.exe\n";
+    sv_write_entire_file(file, lutris, strlen(lutris));
+    sv_path_join(file, sizeof(file), home, "Games/Lutris Quest");
+    sv_ensure_dir(file);
+    sv_path_join(file, sizeof(file), home, ".local/share/bottles/bottles/Demo/bottle.yml");
+    const char *bottle = "Name: Demo\nExternal_Programs:\n  uuid:\n    name: Bottle Quest\n";
+    sv_write_entire_file(file, bottle, strlen(bottle));
+    const char *prefixes[] = {"hero/pfx", "lutris", ".local/share/bottles/bottles/Demo", ".wine"};
+    const char *platforms[] = {"Heroic", "Lutris", "Bottles", "Wine"};
+    const char *titles[] = {"Hero Quest", "Lutris Quest", "Bottle Quest", "Wine Quest"};
+    const char *tpls[] = {
+        "%APPDATA%/Quest0",
+        "{{p|localappdata}}/Quest1",
+        "{{p|userprofile/documents}}/Quest2",
+        "%APPDATA%/Quest3",
+    };
+    const char *rel_paths[] = {
+        "AppData/Roaming/Quest0/data.sav",
+        "AppData/Local/Quest1/data.sav",
+        "Documents/Quest2/data.sav",
+        "AppData/Roaming/Quest3/data.sav",
+    };
+    char saves[4][SV_MAX_PATH];
+    for (size_t i = 0; i < 4; ++i) {
+        snprintf(body, sizeof(body), "%s/drive_c/users/Player/%s", prefixes[i], rel_paths[i]);
+        sv_path_join(saves[i], sizeof(saves[i]), home, body);
+        sv_write_entire_file(saves[i], "data", 4);
+    }
+
+    SvLauncherInfo li;
+    sv_launcher_init(&li);
+    sv_launcher_detect(&li);
+    CHECK(li.ext_ids.count == 4 && li.wine_prefixes.count == 4, "Heroic (native+Flatpak), Lutris, Bottles, and default Wine");
+    CHECK(sv_launcher_match_external(&li, "", "", "1001", "") >= 0, "Heroic GOG ID lookup");
+    CHECK(sv_launcher_match_external(&li, "Epic Flatpak", "", "", "") >= 0, "Heroic Flatpak Epic lookup");
+
+    // Poster discovery: flat <appid>_library_600x900.jpg, <appid>/library_600x900.jpg,
+    // <appid>/<hash>/library_600x900.jpg, and ~/.cache/GameSaver/posters/<appid>.jpg priority
+    char poster[SV_MAX_PATH] = "", cache_dir[SV_MAX_PATH] = "";
+    sv_poster_cache_dir(cache_dir, sizeof(cache_dir));
+    CHECK(strstr(cache_dir, "/posters") != nullptr && sv_dir_exists(cache_dir), "Poster cache directory exists");
+
+    SvGameEntry pe_flat = {0};
+    sv_strlcpy(pe_flat.id, "steam_555", sizeof(pe_flat.id));
+    sv_strlcpy(pe_flat.steam_id, "555", sizeof(pe_flat.steam_id));
+    sv_path_join(file, sizeof(file), root, "steam/appcache/librarycache/555_library_600x900.jpg");
+    sv_write_entire_file(file, "flat", 4);
+    CHECK(sv_poster_find_local(&pe_flat, &li, nullptr, poster, sizeof(poster)) && strcmp(file, poster) == 0,
+          "Steam flat <appid>_library_600x900.jpg");
+
+    SvGameEntry pe_dir = {0};
+    sv_strlcpy(pe_dir.id, "steam_556", sizeof(pe_dir.id));
+    sv_strlcpy(pe_dir.steam_id, "556", sizeof(pe_dir.steam_id));
+    sv_path_join(file, sizeof(file), root, "steam/appcache/librarycache/556/library_600x900.jpg");
+    sv_write_entire_file(file, "dir", 3);
+    CHECK(sv_poster_find_local(&pe_dir, &li, nullptr, poster, sizeof(poster)) && strcmp(file, poster) == 0,
+          "Steam <appid>/library_600x900.jpg");
+
+    SvGameEntry pe_hash = {0};
+    sv_strlcpy(pe_hash.id, "steam_123", sizeof(pe_hash.id));
+    sv_strlcpy(pe_hash.steam_id, "123", sizeof(pe_hash.steam_id));
+    sv_path_join(file, sizeof(file), root, "steam/appcache/librarycache/123/hash/library_600x900.jpg");
+    sv_write_entire_file(file, "test", 4);
+    CHECK(sv_poster_find_local(&pe_hash, &li, nullptr, poster, sizeof(poster)) && strcmp(file, poster) == 0,
+          "Steam portrait under app hash");
+
+    sv_path_join(file, sizeof(file), cache_dir, "123.jpg");
+    sv_write_entire_file(file, "cache", 5);
+    CHECK(sv_poster_find_local(&pe_hash, &li, nullptr, poster, sizeof(poster)) && strcmp(file, poster) == 0,
+          "XDG poster cache takes priority over librarycache");
+
+    SvGameEntry pe_bad = {0};
+    sv_strlcpy(pe_bad.id, "bad", sizeof(pe_bad.id));
+    sv_strlcpy(pe_bad.steam_id, "../123", sizeof(pe_bad.steam_id));
+    CHECK(!sv_poster_find_local(&pe_bad, &li, nullptr, poster, sizeof(poster)), "Reject non-numeric app IDs");
+
+    SvConfig cfg;
+    sv_config_defaults(&cfg);
+    sv_path_join(cfg.backup_dir, sizeof(cfg.backup_dir), root, "launcher-backups");
+    SvGameEntry entries[4] = {0};
+    for (size_t i = 0; i < 4; ++i) {
+        sv_strlcpy(entries[i].title, titles[i], sizeof(entries[i].title));
+        snprintf(entries[i].id, sizeof(entries[i].id), "quest%zu", i);
+        snprintf(body, sizeof(body), "%s", tpls[i]);
+        sv_strlist_push(&entries[i].win_templates, body);
+    }
+    sv_strlcpy(entries[0].steam_id, "123", sizeof(entries[0].steam_id));
+    SvDetectedGame *games = nullptr;
+    size_t count = 0;
+    sv_scan_games(nullptr, &li, &cfg, entries, 4, false, &games, &count);
+    for (size_t i = 0; i < 4; ++i) {
+        const SvDetectedGame *game = nullptr;
+        for (size_t j = 0; j < count; ++j)
+            if (!strcmp(entries[i].id, games[j].entry.id)) game = &games[j];
+        CHECK(game && !strcmp(game->entry.platform, platforms[i]) && game->path_count == 1, platforms[i]);
+        if (i == 0 && game) {
+            CHECK(game->entry.poster_path[0] != '\0' && sv_file_exists(game->entry.poster_path),
+                  "sv_scan_games resolves poster_path via sv_poster_find_local");
+        }
+        if (game) {
+            char version[64];
+            CHECK(sv_backup_game(&cfg, game, version, sizeof(version), nullptr, 0) == SV_OK,
+                  "Backup external save");
+            unlink(saves[i]);
+        }
+        sv_game_entry_free(&entries[i]);
+    }
+    SvBackupGameGroup *groups = nullptr;
+    size_t n = 0;
+    CHECK(sv_list_backups(&cfg, &groups, &n) && n == 4, "Read external backups");
+    for (size_t i = 0; i < n; ++i)
+        CHECK(sv_restore_game(&cfg, &li, &groups[i].versions[0], true, nullptr, nullptr, 0) == SV_OK,
+              "Restore external save");
+    for (size_t i = 0; i < 4; ++i) CHECK(sv_file_exists(saves[i]), "Restore to original Wine user");
+
+    char ext_zip[SV_MAX_PATH];
+    sv_path_join(ext_zip, sizeof(ext_zip), root, "external_launchers.svb");
+    CHECK(sv_export_archive(&cfg, nullptr, 0, 0, false, false, ext_zip, nullptr, 0) == SV_OK &&
+          sv_file_exists(ext_zip), "Export external launcher backups to .svb");
+
+    sv_backup_groups_free(groups, n);
+    sv_detected_games_free(games, count);
+    sv_launcher_free(&li);
+}
+
 int main(void) {
     char root[SV_MAX_PATH];
     setup_test_env(root, sizeof(root));
@@ -412,6 +568,7 @@ int main(void) {
     test_svdb_and_names();
     test_steam_proton_and_linux_resolution(root);
     test_backup_dedup_pin_prune_restore_export_cloud(root);
+    test_external_launchers(root);
     test_log_rotation(root);
 
     sv_remove_tree(root);

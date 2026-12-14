@@ -252,6 +252,26 @@ void sv_get_data_dir(char *out, size_t cap) {
     sv_ensure_dir(out);
 }
 
+void sv_get_cache_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const char *env = getenv("GAMESAVER_CACHE_DIR");
+    if (env && env[0]) {
+        sv_strlcpy(out, env, cap);
+        sv_path_normalize(out);
+        sv_ensure_dir(out);
+        return;
+    }
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0]) {
+        sv_path_join(out, cap, xdg, "GameSaver");
+    } else {
+        char home[SV_MAX_PATH];
+        sv_get_home_dir(home, sizeof(home));
+        sv_path_join(out, cap, home, ".cache/GameSaver");
+    }
+    sv_ensure_dir(out);
+}
+
 void sv_get_appdata_dir(char *out, size_t cap) {
     sv_get_config_dir(out, cap);
 }

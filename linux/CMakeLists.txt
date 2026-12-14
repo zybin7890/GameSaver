@@ -60,6 +60,7 @@ add_library(sv_core STATIC
     src/core/sv_names.c
     src/core/sv_config.c
     src/core/sv_launcher.c
+    src/core/sv_poster.c
     src/core/sv_gamedb.c
     src/core/sv_backup.c
     src/core/sv_cloud.c
@@ -113,3 +114,8 @@ target_include_directories(gamesaver_tests PRIVATE src/core "${SV_THIRD_PARTY_DI
 target_compile_options(gamesaver_tests PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(gamesaver_tests PRIVATE sv_core)
 add_test(NAME gamesaver_tests COMMAND gamesaver_tests)
+
+add_test(NAME gamesaver_headless COMMAND gamesaver --self-test)
+set_tests_properties(gamesaver_headless PROPERTIES
+    ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}/test-home;GAMESAVER_HOME=${CMAKE_CURRENT_BINARY_DIR}/test-home;GAMESAVER_APPDATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-home/data;GAMESAVER_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-home/cache;GAMESAVER_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-home/logs;XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/test-home/config;XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/test-home/cache;WINEPREFIX=;GAMESAVER_STEAM_ROOT=;DISPLAY=;WAYLAND_DISPLAY=;GDK_BACKEND=x11;G_DEBUG=fatal-criticals"
+    PASS_REGULAR_EXPRESSION "PASS .*gui=headless-core")

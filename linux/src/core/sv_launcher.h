@@ -17,3 +17,15 @@ void sv_discover_game_exes(const char *install_dir, SvStrList *out_exes);
 const char *sv_launcher_detect_platform(const SvLauncherInfo *info, const char *install_path,
                                         const SvResolvedPath *paths, size_t path_count,
                                         const char *fallback_platform);
+
+
+// Wine/Proton prefix helpers (Heroic / Lutris / Bottles / ~/.wine).
+// Returns the in-prefix Windows user dir name (steamuser, $USER, ...); falls back to "steamuser".
+bool sv_wine_prefix_user(const char *pfx, char *out, size_t cap);
+
+// Returns index into info->ext_* of the launcher game matching install path / GOG id / title /
+// install folder, or -1.
+int sv_launcher_match_external(const SvLauncherInfo *info, const char *title, const char *install_folder,
+                               const char *gog_id, const char *install_path);
+
+void sv_wine_prefix_key(const char *prefix, char out[65]);

@@ -2,6 +2,7 @@
 #include "sv_config.h"
 #include "sv_launcher.h"
 #include "sv_names.h"
+#include "sv_poster.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -316,6 +317,12 @@ static void normalize_template_tokens(const char *src, char *out, size_t cap) {
     sv_path_normalize(out);
 }
 
+static void pfx_user_path(char *buf, size_t cap, const char *pfx, const char *user, const char *sub) {
+    char rel[SV_MAX_PATH];
+    snprintf(rel, sizeof(rel), "drive_c/users/%s%s%s", user, sub[0] ? "/" : "", sub);
+    sv_path_join(buf, cap, pfx, rel);
+}
+
 static const char *lookup_placeholder(const char *ph_lower, const char *install_path,
                                       const char *compat_pfx, bool use_proton,
                                       const SvLauncherInfo *launcher, char *buf, size_t cap) {
@@ -338,7 +345,7 @@ static const char *lookup_placeholder(const char *ph_lower, const char *install_
     }
     if (strcmp(ph_lower, "{{p|username}}") == 0) {
         if (use_proton) {
-            sv_strlcpy(buf, "steamuser", cap);
+            sv_wine_prefix_user(compat_pfx, buf, cap);
             return buf;
         }
         const char *u = getenv("USER");
@@ -351,24 +358,26 @@ static const char *lookup_placeholder(const char *ph_lower, const char *install_
     }
 
     if (use_proton && compat_pfx && compat_pfx[0]) {
+        char wuser[128];
+        sv_wine_prefix_user(compat_pfx, wuser, sizeof(wuser));
         if (strcmp(ph_lower, "{{p|userprofile}}") == 0) {
-            sv_path_join(buf, cap, compat_pfx, "drive_c/users/steamuser");
+            pfx_user_path(buf, cap, compat_pfx, wuser, "");
             return buf;
         }
         if (strcmp(ph_lower, "{{p|userprofile/documents}}") == 0) {
-            sv_path_join(buf, cap, compat_pfx, "drive_c/users/steamuser/Documents");
+            pfx_user_path(buf, cap, compat_pfx, wuser, "Documents");
             return buf;
         }
         if (strcmp(ph_lower, "{{p|userprofile/appdata/locallow}}") == 0) {
-            sv_path_join(buf, cap, compat_pfx, "drive_c/users/steamuser/AppData/LocalLow");
+            pfx_user_path(buf, cap, compat_pfx, wuser, "AppData/LocalLow");
             return buf;
         }
         if (strcmp(ph_lower, "{{p|appdata}}") == 0) {
-            sv_path_join(buf, cap, compat_pfx, "drive_c/users/steamuser/AppData/Roaming");
+            pfx_user_path(buf, cap, compat_pfx, wuser, "AppData/Roaming");
             return buf;
         }
         if (strcmp(ph_lower, "{{p|localappdata}}") == 0) {
-            sv_path_join(buf, cap, compat_pfx, "drive_c/users/steamuser/AppData/Local");
+            pfx_user_path(buf, cap, compat_pfx, wuser, "AppData/Local");
             return buf;
         }
         if (strcmp(ph_lower, "{{p|programdata}}") == 0) {
@@ -611,6 +620,11 @@ void sv_resolve_template_paths_ex(const char *templated_path, bool is_registry,
                 if (sz == 0 && files == 0) continue;
                 sv_strlcpy(arr[valid].template_str, templated_path, sizeof(arr[valid].template_str));
                 bool up = (i < 256) ? proton_flags[i] : false;
+                if (!up) {
+                    sv_strlcpy(arr[valid].prefix_key, "native", sizeof(arr[valid].prefix_key));
+                } else if (launcher && sv_strlist_contains_ci(&launcher->wine_prefixes, compat_pfx)) {
+                    sv_wine_prefix_key(compat_pfx, arr[valid].prefix_key);
+                }
                 build_final_template(resolved_list.items[i], install_path, compat_pfx, up, launcher,
                                      arr[valid].final_template, sizeof(arr[valid].final_template));
                 sv_strlcpy(arr[valid].resolved, resolved_list.items[i], sizeof(arr[valid].resolved));
@@ -769,10 +783,41 @@ static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo
         }
     }
 
+    // Wine/Proton prefix candidates: Steam compatdata, then Heroic/Lutris/Bottles match,
+    // then (when nothing matched) every known prefix incl. default ~/.wine.
+    const char *matched[2];
+    const char *const *pfx_list = matched;
+    size_t pfx_n = 0;
     char compat_pfx[SV_MAX_PATH] = "";
     if (launcher && out->entry.steam_id[0]) {
         sv_launcher_find_compat_pfx(launcher, out->entry.steam_id, compat_pfx, sizeof(compat_pfx));
-        if (compat_pfx[0] && !out->entry.is_installed) out->entry.is_installed = true;
+        if (compat_pfx[0]) {
+            if (!out->entry.is_installed) out->entry.is_installed = true;
+            matched[pfx_n++] = compat_pfx;
+        }
+    }
+    if (launcher && launcher->ext_ids.count > 0) {
+        int xi = sv_launcher_match_external(launcher, out->entry.title, out->entry.install_folder,
+                                            out->entry.gog_id, out->entry.install_path);
+        if (xi < 0 && out->entry.zh_cn[0]) {
+            xi = sv_launcher_match_external(launcher, out->entry.zh_cn, nullptr, nullptr, nullptr);
+        }
+        if (xi >= 0) {
+            const char *xdir = launcher->ext_dirs.items[xi];
+            const char *xpfx = launcher->ext_prefixes.items[xi];
+            if (!out->entry.install_path[0] && xdir[0] && sv_dir_exists(xdir)) {
+                sv_strlcpy(out->entry.install_path, xdir, sizeof(out->entry.install_path));
+                out->entry.is_installed = true;
+                if (!out->entry.install_folder[0]) {
+                    sv_strlcpy(out->entry.install_folder, sv_path_basename(xdir), sizeof(out->entry.install_folder));
+                }
+            }
+            if (xpfx[0] && strcmp(xpfx, compat_pfx)) matched[pfx_n++] = xpfx;
+        }
+    }
+    if (pfx_n == 0 && launcher) {
+        pfx_n = launcher->wine_prefixes.count;
+        pfx_list = (const char *const *)launcher->wine_prefixes.items;
     }
 
     if (out->entry.is_installed && out->entry.exe_names.count == 0) {
@@ -785,18 +830,22 @@ static bool clone_entry_and_resolve(const SvGameEntry *src, const SvLauncherInfo
     SvResolvedPath *all = nullptr;
     size_t all_cnt = 0;
     for (size_t i = 0; i < out->entry.win_templates.count; ++i) {
-        SvResolvedPath *sub = nullptr;
-        size_t sub_cnt = 0;
-        sv_resolve_template_paths_ex(out->entry.win_templates.items[i], false, out->entry.install_path,
-                                     compat_pfx, launcher, cfg->backup_all_accounts, &sub, &sub_cnt);
-        if (sub_cnt > 0) {
-            SvResolvedPath *next = (SvResolvedPath *)realloc(all, (all_cnt + sub_cnt) * sizeof(SvResolvedPath));
-            if (next) {
-                all = next;
-                memcpy(all + all_cnt, sub, sub_cnt * sizeof(SvResolvedPath));
-                all_cnt += sub_cnt;
+        size_t rounds = pfx_n ? pfx_n : 1;
+        for (size_t pi = 0; pi < rounds; ++pi) {
+            SvResolvedPath *sub = nullptr;
+            size_t sub_cnt = 0;
+            sv_resolve_template_paths_ex(out->entry.win_templates.items[i], false, out->entry.install_path,
+                                         pfx_n ? pfx_list[pi] : "", launcher, cfg->backup_all_accounts,
+                                         &sub, &sub_cnt);
+            if (sub_cnt > 0) {
+                SvResolvedPath *next = (SvResolvedPath *)realloc(all, (all_cnt + sub_cnt) * sizeof(SvResolvedPath));
+                if (next) {
+                    all = next;
+                    memcpy(all + all_cnt, sub, sub_cnt * sizeof(SvResolvedPath));
+                    all_cnt += sub_cnt;
+                }
+                free(sub);
             }
-            free(sub);
         }
     }
 
@@ -1107,6 +1156,12 @@ void sv_scan_games(const SvGameDb *db, const SvLauncherInfo *launcher, const SvC
 
     cnt = sv_names_prune_excluded(res, cnt);
     sv_names_apply(res, cnt);
+    for (size_t i = 0; i < cnt; ++i) {
+        SvGameEntry *e = &res[i].entry;
+        if (!sv_file_exists(e->poster_path)) {
+            sv_poster_find_local(e, launcher, cfg, e->poster_path, sizeof(e->poster_path));
+        }
+    }
     *out_games = res;
     *out_count = cnt;
 }

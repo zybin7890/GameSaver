@@ -6,6 +6,6 @@ Comment=Automatic game save backup, restore, and cloud sync for Steam, Proton, a
 Exec=/usr/bin/gamesaver
 Icon=gamesaver
 Terminal=false
-Categories=Utility;Game;
+Categories=Utility;
 StartupNotify=true
 Keywords=save;backup;steam;proton;cloud;

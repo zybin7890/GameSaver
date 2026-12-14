@@ -8,6 +8,9 @@
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_names.h"
+#include "sv_poster.h"
+
+#include <ctype.h>
 
 #include <gtk/gtk.h>
 #include <fcntl.h>
@@ -97,6 +100,11 @@ static const char *DARK_MICA_CSS =
     ".sv-page-title { font-size: 20px; font-weight: 700; color: #F8FAFC; }\n"
     ".sv-muted { color: #94A3B8; font-size: 12px; }\n"
     ".sv-pill { background-color: #1E293B; color: #93C5FD; border-radius: 6px; padding: 2px 8px; font-size: 11px; }\n"
+    ".sv-poster-frame { background-color: #0F172A; border: 1px solid #26344D; border-radius: 8px; padding: 2px; }\n"
+    ".sv-poster-fallback { background-image: linear-gradient(155deg, #1E293B, #0F172A); border: 1px solid #334155; border-radius: 8px; }\n"
+    ".sv-poster-monogram { font-size: 22px; font-weight: 700; color: #93C5FD; }\n"
+    ".sv-poster-monogram-sm { font-size: 13px; font-weight: 700; color: #93C5FD; }\n"
+    ".sv-poster-plat { font-size: 9px; font-weight: 700; color: #64748B; letter-spacing: 1px; }\n"
     ".sv-primary-btn { background-color: #2563EB; color: #FFFFFF; border-radius: 7px; padding: 6px 14px; border: none; font-weight: 600; }\n"
     ".sv-primary-btn:hover { background-color: #3B82F6; }\n"
     ".sv-sec-btn { background-color: #1E2638; color: #E2E8F0; border: 1px solid #334155; border-radius: 7px; padding: 5px 12px; }\n"
@@ -224,10 +232,83 @@ static int cmp_idx_for_ui(const void *a, const void *b) {
     return sv_compare_detected_games(&g_sort_arr[ia], &g_sort_arr[ib], (SvSortMode)g_sort_cmp_ctx);
 }
 
+static void make_title_monogram(const char *title, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t w = 0;
+    bool prev_sep = true;
+    for (const char *p = title ? title : ""; *p && w + 1 < cap && w < 2; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c)) {
+            if (prev_sep) out[w++] = (char)toupper(c);
+            prev_sep = false;
+        } else {
+            prev_sep = true;
+        }
+    }
+    if (w == 0) out[w++] = 'G';
+    out[w] = '\0';
+}
+
+static GtkWidget *make_poster_widget(const UiApp *app, const SvDetectedGame *g, bool list_row) {
+    int width = list_row ? 36 : 92;
+    int height = list_row ? 54 : 138;
+    char resolved[SV_MAX_PATH] = "";
+    if (g->entry.poster_path[0]) {
+        sv_strlcpy(resolved, g->entry.poster_path, sizeof(resolved));
+    } else {
+        sv_poster_find_local(&g->entry, &app->launcher, &app->cfg, resolved, sizeof(resolved));
+    }
+
+    if (resolved[0]) {
+        GdkPixbuf *poster = gdk_pixbuf_new_from_file_at_scale(resolved, width, height, TRUE, nullptr);
+        if (poster) {
+            GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+            gtk_style_context_add_class(gtk_widget_get_style_context(frame), "sv-poster-frame");
+            gtk_widget_set_size_request(frame, width, height);
+            gtk_widget_set_valign(frame, GTK_ALIGN_CENTER);
+            GtkWidget *img = gtk_image_new_from_pixbuf(poster);
+            gtk_box_pack_start(GTK_BOX(frame), img, TRUE, TRUE, 0);
+            g_object_unref(poster);
+            return frame;
+        }
+    }
+
+    // Graceful fallback badge when no local poster is cached or image cannot be decoded
+    GtkWidget *badge = gtk_box_new(GTK_ORIENTATION_VERTICAL, list_row ? 0 : 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(badge), "sv-poster-fallback");
+    gtk_widget_set_size_request(badge, width, height);
+    gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
+
+    char mono[4] = "G";
+    make_title_monogram(sv_game_display_name(&g->entry), mono, sizeof(mono));
+    GtkWidget *m_lbl = gtk_label_new(mono);
+    gtk_style_context_add_class(gtk_widget_get_style_context(m_lbl),
+                                list_row ? "sv-poster-monogram-sm" : "sv-poster-monogram");
+    gtk_widget_set_valign(m_lbl, GTK_ALIGN_END);
+    gtk_box_pack_start(GTK_BOX(badge), m_lbl, TRUE, TRUE, 0);
+
+    if (!list_row) {
+        char plat_up[32] = "GAME";
+        sv_strlcpy(plat_up, g->entry.platform[0] ? g->entry.platform : "GAME", sizeof(plat_up));
+        for (char *p = plat_up; *p; ++p) *p = (char)toupper((unsigned char)*p);
+        GtkWidget *p_lbl = gtk_label_new(plat_up);
+        gtk_style_context_add_class(gtk_widget_get_style_context(p_lbl), "sv-poster-plat");
+        gtk_label_set_ellipsize(GTK_LABEL(p_lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_valign(p_lbl, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(badge), p_lbl, TRUE, TRUE, 0);
+    } else {
+        gtk_widget_set_valign(m_lbl, GTK_ALIGN_CENTER);
+    }
+    return badge;
+}
+
 static GtkWidget *make_game_card(UiApp *app, const SvDetectedGame *g, bool list_row) {
-    GtkWidget *card = gtk_box_new(list_row ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, list_row ? 10 : 12);
     gtk_style_context_add_class(gtk_widget_get_style_context(card), "sv-card");
-    if (!list_row) gtk_widget_set_size_request(card, 270, 140);
+    if (!list_row) gtk_widget_set_size_request(card, 340, 152);
+
+    GtkWidget *poster_w = make_poster_widget(app, g, list_row);
+    gtk_box_pack_start(GTK_BOX(card), poster_w, FALSE, FALSE, 0);
 
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *title = gtk_label_new(sv_game_display_name(&g->entry));
@@ -271,16 +352,15 @@ static GtkWidget *make_game_card(UiApp *app, const SvDetectedGame *g, bool list_
     gtk_box_pack_start(GTK_BOX(btns), b_exp, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(btns), b_rst, FALSE, FALSE, 0);
 
+    GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, list_row ? 4 : 6);
+    gtk_box_pack_start(GTK_BOX(col), header, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(col), sub, FALSE, FALSE, 0);
     if (list_row) {
-        GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-        gtk_box_pack_start(GTK_BOX(col), header, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(col), sub, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(card), col, TRUE, TRUE, 0);
         gtk_box_pack_end(GTK_BOX(card), btns, FALSE, FALSE, 0);
     } else {
-        gtk_box_pack_start(GTK_BOX(card), header, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(card), sub, FALSE, FALSE, 0);
-        gtk_box_pack_end(GTK_BOX(card), btns, FALSE, FALSE, 0);
+        gtk_box_pack_end(GTK_BOX(col), btns, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(card), col, TRUE, TRUE, 0);
     }
     return card;
 }
@@ -348,6 +428,58 @@ static void on_lib_toggle_view(GtkButton *btn, gpointer user_data) {
 static void on_lib_rescan(GtkButton *btn, gpointer user_data) {
     (void)btn;
     rescan_games((UiApp *)user_data);
+}
+
+static UiApp *g_active_ui = nullptr;
+
+typedef struct PosterIdleUpdate {
+    char steam_id[32];
+    char poster_path[SV_MAX_PATH];
+} PosterIdleUpdate;
+
+static gboolean poster_idle_apply(gpointer data) {
+    PosterIdleUpdate *u = (PosterIdleUpdate *)data;
+    UiApp *app = g_active_ui;
+    if (app) {
+        bool updated = false;
+        for (size_t i = 0; i < app->game_count; ++i) {
+            if (strcmp(app->games[i].entry.steam_id, u->steam_id) == 0) {
+                sv_strlcpy(app->games[i].entry.poster_path, u->poster_path,
+                           sizeof(app->games[i].entry.poster_path));
+                updated = true;
+            }
+        }
+        if (updated) populate_library(app);
+    }
+    free(u);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_poster_fetched_cb(void *ctx, const char *steam_id, const char *poster_path, bool ok) {
+    (void)ctx;
+    if (!ok || !steam_id || !poster_path || !poster_path[0]) return;
+    PosterIdleUpdate *u = (PosterIdleUpdate *)calloc(1, sizeof(PosterIdleUpdate));
+    if (!u) return;
+    sv_strlcpy(u->steam_id, steam_id, sizeof(u->steam_id));
+    sv_strlcpy(u->poster_path, poster_path, sizeof(u->poster_path));
+    g_idle_add(poster_idle_apply, u);
+}
+
+static void on_lib_fetch_posters(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    UiApp *app = (UiApp *)user_data;
+    int queued = 0;
+    for (size_t i = 0; i < app->game_count; ++i) {
+        const SvGameEntry *e = &app->games[i].entry;
+        if (!e->poster_path[0] && e->steam_id[0]) {
+            if (sv_poster_fetch_steam_async(e->steam_id, on_poster_fetched_cb, nullptr)) {
+                ++queued;
+            }
+        }
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), queued > 0 ? "Fetching %d missing Steam posters..." : "All Steam posters cached.", queued);
+    set_status(app, msg);
 }
 
 static void on_lib_backup_all(GtkButton *btn, gpointer user_data) {
@@ -805,6 +937,10 @@ static GtkWidget *build_library_page(UiApp *app) {
     gtk_style_context_add_class(gtk_widget_get_style_context(b_rescan), "sv-sec-btn");
     g_signal_connect(b_rescan, "clicked", G_CALLBACK(on_lib_rescan), app);
 
+    GtkWidget *b_posters = gtk_button_new_with_label("Posters");
+    gtk_style_context_add_class(gtk_widget_get_style_context(b_posters), "sv-sec-btn");
+    g_signal_connect(b_posters, "clicked", G_CALLBACK(on_lib_fetch_posters), app);
+
     GtkWidget *b_open = gtk_button_new_with_label(sv_tr(STR_LIB_OPEN_BACKUP_DIR));
     gtk_style_context_add_class(gtk_widget_get_style_context(b_open), "sv-sec-btn");
     g_signal_connect(b_open, "clicked", G_CALLBACK(on_open_backup_dir), app);
@@ -815,6 +951,7 @@ static GtkWidget *build_library_page(UiApp *app) {
 
     gtk_box_pack_end(GTK_BOX(top), b_all, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), b_open, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top), b_posters, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(top), b_rescan, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), top, FALSE, FALSE, 0);
 
@@ -835,7 +972,9 @@ static GtkWidget *build_library_page(UiApp *app) {
     app->lib_plat = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->lib_plat), sv_tr(STR_LIB_ALL_PLATFORMS));
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->lib_plat), "Steam");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->lib_plat), "Linux");
+    const char *platforms[] = {"Heroic", "Lutris", "Bottles", "Wine", "Linux"};
+    for (size_t i = 0; i < G_N_ELEMENTS(platforms); ++i)
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->lib_plat), platforms[i]);
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app->lib_plat), "Custom");
     gtk_combo_box_set_active(GTK_COMBO_BOX(app->lib_plat), 0);
     g_signal_connect(app->lib_plat, "changed", G_CALLBACK(on_lib_filter_changed), app);
@@ -1320,6 +1459,7 @@ int sv_ui_run(int argc, char **argv) {
 
     UiApp app;
     init_app_data(&app);
+    g_active_ui = &app;
     app.ipc_srv_fd = setup_ui_socket(sock_path);
 
     build_main_window(&app);
@@ -1335,6 +1475,7 @@ int sv_ui_run(int argc, char **argv) {
 
     gtk_main();
 
+    g_active_ui = nullptr;
     if (app.ipc_srv_fd >= 0) {
         close(app.ipc_srv_fd);
         unlink(sock_path);
@@ -1353,7 +1494,8 @@ int sv_ui_self_test(int argc, char **argv) {
                   &app.games, &app.game_count);
 
     bool gui_realized = false;
-    if (gtk_init_check(&argc, &argv)) {
+    bool has_display = gtk_init_check(&argc, &argv);
+    if (has_display) {
         build_main_window(&app);
         populate_library(&app);
         reload_backups(&app);
@@ -1367,6 +1509,12 @@ int sv_ui_self_test(int argc, char **argv) {
         while (gtk_events_pending()) gtk_main_iteration();
     }
 
+    if (!app.db.count || (has_display && !gui_realized)) {
+        fprintf(stderr, "gamesaver --self-test FAIL (db_entries=%zu, gui_realized=%d)\n",
+                app.db.count, gui_realized);
+        free_app_data(&app);
+        return 1;
+    }
     printf("gamesaver --self-test PASS (version=%s, db_entries=%zu, detected=%zu, gui=%s)\n",
            SV_APP_VERSION, app.db.count, app.game_count, gui_realized ? "gtk3-realized" : "headless-core");
     free_app_data(&app);

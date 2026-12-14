@@ -6,6 +6,7 @@
 #include "sv_i18n.h"
 #include "sv_launcher.h"
 #include "sv_names.h"
+#include "sv_poster.h"
 #include "cJSON.h"
 
 #include <stdio.h>
@@ -26,7 +27,8 @@ void sv_cli_print_help(void) {
            "  restore <game_id> <ver> [--force]  Restore a backup version\n"
            "  verify <game_id> [ver]          Verify backup integrity checksum\n"
            "  export <out.zip> [game_id...]   Export backups to .zip/.svb archive\n"
-           "  import <in.zip> [--config]      Import backups from .zip/.svb archive\n",
+           "  import <in.zip> [--config]      Import backups from .zip/.svb archive\n"
+           "  posters [--fetch]               Inspect or fetch Steam cover posters\n",
            SV_APP_VERSION);
 }
 
@@ -34,7 +36,7 @@ bool sv_cli_is_subcommand(const char *arg) {
     if (!arg || !arg[0]) return false;
     static const char *const cmds[] = {
         "--version", "-v", "--help", "-h", "scan", "backup", "list",
-        "restore", "verify", "export", "import", nullptr
+        "restore", "verify", "export", "import", "posters", nullptr
     };
     for (size_t i = 0; cmds[i]; ++i) {
         if (strcmp(arg, cmds[i]) == 0) return true;
@@ -300,6 +302,38 @@ static int cmd_import(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_posters(int argc, char **argv) {
+    bool fetch = (argc >= 3 && strcmp(argv[2], "--fetch") == 0);
+    SvConfig cfg;
+    SvLauncherInfo li;
+    SvGameDb db;
+    SvGameEntry *custom = nullptr;
+    size_t custom_cnt = 0;
+    SvDetectedGame *games = nullptr;
+    size_t cnt = 0;
+    load_world(&cfg, &li, &db, &custom, &custom_cnt, &games, &cnt);
+
+    int found = 0, fetched = 0;
+    for (size_t i = 0; i < cnt; ++i) {
+        SvGameEntry *e = &games[i].entry;
+        if (e->poster_path[0]) {
+            ++found;
+            printf("%-18s %s\n", e->id, e->poster_path);
+        } else if (fetch && e->steam_id[0]) {
+            char cached[SV_MAX_PATH] = "";
+            if (sv_poster_fetch_steam(e->steam_id, cached, sizeof(cached))) {
+                ++found;
+                ++fetched;
+                printf("%-18s %s (fetched)\n", e->id, cached);
+            }
+        }
+    }
+    printf("Posters: %zu games, %d resolved%s\n", cnt, found, fetch ? " (online fetch attempted)" : "");
+    free_world(&li, &db, custom, custom_cnt, games, cnt);
+    (void)fetched;
+    return 0;
+}
+
 int sv_cli_run(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *cmd = argv[1];
@@ -318,5 +352,6 @@ int sv_cli_run(int argc, char **argv) {
     if (strcmp(cmd, "verify") == 0) return cmd_verify(argc, argv);
     if (strcmp(cmd, "export") == 0) return cmd_export(argc, argv);
     if (strcmp(cmd, "import") == 0) return cmd_import(argc, argv);
+    if (strcmp(cmd, "posters") == 0) return cmd_posters(argc, argv);
     return 1;
 }

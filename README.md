@@ -51,3 +51,15 @@ cmake --build build
 - `src/ui/`：`GameSaver.exe` WinUI 3 Mica Direct2D/DirectComposition 桌面端。
 - `tests/`：单元与端到端集成测试（包含本地 Mock WebDAV 同步/滚动清理测试与真实进程退出自动备份端到端测试）。
 - `data/games_db.svdb`：预编译 PCGamingWiki 18,363 款游戏存档数据库索引。
+- `linux/`：Linux 64 位原生移植版（纯粹 C23 `-std=c23 -m64` + GTK3，支持 Steam/Proton/Flatpak、Heroic、Lutris、Bottles 与 Wine 前缀存档发现、本地/XDG 海报封面展示、`.zip`/`.svb` 导出导入、云端原子同步、`/proc` 守护进程与 Debian `.deb` 打包，详见 [linux/README.md](linux/README.md)）。
+
+## Linux 移植版构建与打包 (`linux/`)
+
+```bash
+cd linux
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
+./build/gamesaver --self-test
+bash packaging/build_deb.sh "$(pwd)" "$(pwd)/build" "$(pwd)/gamesaver_1.1.1-1_amd64.deb"
+```

@@ -1,6 +1,7 @@
 # Build outputs & binaries
 build/
 out/
+*.deb
 *.exe
 *.dll
 *.a

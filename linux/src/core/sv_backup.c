@@ -359,6 +359,8 @@ static bool write_backup_info_json(const char *dir, const SvBackupVersion *ver) 
         cJSON *p = cJSON_CreateObject();
         cJSON_AddStringToObject(p, "folder_name", ver->paths[i].folder_name);
         cJSON_AddStringToObject(p, "template", ver->paths[i].template_str);
+        if (ver->paths[i].prefix_key[0])
+            cJSON_AddStringToObject(p, "prefix_key", ver->paths[i].prefix_key);
         cJSON_AddStringToObject(p, "install_folder", ver->paths[i].install_folder);
         const char *tstr = ver->paths[i].type == SV_PATH_REG ? "reg" :
                            (ver->paths[i].type == SV_PATH_DIR ? "folder" : "file");
@@ -421,6 +423,8 @@ static bool read_backup_info_json(const char *info_path, const char *game_id_fal
                     SvBackupPathMeta *m = &out->paths[idx];
                     const cJSON *fn = cJSON_GetObjectItemCaseSensitive(el, "folder_name");
                     const cJSON *tp = cJSON_GetObjectItemCaseSensitive(el, "template");
+                    const cJSON *key = cJSON_GetObjectItemCaseSensitive(el, "prefix_key");
+                    if (cJSON_IsString(key)) sv_strlcpy(m->prefix_key, key->valuestring, sizeof(m->prefix_key));
                     const cJSON *inf = cJSON_GetObjectItemCaseSensitive(el, "install_folder");
                     const cJSON *ty = cJSON_GetObjectItemCaseSensitive(el, "type");
                     if (cJSON_IsString(fn) && fn->valuestring) sv_strlcpy(m->folder_name, fn->valuestring, sizeof(m->folder_name));
@@ -655,6 +659,7 @@ SvStatus sv_backup_game_ex2(const SvConfig *cfg, const SvDetectedGame *game,
                        sizeof(meta.paths[saved_paths].template_str));
             sv_strlcpy(meta.paths[saved_paths].install_folder, game->entry.install_folder,
                        sizeof(meta.paths[saved_paths].install_folder));
+            sv_strlcpy(meta.paths[saved_paths].prefix_key, rp->prefix_key, sizeof(meta.paths[saved_paths].prefix_key));
             meta.paths[saved_paths].type = rp->type;
         }
         ++saved_paths;
@@ -843,25 +848,53 @@ bool sv_verify_backup_version(SvBackupVersion *ver, char *err_buf, size_t err_ca
     return true;
 }
 
-static void resolve_compat_for_game_id(const SvLauncherInfo *launcher, const char *game_id, char *out_pfx, size_t cap) {
+static void resolve_compat_for_version(const SvLauncherInfo *launcher, const SvBackupVersion *ver,
+                                       char *out_pfx, size_t cap) {
     out_pfx[0] = '\0';
-    if (!launcher || !game_id) return;
+    if (!launcher || !ver) return;
+    const char *game_id = ver->game_id;
     if (strncmp(game_id, "steam_", 6) == 0 || strncmp(game_id, "steam:", 6) == 0) {
-        sv_launcher_find_compat_pfx(launcher, game_id + 6, out_pfx, cap);
+        if (sv_launcher_find_compat_pfx(launcher, game_id + 6, out_pfx, cap)) return;
     }
+    // Heroic / Lutris / Bottles: match by title or install folder recorded in the backup.
+    const char *folder = (ver->path_count > 0 && ver->paths) ? ver->paths[0].install_folder : nullptr;
+    int xi = sv_launcher_match_external(launcher, ver->game_title, folder, nullptr, nullptr);
+    if (xi >= 0 && launcher->ext_prefixes.items[xi][0]) {
+        sv_strlcpy(out_pfx, launcher->ext_prefixes.items[xi], cap);
+    }
+}
+
+// Never redirect a missing Wine prefix to the user's native save folder.
+static bool resolve_backup_target(const SvBackupPathMeta *m, const SvLauncherInfo *launcher,
+                                  const char *fallback, char *target, size_t cap) {
+    const char *prefix = fallback;
+    if (!strcmp(m->prefix_key, "native")) {
+        prefix = nullptr;
+    } else if (m->prefix_key[0]) {
+        prefix = nullptr;
+        for (size_t i = 0; launcher && i < launcher->wine_prefixes.count; ++i) {
+            char key[65] = "";
+            sv_wine_prefix_key(launcher->wine_prefixes.items[i], key);
+            if (!strcmp(key, m->prefix_key)) {
+                prefix = launcher->wine_prefixes.items[i];
+                break;
+            }
+        }
+        if (!prefix) return false;
+    }
+    return sv_resolve_restore_path_ex(m->template_str, m->install_folder, prefix, launcher, target, cap);
 }
 
 bool sv_restore_check_conflict(const SvConfig *cfg, const SvLauncherInfo *launcher, const SvBackupVersion *ver) {
     (void)cfg;
     if (!ver || ver->created_ms == 0) return false;
     char compat_pfx[SV_MAX_PATH] = "";
-    resolve_compat_for_game_id(launcher, ver->game_id, compat_pfx, sizeof(compat_pfx));
+    resolve_compat_for_version(launcher, ver, compat_pfx, sizeof(compat_pfx));
 
     for (size_t i = 0; i < ver->path_count; ++i) {
         if (ver->paths[i].type == SV_PATH_REG) continue;
         char target[SV_MAX_PATH] = "";
-        if (!sv_resolve_restore_path_ex(ver->paths[i].template_str, ver->paths[i].install_folder,
-                                        compat_pfx, launcher, target, sizeof(target))) continue;
+        if (!resolve_backup_target(&ver->paths[i], launcher, compat_pfx, target, sizeof(target))) continue;
         if (!sv_path_exists(target)) continue;
         uint64_t mt = 0;
         sv_walk_stats(target, true, nullptr, &mt, nullptr);
@@ -894,7 +927,7 @@ SvStatus sv_restore_game(const SvConfig *cfg, const SvLauncherInfo *launcher,
     }
 
     char compat_pfx[SV_MAX_PATH] = "";
-    resolve_compat_for_game_id(launcher, ver->game_id, compat_pfx, sizeof(compat_pfx));
+    resolve_compat_for_version(launcher, ver, compat_pfx, sizeof(compat_pfx));
 
     bool any_restored = false;
     for (size_t i = 0; i < ver->path_count; ++i) {
@@ -905,7 +938,7 @@ SvStatus sv_restore_game(const SvConfig *cfg, const SvLauncherInfo *launcher,
         sv_path_join(src_sub, sizeof(src_sub), ver->full_path, m->folder_name);
         if (!sv_dir_exists(src_sub)) continue;
 
-        if (!sv_resolve_restore_path_ex(m->template_str, m->install_folder, compat_pfx, launcher, target, sizeof(target))) {
+        if (!resolve_backup_target(m, launcher, compat_pfx, target, sizeof(target))) {
             if (err_buf) snprintf(err_buf, err_cap, "Cannot resolve restore target: %s", m->template_str);
             return SV_ERR_NOT_FOUND;
         }

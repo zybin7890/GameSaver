@@ -122,6 +122,7 @@ typedef struct SvStrList {
 
 typedef struct SvResolvedPath {
     char template_str[SV_MAX_PATH];
+    char prefix_key[65];  // Native or a known Wine prefix fingerprint. Empty for legacy backups.
     char final_template[SV_MAX_PATH];
     char resolved[SV_MAX_PATH];
     SvPathType type;
@@ -160,6 +161,7 @@ typedef struct SvDetectedGame {
 typedef struct SvBackupPathMeta {
     char folder_name[64];
     char template_str[SV_MAX_PATH];
+    char prefix_key[65];  // Native or a known Wine prefix fingerprint. Empty for legacy backups.
     char install_folder[SV_MAX_NAME];
     SvPathType type;
 } SvBackupPathMeta;
@@ -215,6 +217,15 @@ typedef struct SvLauncherInfo {
     SvStrList steam_app_names;     // Parallel: Steam App names
     SvStrList steam_app_dirs;      // Parallel: full install dir path
     SvStrList steam_app_compat;    // Parallel: compatdata/<appid>/pfx path (if exists)
+
+    // Non-Steam launchers: Heroic (GOG/Epic/Amazon/sideload), Lutris, Bottles, default Wine.
+    SvStrList wine_prefixes;       // Detected Wine/Proton prefixes (dirs containing drive_c)
+    SvStrList wine_prefix_srcs;    // Parallel: "Wine" | "Heroic" | "Lutris" | "Bottles"
+    SvStrList ext_ids;             // Launcher game ids (Heroic appName, Lutris slug, Bottles program id)
+    SvStrList ext_names;           // Parallel: display title
+    SvStrList ext_dirs;            // Parallel: install directory (may be empty)
+    SvStrList ext_prefixes;        // Parallel: wine prefix dir (may be empty)
+    SvStrList ext_srcs;            // Parallel: launcher name
 } SvLauncherInfo;
 
 typedef struct SvWebDavConfig {
@@ -300,6 +311,7 @@ const char *sv_path_basename(const char *path);
 void sv_get_home_dir(char *out, size_t cap);
 void sv_get_config_dir(char *out, size_t cap);
 void sv_get_data_dir(char *out, size_t cap);
+void sv_get_cache_dir(char *out, size_t cap);
 void sv_get_appdata_dir(char *out, size_t cap); // Compatibility alias -> sv_get_config_dir
 void sv_get_runtime_dir(char *out, size_t cap);
 void sv_get_exe_dir(char *out, size_t cap);
