@@ -1,0 +1,12 @@
+[Unit]
+Description=GameSaver Background Save Backup Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gamesaver-agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
