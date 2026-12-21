@@ -236,6 +236,28 @@ static const char *const k_strings[STR_COUNT][SV_LANG_COUNT] = {
     [STR_SET_SCHED_CARD]   = { "定时自动备份与上传", "Scheduled Backup & Upload", "スケジュール自動実行", "예약 자동 백업 및 업로드", "Programación automática", "Расписание" },
     [STR_SET_VERIFY_CARD]  = { "完整性校验设置", "Integrity Verification", "整合性検証", "무결성 검증", "Verificación de integridad", "Проверка целостности" },
     [STR_SET_ABOUT_CARD]   = { "关于", "About", "バージョン情報", "정보", "Acerca de", "О программе" },
+
+    [STR_LIB_DETAIL_OPS]      = { "详细操作", "Details", "詳細操作", "상세 작업", "Detalles", "Подробнее" },
+    [STR_SORT_NAME_ASC]       = { "名称 A → Z", "Name (A → Z)", "名前 (A → Z)", "이름 (A → Z)", "Nombre (A → Z)", "Имя (А → Я)" },
+    [STR_SORT_NAME_DESC]      = { "名称 Z → A", "Name (Z → A)", "名前 (Z → A)", "이름 (Z → A)", "Nombre (Z → A)", "Имя (Я → А)" },
+    [STR_SORT_SAVE_NEW]       = { "存档时间 (最新)", "Save Time (New)", "セーブ日時 (新しい順)", "세이브 시간 (최신)", "Guardado (reciente)", "Сохранение (новые)" },
+    [STR_SORT_SAVE_OLD]       = { "存档时间 (最早)", "Save Time (Old)", "セーブ日時 (古い順)", "세이브 시간 (오래된)", "Guardado (antiguo)", "Сохранение (старые)" },
+    [STR_SORT_BACKUP_NEW]     = { "备份时间 (最新)", "Backup Time (New)", "バックアップ日時 (新しい順)", "백업 시간 (최신)", "Copia (reciente)", "Копия (новые)" },
+    [STR_SORT_BACKUP_OLD]     = { "备份时间 (最早)", "Backup Time (Old)", "バックアップ日時 (古い順)", "백업 시간 (오래된)", "Copia (antigua)", "Копия (старые)" },
+    [STR_SORT_SIZE_DESC]      = { "大小 (从大到小)", "Size (Desc)", "サイズ (大きい順)", "크기 (큰 순)", "Tamaño (mayor)", "Размер (по убыв.)" },
+    [STR_SORT_SIZE_ASC]       = { "大小 (从小到大)", "Size (Asc)", "サイズ (小さい順)", "크기 (작은 순)", "Tamaño (menor)", "Размер (по возр.)" },
+    [STR_SORT_VERSIONS_DESC]  = { "版本数 (从多到少)", "Versions (Most)", "バージョン数 (多い順)", "버전 수 (많은 순)", "Versiones (más)", "Версий (больше)" },
+    [STR_HIST_NO_MATCH]       = { "未找到匹配的备份游戏", "No matching backed-up games", "一致するバックアップがありません", "일치하는 백업 게임 없음", "Sin copias coincidentes", "Совпадений не найдено" },
+    [STR_HIST_NO_GAME_BACKUP] = { "该游戏暂无本地备份记录，请先点击「立即备份」", "No local backups for this game yet — click 'Back up' first", "このゲームのバックアップはまだありません", "이 게임의 로컬 백업이 아직 없습니다", "Aún no hay copias de este juego", "Локальных копий этой игры пока нет" },
+    [STR_HIST_SORT_BY]        = { "排序方式", "Sort by", "並び替え", "정렬 기준", "Ordenar por", "Сортировка" },
+    [STR_HIST_SORT_RECENT]    = { "最近备份", "Recent backup", "最近のバックアップ", "최근 백업", "Copia reciente", "Недавняя копия" },
+    [STR_HIST_SORT_ALPHA]     = { "按字母顺序", "Alphabetical", "名前順", "가나다/알파벳순", "Alfabético", "По алфавиту" },
+    [STR_HIST_SORT_SIZE]      = { "存档大小", "Backup size", "サイズ順", "백업 크기", "Tamaño", "По размеру" },
+    [STR_HIST_SORT_COUNT]     = { "版本数量", "Version count", "バージョン数", "버전 수", "Versiones", "По числу версий" },
+    [STR_HIST_VIEW_MODE]      = { "视图模式:", "View as:", "表示形式:", "보기 모드:", "Ver como:", "Вид:" },
+    [STR_SET_CLOSE_TO_TRAY]   = { "关闭窗口时隐藏到托盘", "Hide window to tray on close", "閉じる時にトレイへ格納", "닫을 때 트레이로 숨기기", "Ocultar en bandeja al cerrar", "Сворачивать в трей при закрытии" },
+    [STR_SET_HIDE_TRAY]       = { "隐藏系统托盘图标", "Hide system tray icon", "システムトレイアイコンを隠す", "시스템 트레이 아이콘 숨기기", "Ocultar icono de bandeja", "Скрыть значок в трее" },
+    [STR_TRAY_HIDE_WINDOW]    = { "隐藏到托盘", "Hide to tray", "トレイに隠す", "트레이로 숨기기", "Ocultar en bandeja", "Скрыть в трей" },
 };
 
 const char *sv_tr(SvStrId id) {

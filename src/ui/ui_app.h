@@ -11,6 +11,8 @@
 #define WM_APP_AGENT_STATUS (WM_APP + 13)
 #define WM_APP_PROGRESS     (WM_APP + 14)
 #define WM_APP_NAMES_READY  (WM_APP + 15)
+#define WM_APP_HIDE_TO_TRAY (WM_APP + 16)
+#define WM_APP_SYNC_TRAY    (WM_APP + 17)
 
 typedef enum UiTab {
     TAB_BACKUP = 0,
@@ -43,3 +45,6 @@ void ui_app_on_agent_status(WPARAM wParam, LPARAM lParam);
 void ui_app_on_progress(WPARAM wParam, LPARAM lParam);
 void ui_app_on_names_ready(void);
 bool ui_app_is_dark(void);
+bool ui_app_should_close_to_tray(void);
+bool ui_app_is_tray_icon_hidden(void);
+void ui_app_reload_tray_config(void);

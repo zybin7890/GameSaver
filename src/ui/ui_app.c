@@ -20,6 +20,7 @@
 extern bool ui_pick_folder_dialog(HWND owner, const wchar_t *title, char *out_path, size_t cap);
 extern bool ui_pick_file_dialog(HWND owner, bool save_mode, const wchar_t *filter, const wchar_t *def_ext,
                                 const char *init_name, char *out_path, size_t cap);
+extern int sv_compare_version_ids_asc(const char *a, const char *b);
 
 #define TIMER_AGENT_POLL  1
 #define TIMER_TOAST_HIDE  2
@@ -30,6 +31,7 @@ extern bool ui_pick_file_dialog(HWND owner, bool save_mode, const wchar_t *filte
 
 typedef enum EditId {
     EDIT_SEARCH = 2001,
+    EDIT_RESTORE_SEARCH,
     EDIT_CUSTOM_TITLE,
     EDIT_CUSTOM_EXE,
     EDIT_CUSTOM_PATH,
@@ -163,6 +165,15 @@ typedef enum HitAction {
     ACT_TOGGLE_DROPDOWN,
     ACT_SELECT_DROPDOWN,
     ACT_CLOSE_DROPDOWN,
+    ACT_CLEAR_SEARCH,
+    ACT_HIDE_TO_TRAY,
+    ACT_TOGGLE_CLOSE_TO_TRAY,
+    ACT_TOGGLE_HIDE_TRAY,
+    ACT_TOGGLE_RESTORE_POPOVER,
+    ACT_CLOSE_RESTORE_POPOVER,
+    ACT_RESTORE_POPOVER_NOOP,
+    ACT_SET_RESTORE_SORT_CAT,
+    ACT_SET_RESTORE_VIEW,
 } HitAction;
 
 typedef struct HitBox {
@@ -270,11 +281,21 @@ typedef struct AppState {
     size_t poster_count;
     SvBackupGameGroup *backups;
     size_t backup_group_count;
+    size_t *restore_order;
+    size_t restore_order_count;
+    float restore_left_x;
+    float restore_left_w;
+    float restore_left_list_h;
+    float restore_left_content_h;
+    bool restore_popover_open;
+    float restore_pop_anchor_r;
+    float restore_pop_anchor_y;
     int selected_restore_group;
     int selected_restore_version;
     SvAgentStatus agent_status;
 
     char search_query[128];
+    char restore_search_query[128];
     char custom_title[SV_MAX_NAME];
     char custom_exe[SV_MAX_NAME];
     char custom_path[SV_MAX_PATH];
@@ -384,12 +405,28 @@ typedef struct AppState {
 
         float sync_spin_deg;
         float sync_shimmer_phase;
+
+        float restore_sel_y;
+        float restore_sel_vel;
+        float restore_sel_target;
+        bool restore_sel_init;
+        bool restore_sel_snap;
+
+        double restore_ver_enter_t0;
+        bool restore_ver_enter_active;
+
+        int hov_card_idx;
+        float hov_card_t;
+        float hov_card_target;
     } anim;
 } AppState;
 
 static AppState g_app;
 static void sync_edits_from_state(void);
 static void rebuild_display_order(void);
+static void rebuild_restore_order(void);
+static const char *backup_group_display_name(const SvBackupGameGroup *g, char *buf, size_t cap);
+static bool restore_group_matches_search(const SvBackupGameGroup *g, const char *disp_name);
 static void notify_agent_reload_async(void);
 static void add_hit(float x, float y, float w, float h, HitAction act, int idx, const char *sarg);
 static bool is_hovered(float x, float y, float w, float h);
@@ -420,6 +457,10 @@ static float ui_btn_w(IDWriteTextFormat *tf, const char *text, float pad, float 
     return w < min_w ? min_w : w;
 }
 
+static float ui_icon_btn_w(IDWriteTextFormat *tf, const char *label, float min_w) {
+    return ui_btn_w(tf, label, 46.0f, min_w);
+}
+
 static void apply_language_live(SvLang lang, bool save_cfg) {
     sv_i18n_set_lang(lang);
     sv_strlcpy(g_app.cfg.language, sv_i18n_code(lang), sizeof(g_app.cfg.language));
@@ -432,6 +473,7 @@ static void apply_language_live(SvLang lang, bool save_cfg) {
         sv_config_save(&g_app.cfg, nullptr);
     }
     rebuild_display_order();
+    rebuild_restore_order();
     if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
 
@@ -470,8 +512,24 @@ static int anim_enabled_cloud_count(void) {
            (g_app.cfg.webdav.enabled ? 1 : 0);
 }
 
+static const struct { UiTab tab; SvStrId str_id; wchar_t icon; } k_nav_order[6] = {
+    {TAB_BACKUP,   STR_NAV_LIBRARY,  0xE7FC},
+    {TAB_RESTORE,  STR_NAV_HISTORY,  0xE81C},
+    {TAB_CLOUD,    STR_NAV_CLOUD,    0xE753},
+    {TAB_SETTINGS, STR_NAV_SETTINGS, 0xE713},
+    {TAB_LOGS,     STR_NAV_LOGS,     0xE9F9},
+    {TAB_CUSTOM,   STR_NAV_CUSTOM,   0xE8EC},
+};
+
+static int nav_visual_slot(int tab_idx) {
+    for (int s = 0; s < 6; ++s) {
+        if ((int)k_nav_order[s].tab == tab_idx) return s;
+    }
+    return 0;
+}
+
 static float anim_nav_item_y(int tab_idx) {
-    return 52.0f + (float)tab_idx * 40.0f;
+    return 52.0f + (float)nav_visual_slot(tab_idx) * 40.0f;
 }
 
 static void anim_init_from_state(void) {
@@ -511,6 +569,12 @@ static void anim_init_from_state(void) {
     g_app.anim.focus_line_t = 1.0f;
     g_app.anim.toast_t = 0.0f;
     g_app.anim.toast_target = 0.0f;
+    g_app.anim.hov_card_idx = -1;
+    g_app.anim.hov_card_t = 0.0f;
+    g_app.anim.hov_card_target = 0.0f;
+    g_app.anim.restore_sel_init = false;
+    g_app.anim.restore_sel_snap = true;
+    g_app.anim.restore_ver_enter_active = false;
 }
 
 static void anim_sync_cloud_targets(void) {
@@ -615,6 +679,16 @@ static void anim_start_nav_transition(int next_tab) {
     anim_kick();
 }
 
+static void anim_start_restore_ver_entrance(void) {
+    if (!anim_system_enabled()) {
+        g_app.anim.restore_ver_enter_active = false;
+        return;
+    }
+    g_app.anim.restore_ver_enter_t0 = anim_now_s();
+    g_app.anim.restore_ver_enter_active = true;
+    anim_kick();
+}
+
 static int anim_toggle_slot_for_action(HitAction act) {
     switch (act) {
         case ACT_TOGGLE_REDUNDANT_CLOUD: return 0;
@@ -630,6 +704,8 @@ static int anim_toggle_slot_for_action(HitAction act) {
         case ACT_TOGGLE_SCHED_ENABLED: return 10;
         case ACT_TOGGLE_EXPORT_CFG: return 11;
         case ACT_TOGGLE_EXPORT_SEC: return 12;
+        case ACT_TOGGLE_CLOSE_TO_TRAY: return 13;
+        case ACT_TOGGLE_HIDE_TRAY: return 14;
         default: return 15;
     }
 }
@@ -782,6 +858,31 @@ static void anim_tick(void) {
         g_app.anim.sync_spin_deg = fmodf(g_app.anim.sync_spin_deg + 360.0f * dt, 360.0f);
         g_app.anim.sync_shimmer_phase = fmodf(g_app.anim.sync_shimmer_phase + dt / 1.4f, 1.0f);
         any = true;
+    }
+
+    // 11. Restore left active pill spring (omega=28, zeta=0.92)
+    if (g_app.anim.restore_sel_init) {
+        if (anim_step_spring(&g_app.anim.restore_sel_y, &g_app.anim.restore_sel_vel,
+                             g_app.anim.restore_sel_target, 28.0f, 0.92f, dt)) {
+            any = true;
+        }
+    }
+
+    // 12. Restore right version cards staggered entrance (8 rows * 40ms + 220ms)
+    if (g_app.anim.restore_ver_enter_active) {
+        double el = now - g_app.anim.restore_ver_enter_t0;
+        if (el >= 0.52) {
+            g_app.anim.restore_ver_enter_active = false;
+        } else {
+            any = true;
+        }
+    }
+
+    // 13. Library card hover lift & cursor spotlight
+    float hspd = (g_app.anim.hov_card_target > g_app.anim.hov_card_t) ? 10.0f : 7.0f;
+    if (anim_step_linear(&g_app.anim.hov_card_t, g_app.anim.hov_card_target, hspd, dt)) any = true;
+    if (g_app.anim.hov_card_target <= 0.0f && g_app.anim.hov_card_t <= 0.002f) {
+        g_app.anim.hov_card_idx = -1;
     }
 
     if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
@@ -943,6 +1044,23 @@ bool ui_app_is_dark(void) {
     return atoi(val) == 0;
 }
 
+bool ui_app_should_close_to_tray(void) {
+    return g_app.cfg.close_to_tray;
+}
+
+bool ui_app_is_tray_icon_hidden(void) {
+    return g_app.cfg.hide_tray_icon;
+}
+
+void ui_app_reload_tray_config(void) {
+    SvConfig fresh = {0};
+    if (sv_config_load(&fresh, nullptr)) {
+        g_app.cfg.close_to_tray = fresh.close_to_tray;
+        g_app.cfg.hide_tray_icon = fresh.hide_tray_icon;
+        if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    }
+}
+
 static void set_edit_text_utf8(EditId id, const char *text) {
     int idx = (int)(id - EDIT_SEARCH);
     if (idx < 0 || idx >= EDIT_NUM) return;
@@ -1010,6 +1128,38 @@ static void apply_edit_change(EditId id) {
         case EDIT_SEARCH:
             sv_strlcpy(g_app.search_query, val, sizeof(g_app.search_query));
             g_app.scroll_y[TAB_BACKUP] = 0;
+            break;
+        case EDIT_RESTORE_SEARCH:
+            sv_strlcpy(g_app.restore_search_query, val, sizeof(g_app.restore_search_query));
+            g_app.scroll_restore_left = 0;
+            g_app.anim.restore_sel_snap = true;
+            if (g_app.restore_search_query[0]) {
+                bool cur_ok = false;
+                if (g_app.selected_restore_group >= 0 &&
+                    g_app.selected_restore_group < (int)g_app.backup_group_count) {
+                    char gdisp[SV_MAX_NAME];
+                    backup_group_display_name(&g_app.backups[g_app.selected_restore_group], gdisp, sizeof(gdisp));
+                    cur_ok = restore_group_matches_search(&g_app.backups[g_app.selected_restore_group], gdisp);
+                }
+                if (!cur_ok) {
+                    int first_match = -1;
+                    for (size_t k = 0; k < g_app.restore_order_count; ++k) {
+                        size_t gi = g_app.restore_order[k];
+                        if (gi >= g_app.backup_group_count) continue;
+                        char gdisp[SV_MAX_NAME];
+                        backup_group_display_name(&g_app.backups[gi], gdisp, sizeof(gdisp));
+                        if (restore_group_matches_search(&g_app.backups[gi], gdisp)) {
+                            first_match = (int)gi;
+                            break;
+                        }
+                    }
+                    g_app.selected_restore_group = first_match;
+                    g_app.selected_restore_version = (first_match >= 0 &&
+                                                      g_app.backups[first_match].version_count > 0) ? 0 : -1;
+                    g_app.scroll_y[TAB_RESTORE] = 0;
+                    if (first_match >= 0) anim_start_restore_ver_entrance();
+                }
+            }
             break;
         case EDIT_CUSTOM_TITLE:  sv_strlcpy(g_app.custom_title, val, sizeof(g_app.custom_title)); break;
         case EDIT_CUSTOM_EXE:    sv_strlcpy(g_app.custom_exe, val, sizeof(g_app.custom_exe)); break;
@@ -1125,6 +1275,7 @@ static void apply_edit_change(EditId id) {
 static size_t edit_field_max_bytes(EditId id) {
     switch (id) {
         case EDIT_SEARCH:         return sizeof(g_app.search_query) - 1;
+        case EDIT_RESTORE_SEARCH: return sizeof(g_app.restore_search_query) - 1;
         case EDIT_CUSTOM_TITLE:
         case EDIT_CUSTOM_EXE:     return SV_MAX_NAME - 1;
         case EDIT_WD_URL:         return sizeof(g_app.cfg.webdav.url) - 1;
@@ -1193,11 +1344,13 @@ static void draw_textbox(const UiPalette *pal, EditId id, float x, float y, floa
     const char *raw = g_app.edit_bufs[idx];
     bool is_wd_pass = (id == EDIT_WD_PASS);
     bool is_pwd = (is_wd_pass && !g_app.wd_pass_revealed) || (id == EDIT_GD_SECRET);
+    bool is_search = (id == EDIT_SEARCH || id == EDIT_RESTORE_SEARCH);
+    bool has_clear = is_search && raw[0] != '\0';
     bool is_num = is_numeric_edit(id);
     DWRITE_TEXT_ALIGNMENT align = is_num ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING;
     IDWriteTextFormat *tf = is_num ? g_app.ren.tf_body_bold : g_app.ren.tf_body;
     float pad_x = is_num ? 4.0f : 10.0f;
-    float right_reserve = is_wd_pass ? 30.0f : 0.0f;
+    float right_reserve = is_wd_pass ? 30.0f : (has_clear ? 28.0f : 0.0f);
 
     if (!raw[0] && !focused) {
         if (placeholder && placeholder[0]) {
@@ -1238,6 +1391,14 @@ static void draw_textbox(const UiPalette *pal, EditId id, float x, float y, floa
         ui_draw_icon(&g_app.ren, g_app.wd_pass_revealed ? 0xED1A : 0xE7B3, ex, ey, 24.0f, 24.0f,
                      ehov ? pal->text_primary : pal->text_secondary);
         add_hit(ex, ey, 24.0f, 24.0f, ACT_TOGGLE_WD_PASS_VIS, 0, nullptr);
+    }
+    if (has_clear) {
+        float cx_btn = x + w - 25.0f, cy_btn = y + (h - 22.0f) * 0.5f;
+        bool chov = is_hovered(cx_btn, cy_btn, 22.0f, 22.0f);
+        if (chov) ui_fill_round_rect(&g_app.ren, cx_btn, cy_btn, 22.0f, 22.0f, 4.0f, pal->nav_hover);
+        ui_draw_icon(&g_app.ren, 0xE711, cx_btn, cy_btn, 22.0f, 22.0f,
+                     chov ? pal->text_primary : pal->text_tertiary);
+        add_hit(cx_btn, cy_btn, 22.0f, 22.0f, ACT_CLEAR_SEARCH, (int)id, nullptr);
     }
 }
 
@@ -1654,6 +1815,7 @@ void ui_app_on_names_ready(void) {
     g_app.detected_count = pruned;
     sv_names_apply(g_app.detected, g_app.detected_count);
     rebuild_display_order();
+    rebuild_restore_order();
     if (removed_any) {
         rebuild_poster_cache();
     }
@@ -1679,19 +1841,327 @@ void ui_app_on_poster_ready(WPARAM wParam, LPARAM lParam) {
     free(msg);
 }
 
+static int compare_names_locale_asc(const char *a, const char *b) {
+    wchar_t *wa = sv_utf8_to_wide(a ? a : "");
+    wchar_t *wb = sv_utf8_to_wide(b ? b : "");
+    int cmp = 0;
+    if (wa && wb) {
+        int rc = CompareStringEx(L"zh-CN", NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                                 wa, -1, wb, -1, nullptr, nullptr, 0);
+        if (rc == CSTR_LESS_THAN) cmp = -1;
+        else if (rc == CSTR_GREATER_THAN) cmp = 1;
+    } else {
+        cmp = sv_strcasecmp(a ? a : "", b ? b : "");
+    }
+    free(wa);
+    free(wb);
+    return cmp;
+}
+
+static int cmp_restore_indices(const void *a, const void *b) {
+    size_t ia = *(const size_t *)a;
+    size_t ib = *(const size_t *)b;
+    const SvBackupGameGroup *ga = &g_app.backups[ia];
+    const SvBackupGameGroup *gb = &g_app.backups[ib];
+    const char *va = (ga->version_count > 0) ? ga->versions[0].version_id : "";
+    const char *vb = (gb->version_count > 0) ? gb->versions[0].version_id : "";
+    int cmp = 0;
+    char na[SV_MAX_NAME], nb[SV_MAX_NAME];
+    bool names_ready = false;
+
+    switch (g_app.cfg.restore_sort_mode) {
+        case SV_RSORT_BACKUP_NEW:
+            cmp = sv_compare_version_ids_asc(vb, va);
+            break;
+        case SV_RSORT_BACKUP_OLD:
+            cmp = sv_compare_version_ids_asc(va, vb);
+            break;
+        case SV_RSORT_NAME_ASC:
+            backup_group_display_name(ga, na, sizeof(na));
+            backup_group_display_name(gb, nb, sizeof(nb));
+            names_ready = true;
+            cmp = compare_names_locale_asc(na, nb);
+            break;
+        case SV_RSORT_NAME_DESC:
+            backup_group_display_name(ga, na, sizeof(na));
+            backup_group_display_name(gb, nb, sizeof(nb));
+            names_ready = true;
+            cmp = compare_names_locale_asc(nb, na);
+            break;
+        case SV_RSORT_SIZE_DESC:
+            if (ga->total_size > gb->total_size) cmp = -1;
+            else if (ga->total_size < gb->total_size) cmp = 1;
+            break;
+        case SV_RSORT_SIZE_ASC:
+            if (ga->total_size < gb->total_size) cmp = -1;
+            else if (ga->total_size > gb->total_size) cmp = 1;
+            break;
+        case SV_RSORT_COUNT_DESC:
+            if (ga->version_count > gb->version_count) cmp = -1;
+            else if (ga->version_count < gb->version_count) cmp = 1;
+            break;
+        case SV_RSORT_COUNT_ASC:
+            if (ga->version_count < gb->version_count) cmp = -1;
+            else if (ga->version_count > gb->version_count) cmp = 1;
+            break;
+    }
+    if (cmp != 0) return cmp;
+    if (!names_ready) {
+        backup_group_display_name(ga, na, sizeof(na));
+        backup_group_display_name(gb, nb, sizeof(nb));
+    }
+    cmp = compare_names_locale_asc(na, nb);
+    if (cmp != 0) return cmp;
+    return strcmp(ga->game_id, gb->game_id);
+}
+
+static void rebuild_restore_order(void) {
+    free(g_app.restore_order);
+    g_app.restore_order = nullptr;
+    g_app.restore_order_count = 0;
+    if (g_app.backup_group_count == 0) return;
+
+    g_app.restore_order = (size_t *)malloc(g_app.backup_group_count * sizeof(size_t));
+    if (!g_app.restore_order) return;
+    for (size_t i = 0; i < g_app.backup_group_count; ++i) g_app.restore_order[i] = i;
+    g_app.restore_order_count = g_app.backup_group_count;
+    if (g_app.restore_order_count > 1) {
+        qsort(g_app.restore_order, g_app.restore_order_count, sizeof(size_t), cmp_restore_indices);
+    }
+    g_app.anim.restore_sel_snap = true;
+}
+
+static bool restore_group_matches_search(const SvBackupGameGroup *g, const char *disp_name) {
+    if (!g_app.restore_search_query[0]) return true;
+    if (!g) return false;
+    const char *q = g_app.restore_search_query;
+    if (disp_name && disp_name[0] && sv_strcasestr(disp_name, q)) return true;
+    if (g->game_title[0] && sv_strcasestr(g->game_title, q)) return true;
+    if (g->game_id[0] && sv_strcasestr(g->game_id, q)) return true;
+
+    char target_norm[SV_MAX_ID];
+    normalize_poster_id(g->game_id, target_norm, sizeof(target_norm));
+    for (size_t i = 0; i < g_app.detected_count; ++i) {
+        char norm[SV_MAX_ID];
+        normalize_poster_id(g_app.detected[i].entry.id, norm, sizeof(norm));
+        if (sv_strcasecmp(norm, target_norm) == 0) {
+            if (g_app.detected[i].entry.title[0] && sv_strcasestr(g_app.detected[i].entry.title, q)) return true;
+            if (g_app.detected[i].entry.zh_cn[0] && sv_strcasestr(g_app.detected[i].entry.zh_cn, q)) return true;
+            break;
+        }
+    }
+    bool db_matched = false;
+    AcquireSRWLockShared(&g_app.db_lock);
+    for (size_t i = 0; i < g_app.db.count; ++i) {
+        char norm[SV_MAX_ID];
+        normalize_poster_id(g_app.db.entries[i].id, norm, sizeof(norm));
+        if (sv_strcasecmp(norm, target_norm) == 0) {
+            db_matched = (g_app.db.entries[i].title[0] && sv_strcasestr(g_app.db.entries[i].title, q)) ||
+                         (g_app.db.entries[i].zh_cn[0] && sv_strcasestr(g_app.db.entries[i].zh_cn, q));
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_app.db_lock);
+    return db_matched;
+}
+
+typedef struct RestoreLeftMetrics {
+    int cols;
+    float pad_x;
+    float gap_x;
+    float gap_y;
+    float cell_w;
+    float cell_h;
+    float row_stride;
+    float poster_w;
+    float poster_h;
+} RestoreLeftMetrics;
+
+static RestoreLeftMetrics get_restore_left_metrics(float left_w) {
+    RestoreLeftMetrics m = {0};
+    switch (g_app.cfg.restore_view_mode) {
+        case SV_RVIEW_COMPACT_LIST:
+            m.cols = 1;
+            m.pad_x = 6.0f;
+            m.cell_w = left_w - 12.0f;
+            m.cell_h = 34.0f;
+            m.row_stride = 36.0f;
+            break;
+        case SV_RVIEW_SMALL_GRID:
+            m.cols = 3;
+            m.pad_x = 10.0f;
+            m.gap_x = 8.0f;
+            m.gap_y = 10.0f;
+            m.cell_w = floorf((left_w - 20.0f - 16.0f) / 3.0f);
+            m.poster_w = m.cell_w - 4.0f;
+            m.poster_h = floorf(m.poster_w * 1.45f);
+            m.cell_h = m.poster_h + 26.0f;
+            m.row_stride = m.cell_h + m.gap_y;
+            break;
+        case SV_RVIEW_LARGE_GRID:
+            m.cols = 2;
+            m.pad_x = 10.0f;
+            m.gap_x = 10.0f;
+            m.gap_y = 12.0f;
+            m.cell_w = floorf((left_w - 20.0f - 10.0f) / 2.0f);
+            m.poster_w = m.cell_w - 6.0f;
+            m.poster_h = floorf(m.poster_w * 1.45f);
+            m.cell_h = m.poster_h + 46.0f;
+            m.row_stride = m.cell_h + m.gap_y;
+            break;
+        case SV_RVIEW_LIST:
+        default:
+            m.cols = 1;
+            m.pad_x = 6.0f;
+            m.cell_w = left_w - 12.0f;
+            m.cell_h = 72.0f;
+            m.row_stride = 76.0f;
+            m.poster_w = 44.0f;
+            m.poster_h = 64.0f;
+            break;
+    }
+    return m;
+}
+
+static int restore_sort_category(SvRestoreSortMode mode) {
+    switch (mode) {
+        case SV_RSORT_BACKUP_NEW:
+        case SV_RSORT_BACKUP_OLD: return 0;
+        case SV_RSORT_NAME_ASC:
+        case SV_RSORT_NAME_DESC:  return 1;
+        case SV_RSORT_SIZE_DESC:
+        case SV_RSORT_SIZE_ASC:   return 2;
+        case SV_RSORT_COUNT_DESC:
+        case SV_RSORT_COUNT_ASC:  return 3;
+        default:                  return 0;
+    }
+}
+
+static bool restore_sort_is_asc_arrow(SvRestoreSortMode mode) {
+    return mode == SV_RSORT_BACKUP_OLD ||
+           mode == SV_RSORT_NAME_DESC ||
+           mode == SV_RSORT_SIZE_ASC ||
+           mode == SV_RSORT_COUNT_ASC;
+}
+
+static const char *restore_sort_cat_label(int cat) {
+    switch (cat) {
+        case 0: return sv_tr(STR_HIST_SORT_RECENT);
+        case 1: return sv_tr(STR_HIST_SORT_ALPHA);
+        case 2: return sv_tr(STR_HIST_SORT_SIZE);
+        case 3: return sv_tr(STR_HIST_SORT_COUNT);
+        default: return sv_tr(STR_HIST_SORT_RECENT);
+    }
+}
+
+static void draw_restore_view_icon(int mode, float x, float y, float w, float h, D2D1_COLOR_F col) {
+    float cx = x + w * 0.5f;
+    float cy = y + h * 0.5f;
+    switch (mode) {
+        case SV_RVIEW_COMPACT_LIST:
+            ui_draw_line(&g_app.ren, cx - 7.0f, cy - 4.5f, cx + 7.0f, cy - 4.5f, col, 1.5f);
+            ui_draw_line(&g_app.ren, cx - 7.0f, cy,        cx + 7.0f, cy,        col, 1.5f);
+            ui_draw_line(&g_app.ren, cx - 7.0f, cy + 4.5f, cx + 7.0f, cy + 4.5f, col, 1.5f);
+            break;
+        case SV_RVIEW_LIST:
+            for (int r = -1; r <= 1; ++r) {
+                float ry = cy + (float)r * 4.5f;
+                ui_fill_circle(&g_app.ren, cx - 6.0f, ry, 1.2f, col);
+                ui_draw_line(&g_app.ren, cx - 2.5f, ry, cx + 7.0f, ry, col, 1.5f);
+            }
+            break;
+        case SV_RVIEW_SMALL_GRID:
+            for (int r = -1; r <= 1; ++r) {
+                for (int c = -1; c <= 1; ++c) {
+                    ui_fill_circle(&g_app.ren, cx + (float)c * 4.5f, cy + (float)r * 4.5f, 1.4f, col);
+                }
+            }
+            break;
+        case SV_RVIEW_LARGE_GRID:
+        default:
+            ui_draw_round_rect(&g_app.ren, cx - 6.0f, cy - 6.0f, 5.0f, 5.0f, 1.0f, col, 1.3f);
+            ui_draw_round_rect(&g_app.ren, cx + 1.0f, cy - 6.0f, 5.0f, 5.0f, 1.0f, col, 1.3f);
+            ui_draw_round_rect(&g_app.ren, cx - 6.0f, cy + 1.0f, 5.0f, 5.0f, 1.0f, col, 1.3f);
+            ui_draw_round_rect(&g_app.ren, cx + 1.0f, cy + 1.0f, 5.0f, 5.0f, 1.0f, col, 1.3f);
+            break;
+    }
+}
+
+static void draw_restore_sort_arrow(float cx, float cy, bool up, D2D1_COLOR_F col) {
+    ui_draw_line(&g_app.ren, cx, cy - 5.0f, cx, cy + 5.0f, col, 1.5f);
+    if (up) {
+        ui_draw_line(&g_app.ren, cx - 3.5f, cy - 1.5f, cx, cy - 5.0f, col, 1.5f);
+        ui_draw_line(&g_app.ren, cx + 3.5f, cy - 1.5f, cx, cy - 5.0f, col, 1.5f);
+    } else {
+        ui_draw_line(&g_app.ren, cx - 3.5f, cy + 1.5f, cx, cy + 5.0f, col, 1.5f);
+        ui_draw_line(&g_app.ren, cx + 3.5f, cy + 1.5f, cx, cy + 5.0f, col, 1.5f);
+    }
+}
+
+static void scroll_restore_group_into_view(int group_idx) {
+    if (group_idx < 0 || group_idx >= (int)g_app.backup_group_count) {
+        g_app.scroll_restore_left = 0.0f;
+        return;
+    }
+    int visual_rank = -1;
+    int total_shown = 0;
+    for (size_t k = 0; k < g_app.restore_order_count; ++k) {
+        size_t gi = g_app.restore_order[k];
+        if (gi >= g_app.backup_group_count) continue;
+        const SvBackupGameGroup *g = &g_app.backups[gi];
+        char gdisp[SV_MAX_NAME];
+        backup_group_display_name(g, gdisp, sizeof(gdisp));
+        if (!restore_group_matches_search(g, gdisp)) continue;
+        if ((int)gi == group_idx) visual_rank = total_shown;
+        ++total_shown;
+    }
+    if (visual_rank < 0) {
+        g_app.scroll_restore_left = 0.0f;
+        return;
+    }
+    float left_w = g_app.restore_left_w > 0.0f ? g_app.restore_left_w : 312.0f;
+    RestoreLeftMetrics m = get_restore_left_metrics(left_w);
+    int row_idx = visual_rank / m.cols;
+    int total_rows = (total_shown + m.cols - 1) / m.cols;
+    float list_h = g_app.restore_left_list_h > 0.0f ? g_app.restore_left_list_h : (g_app.win_h - 200.0f);
+    float row_top = (float)row_idx * m.row_stride;
+    float row_bot = row_top + m.cell_h;
+    if (row_top < g_app.scroll_restore_left) {
+        g_app.scroll_restore_left = row_top;
+    } else if (row_bot > g_app.scroll_restore_left + list_h - 12.0f) {
+        g_app.scroll_restore_left = row_bot - list_h + 12.0f;
+    }
+    float content_h = (float)total_rows * m.row_stride + 12.0f;
+    float max_l = content_h - list_h;
+    if (max_l < 0.0f) max_l = 0.0f;
+    if (g_app.scroll_restore_left < 0.0f) g_app.scroll_restore_left = 0.0f;
+    if (g_app.scroll_restore_left > max_l) g_app.scroll_restore_left = max_l;
+}
+
 static void reload_backups_and_sync_state_ex(bool allow_network_posters) {
+    char prev_gid[SV_MAX_ID] = "";
+    if (g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int)g_app.backup_group_count) {
+        sv_strlcpy(prev_gid, g_app.backups[g_app.selected_restore_group].game_id, sizeof(prev_gid));
+    }
     sv_backup_groups_free(g_app.backups, g_app.backup_group_count);
     g_app.backups = nullptr;
     g_app.backup_group_count = 0;
     sv_list_backups(&g_app.cfg, &g_app.backups, &g_app.backup_group_count);
-    if (g_app.selected_restore_group >= (int)g_app.backup_group_count) {
-        g_app.selected_restore_group = g_app.backup_group_count > 0 ? 0 : -1;
-        g_app.selected_restore_version = 0;
+    rebuild_restore_order();
+
+    int next_sel = -1;
+    if (prev_gid[0]) {
+        for (size_t g = 0; g < g_app.backup_group_count; ++g) {
+            if (sv_strcasecmp(g_app.backups[g].game_id, prev_gid) == 0) {
+                next_sel = (int)g;
+                break;
+            }
+        }
     }
-    if (g_app.selected_restore_group < 0 && g_app.backup_group_count > 0) {
-        g_app.selected_restore_group = 0;
-        g_app.selected_restore_version = 0;
+    if (next_sel < 0 && g_app.restore_order_count > 0) {
+        next_sel = (int)g_app.restore_order[0];
     }
+    g_app.selected_restore_group = next_sel;
     if (g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int)g_app.backup_group_count) {
         int vc = (int)g_app.backups[g_app.selected_restore_group].version_count;
         if (g_app.selected_restore_version >= vc) g_app.selected_restore_version = vc > 0 ? 0 : -1;
@@ -2551,10 +3021,11 @@ static void draw_button_ex(const UiPalette *pal, float x, float y, float w, floa
         float gap = 6.0f;
         float tw = ui_measure_text_width(&g_app.ren, tf, label);
         float total_w = icon_w + gap + tw;
-        float start_x = bx + fmaxf(10.0f, (bw - total_w) * 0.5f);
+        float side_pad = fmaxf(7.0f, floorf((bw - total_w) * 0.5f));
+        float start_x = bx + side_pad;
         float text_x = start_x + icon_w + gap;
         ui_draw_icon_ex(&g_app.ren, g_app.ren.tf_icon, icon, start_x, by, icon_w, bh, fg, spin_deg);
-        ui_draw_text(&g_app.ren, tf, label, text_x, by, fmaxf(10.0f, bx + bw - text_x - 8.0f), bh, fg,
+        ui_draw_text(&g_app.ren, tf, label, text_x, by, fmaxf(10.0f, bx + bw - text_x - 4.0f), bh, fg,
                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
         ui_draw_text(&g_app.ren, accent_blend > 0.5f ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
@@ -2838,6 +3309,29 @@ static bool is_game_active_in_list(const char *active_list, const char *disp_nam
     return false;
 }
 
+static void draw_card_spotlight_and_spec(const UiPalette *pal, float x, float y, float w, float h,
+                                         float rad, float hov_t) {
+    if (hov_t <= 0.005f) return;
+    ui_push_clip(&g_app.ren, x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f);
+    float mx = g_app.mouse_x;
+    float my = g_app.mouse_y;
+    if (mx < x) mx = x;
+    if (mx > x + w) mx = x + w;
+    if (my < y) my = y;
+    if (my > y + h) my = y + h;
+    D2D1_COLOR_F glow = pal->accent;
+    static const float kRadii[5] = { 130.0f, 98.0f, 70.0f, 46.0f, 26.0f };
+    for (int s = 0; s < 5; ++s) {
+        glow.a = 0.014f * hov_t;
+        ui_fill_circle(&g_app.ren, mx, my, kRadii[s], glow);
+    }
+    D2D1_COLOR_F spec = pal->is_dark
+        ? (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, 0.26f * hov_t }
+        : (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, 0.72f * hov_t };
+    ui_draw_line(&g_app.ren, x + rad, y + 1.0f, x + w - rad, y + 1.0f, spec, 1.2f);
+    ui_pop_clip(&g_app.ren);
+}
+
 static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, float ch) {
     const char *title = sv_tr(STR_LIB_TITLE);
     float title_w = ui_btn_w(g_app.ren.tf_title, title, 12.0f, 80.0f);
@@ -2878,71 +3372,85 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
     draw_dropdown(pal, DD_VIEW_MODE, rx - vdd_w, cy + 2, vdd_w, 28, nullptr,
                   kViewItems, 2, (int)g_app.cfg.view_mode, true);
 
-    float ty = cy + 42.0f;
+    float left_hdr_end = cx + title_w + 4.0f + stat_w;
+    float right_hdr_start = rx - vdd_w - vlbl_w - 4.0f;
+    float s_min_x = left_hdr_end + 28.0f;
+    float s_max_r = right_hdr_start - 24.0f;
+    float avail_sw = s_max_r - s_min_x;
+    float search_w = fminf(540.0f, fmaxf(180.0f, avail_sw));
+    float search_x = s_min_x + fmaxf(0.0f, (avail_sw - search_w) * 0.35f);
+    draw_textbox(pal, EDIT_SEARCH, search_x, cy + 1.0f, search_w, 30.0f, sv_tr(STR_LIB_SEARCH_HINT), true);
+
+    const char *slbl = sv_tr(STR_LIB_SORT_LABEL);
+    float slbl_w = ui_btn_w(g_app.ren.tf_body, slbl, 8.0f, 48.0f);
+    const char *plbl = sv_tr(STR_LIB_PLATFORM_LABEL);
+    float plbl_w = ui_btn_w(g_app.ren.tf_body, plbl, 8.0f, 56.0f);
+    const char *inst_lbl = sv_tr(STR_LIB_INSTALLED_ONLY);
+    float w_inst = ui_icon_btn_w(g_app.ren.tf_body_bold, inst_lbl, 102.0f);
+    float filters_w = slbl_w + 4.0f + 164.0f + 12.0f + plbl_w + 4.0f + 134.0f + 10.0f + w_inst;
+
     float w_scan = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_RESCAN), 24.0f, 84.0f);
     float w_db   = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_UPDATE_DB), 24.0f, 88.0f);
     float w_dir  = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_OPEN_BACKUP_DIR), 24.0f, 92.0f);
     float w_all  = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_LIB_BACKUP_ALL), 28.0f, 106.0f);
-    float btns_total = w_scan + w_db + w_dir + w_all + 36.0f;
-    float search_w = fminf(260.0f, cw - btns_total - 10.0f);
-    if (search_w < 130.0f) search_w = 130.0f;
-    draw_textbox(pal, EDIT_SEARCH, cx, ty, search_w, 32, sv_tr(STR_LIB_SEARCH_HINT), true);
-    float bx = cx + search_w + 10.0f;
-    draw_button(pal, bx, ty, w_scan, 32, sv_tr(STR_LIB_RESCAN), false, false, ACT_SCAN_FAST, 0, nullptr);
-    bx += w_scan + 8.0f;
-    draw_button(pal, bx, ty, w_db, 32, sv_tr(STR_LIB_UPDATE_DB), false, false, ACT_UPDATE_DB, 0, nullptr);
-    bx += w_db + 8.0f;
-    draw_button(pal, bx, ty, w_dir, 32, sv_tr(STR_LIB_OPEN_BACKUP_DIR), false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
-    draw_button(pal, rx - w_all, ty, w_all, 32, sv_tr(STR_LIB_BACKUP_ALL), true, false, ACT_BACKUP_ALL, 0, nullptr);
+    float actions_w = w_scan + 6.0f + w_db + 6.0f + w_dir + 8.0f + w_all;
 
-    float filter_y = ty + 42.0f;
-    const char *slbl = sv_tr(STR_LIB_SORT_LABEL);
-    float slbl_w = ui_btn_w(g_app.ren.tf_body, slbl, 8.0f, 48.0f);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, slbl, cx, filter_y, slbl_w, 28,
+    float ty = cy + 42.0f;
+    bool one_row = (filters_w + 16.0f + actions_w <= cw);
+    float filter_y = one_row ? ty : (ty + 38.0f);
+    float ctrl_h = one_row ? 30.0f : 28.0f;
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, slbl, cx, filter_y, slbl_w, ctrl_h,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    static const DropdownItem kSortItems[] = {
-        {"A → Z", SV_SORT_NAME_ASC},
-        {"Z → A", SV_SORT_NAME_DESC},
-        {"Save Time (New)", SV_SORT_SAVE_TIME},
-        {"Save Time (Old)", SV_SORT_SAVE_TIME_ASC},
-        {"Backup Time (New)", SV_SORT_BACKUP_TIME},
-        {"Backup Time (Old)", SV_SORT_BACKUP_TIME_ASC},
-        {"Size (Desc)", SV_SORT_SIZE_DESC},
-        {"Size (Asc)", SV_SORT_SIZE_ASC},
+    DropdownItem kSortItems[8] = {
+        {sv_tr(STR_SORT_NAME_ASC),   SV_SORT_NAME_ASC},
+        {sv_tr(STR_SORT_NAME_DESC),  SV_SORT_NAME_DESC},
+        {sv_tr(STR_SORT_SAVE_NEW),   SV_SORT_SAVE_TIME},
+        {sv_tr(STR_SORT_SAVE_OLD),   SV_SORT_SAVE_TIME_ASC},
+        {sv_tr(STR_SORT_BACKUP_NEW), SV_SORT_BACKUP_TIME},
+        {sv_tr(STR_SORT_BACKUP_OLD), SV_SORT_BACKUP_TIME_ASC},
+        {sv_tr(STR_SORT_SIZE_DESC),  SV_SORT_SIZE_DESC},
+        {sv_tr(STR_SORT_SIZE_ASC),   SV_SORT_SIZE_ASC},
     };
     float sort_x = cx + slbl_w + 4.0f;
-    draw_dropdown(pal, DD_SORT_MODE, sort_x, filter_y, 178, 28, nullptr,
+    draw_dropdown(pal, DD_SORT_MODE, sort_x, filter_y, 164.0f, ctrl_h, nullptr,
                   kSortItems, (int)(sizeof(kSortItems) / sizeof(kSortItems[0])),
                   (int)g_app.cfg.sort_mode, true);
 
-    const char *plbl = sv_tr(STR_LIB_PLATFORM_LABEL);
-    float plbl_w = ui_btn_w(g_app.ren.tf_body, plbl, 8.0f, 56.0f);
-    float plat_lbl_x = sort_x + 194.0f;
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, plbl, plat_lbl_x, filter_y, plbl_w, 28,
+    float plat_lbl_x = sort_x + 164.0f + 12.0f;
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, plbl, plat_lbl_x, filter_y, plbl_w, ctrl_h,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     DropdownItem kPlatItems[8] = {
         {sv_tr(STR_LIB_ALL_PLATFORMS), 0}, {"Steam", 1}, {"Epic", 2}, {"EA", 3},
         {"Ubisoft", 4}, {"Rockstar", 5}, {"Xbox", 6}, {"Other", 7},
     };
     float plat_dd_x = plat_lbl_x + plbl_w + 4.0f;
-    draw_dropdown(pal, DD_PLATFORM_FILTER, plat_dd_x, filter_y, 152, 28, nullptr,
+    draw_dropdown(pal, DD_PLATFORM_FILTER, plat_dd_x, filter_y, 134.0f, ctrl_h, nullptr,
                   kPlatItems, 8, g_app.platform_filter, true);
 
-    const char *inst_lbl = sv_tr(STR_LIB_INSTALLED_ONLY);
-    float w_inst = ui_btn_w(g_app.ren.tf_body_bold, inst_lbl, 38.0f, 98.0f);
-    draw_button_ex(pal, plat_dd_x + 162.0f, filter_y, w_inst, 28.0f, inst_lbl,
+    draw_button_ex(pal, plat_dd_x + 134.0f + 10.0f, filter_y, w_inst, ctrl_h, inst_lbl,
                    g_app.cfg.installed_only ? 0xE73E : 0xE71C, 0.0f,
                    g_app.cfg.installed_only ? 1.0f : 0.0f, false, false,
                    ACT_TOGGLE_INSTALLED_ONLY, 0, nullptr);
 
-    float list_y = filter_y + 38.0f;
+    float bx = one_row ? (rx - actions_w) : cx;
+    draw_button(pal, bx, ty, w_scan, 30.0f, sv_tr(STR_LIB_RESCAN), false, false, ACT_SCAN_FAST, 0, nullptr);
+    bx += w_scan + 6.0f;
+    draw_button(pal, bx, ty, w_db, 30.0f, sv_tr(STR_LIB_UPDATE_DB), false, false, ACT_UPDATE_DB, 0, nullptr);
+    bx += w_db + 6.0f;
+    draw_button(pal, bx, ty, w_dir, 30.0f, sv_tr(STR_LIB_OPEN_BACKUP_DIR), false, false, ACT_OPEN_GLOBAL_BACKUP_DIR, 0, nullptr);
+    draw_button(pal, one_row ? (bx + w_dir + 8.0f) : (rx - w_all), ty, w_all, 30.0f, sv_tr(STR_LIB_BACKUP_ALL), true, false, ACT_BACKUP_ALL, 0, nullptr);
+
+    float list_y = one_row ? (ty + 40.0f) : (filter_y + 38.0f);
     float list_h = ch - (list_y - cy);
     g_app.backup_viewport_h = list_h;
     g_app.tab_viewport_h[TAB_BACKUP] = list_h;
     int list_hit_start = g_app.hit_count;
-    ui_push_clip(&g_app.ren, cx, list_y, cw, list_h);
+    ui_push_clip(&g_app.ren, cx - 2.0f, list_y, cw + 4.0f, list_h);
 
     int shown = 0;
+    int cur_hov_idx = -1;
+    bool in_list_y = (g_app.open_dd == DD_NONE) && (g_app.mouse_y >= list_y) && (g_app.mouse_y <= list_y + list_h);
     size_t count = g_app.display_order_count;
 
     if (g_app.cfg.view_mode == SV_VIEW_LIST) {
@@ -2968,28 +3476,39 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
             ++shown;
             if (y + row_h < list_y || y > list_y + list_h) continue;
 
-            bool hov = is_hovered(cx, y, row_w, row_h);
-            ui_fill_round_rect(&g_app.ren, cx, y, row_w, row_h, 8.0f, hov ? pal->card_hover : pal->card_bg);
-            ui_draw_round_rect(&g_app.ren, cx, y, row_w, row_h, 8.0f, hov ? pal->accent : pal->card_border, hov ? 1.2f : 1.0f);
+            bool hov = in_list_y && is_hovered(cx, y, row_w, row_h);
+            if (hov) cur_hov_idx = (int)i;
+            float hov_t = (g_app.anim.hov_card_idx == (int)i) ? g_app.anim.hov_card_t : 0.0f;
+            float ry = y - 2.0f * hov_t;
+
+            ui_fill_round_rect(&g_app.ren, cx, ry, row_w, row_h, 8.0f, hov ? pal->card_hover : pal->card_bg);
+            draw_card_spotlight_and_spec(pal, cx, ry, row_w, row_h, 8.0f, hov_t);
+            ui_draw_round_rect(&g_app.ren, cx, ry, row_w, row_h, 8.0f, hov ? pal->accent : pal->card_border, hov ? 1.2f : 1.0f);
+            add_hit(cx, y, row_w, row_h, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
 
             const PosterSlot *ps = find_poster_slot_by_id(dg->entry.id);
-            draw_poster_artwork(ps, disp_name, cx + 10, y + 7, 38, 52, 5.0f);
+            draw_poster_artwork(ps, disp_name, cx + 10, ry + 7, 38, 52, 5.0f);
+
+            const char *bak_lbl = sv_tr(STR_LIB_BACKUP_NOW);
+            const char *ops_lbl = sv_tr(STR_LIB_DETAIL_OPS);
+            float w_bak = ui_btn_w(g_app.ren.tf_body_bold, bak_lbl, 22.0f, 88.0f);
+            float w_ops = ui_btn_w(g_app.ren.tf_body, ops_lbl, 22.0f, 88.0f);
+            float right_btns_w = 30.0f + 8.0f + w_bak + 8.0f + w_ops + 12.0f;
 
             float info_x = cx + 60.0f;
-            float right_btns_w = 292.0f;
             float info_w = row_w - 60.0f - right_btns_w - 12.0f;
 
-            ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_name, info_x, y + 10, info_w - 72, 22,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_name, info_x, ry + 10, info_w - 72, 22,
                          pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-            draw_platform_badge(pal, info_x + info_w - 66, y + 11, 62, 20, dg->entry.platform, false);
+            draw_platform_badge(pal, info_x + info_w - 66, ry + 11, 62, 20, dg->entry.platform, false);
 
             bool is_running = g_app.agent_status.connected &&
                               is_game_active_in_list(g_app.agent_status.active_list, disp_name);
             if (is_running) {
                 const char *run_txt = sv_tr(STR_BADGE_RUNNING);
                 float rw = ui_btn_w(g_app.ren.tf_caption_bold, run_txt, 14.0f, 54.0f);
-                draw_badge(pal, info_x + info_w - 72.0f - rw, y + 11, rw, 20, run_txt,
+                draw_badge(pal, info_x + info_w - 72.0f - rw, ry + 11, rw, 20, run_txt,
                            (D2D1_COLOR_F){1,1,1,1}, (D2D1_COLOR_F){0.12f, 0.62f, 0.28f, 0.90f});
             }
 
@@ -3001,20 +3520,19 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                      sv_tr(STR_LIB_SAVE_LBL), sz_str,
                      sv_tr(STR_LIB_UPDATED_LBL), mt_str,
                      sv_tr(STR_LIB_LATEST_BACKUP_LBL), bak_disp[0] ? bak_disp : sv_tr(STR_LIB_NONE));
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub, info_x, y + 36, info_w, 20,
+            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub, info_x, ry + 36, info_w, 20,
                          pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
             float act_x = cx + row_w - right_btns_w;
             // Open folder icon button
-            bool fhov = is_hovered(act_x, y + 18, 30, 30);
-            ui_fill_round_rect(&g_app.ren, act_x, y + 18, 30, 30, 5.0f, fhov ? pal->ctrl_hover : pal->ctrl_bg);
-            ui_draw_round_rect(&g_app.ren, act_x, y + 18, 30, 30, 5.0f, pal->ctrl_border, 1.0f);
-            ui_draw_icon(&g_app.ren, 0xE8B7, act_x, y + 18, 30, 30, pal->text_primary);
-            add_hit(act_x, y + 18, 30, 30, ACT_OPEN_SAVE_DIR, (int)i, nullptr);
+            bool fhov = is_hovered(act_x, ry + 18, 30, 30);
+            ui_fill_round_rect(&g_app.ren, act_x, ry + 18, 30, 30, 5.0f, fhov ? pal->ctrl_hover : pal->ctrl_bg);
+            ui_draw_round_rect(&g_app.ren, act_x, ry + 18, 30, 30, 5.0f, pal->ctrl_border, 1.0f);
+            ui_draw_icon(&g_app.ren, 0xE8B7, act_x, ry + 18, 30, 30, pal->text_primary);
+            add_hit(act_x, ry + 18, 30, 30, ACT_OPEN_SAVE_DIR, (int)i, nullptr);
 
-            draw_button(pal, act_x + 36, y + 18, 70, 30, sv_tr(STR_LIB_EXPORT), false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
-            draw_button(pal, act_x + 112, y + 18, 92, 30, sv_tr(STR_LIB_BACKUP_NOW), true, false, ACT_BACKUP_ONE, (int)i, nullptr);
-            draw_button(pal, act_x + 210, y + 18, 70, 30, sv_tr(STR_LIB_RESTORE), false, false, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
+            draw_button(pal, act_x + 38.0f, ry + 18, w_bak, 30, bak_lbl, true, false, ACT_BACKUP_ONE, (int)i, nullptr);
+            draw_button(pal, act_x + 38.0f + w_bak + 8.0f, ry + 18, w_ops, 30, ops_lbl, false, false, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
         }
         g_app.content_h[TAB_BACKUP] = (float)shown * (row_h + row_gap) + 24.0f;
     } else {
@@ -3053,13 +3571,19 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
             float y = list_y + 4.0f + (float)row * (card_h + gap_y) - g_app.scroll_y[TAB_BACKUP];
             if (y + card_h < list_y || y > list_y + list_h) continue;
 
-            bool hov = is_hovered(x, y, card_w, card_h);
-            ui_fill_round_rect(&g_app.ren, x, y, card_w, card_h, 10.0f, hov ? pal->card_hover : pal->card_bg);
-            ui_draw_round_rect(&g_app.ren, x, y, card_w, card_h, 10.0f,
+            bool hov = in_list_y && is_hovered(x, y, card_w, card_h);
+            if (hov) cur_hov_idx = (int)i;
+            float hov_t = (g_app.anim.hov_card_idx == (int)i) ? g_app.anim.hov_card_t : 0.0f;
+            float cy_card = y - 2.0f * hov_t;
+
+            ui_fill_round_rect(&g_app.ren, x, cy_card, card_w, card_h, 10.0f, hov ? pal->card_hover : pal->card_bg);
+            draw_card_spotlight_and_spec(pal, x, cy_card, card_w, card_h, 10.0f, hov_t);
+            ui_draw_round_rect(&g_app.ren, x, cy_card, card_w, card_h, 10.0f,
                                hov ? pal->accent : pal->card_border, hov ? 1.4f : 1.0f);
+            add_hit(x, y, card_w, card_h, ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
 
             float px = x + poster_pad;
-            float py = y + poster_pad;
+            float py = cy_card + poster_pad;
             const PosterSlot *ps = find_poster_slot_by_id(dg->entry.id);
             draw_poster_artwork(ps, disp_name, px, py, inner_w, poster_h, 7.0f);
             ui_draw_round_rect(&g_app.ren, px, py, inner_w, poster_h, 7.0f,
@@ -3109,16 +3633,30 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
             float by = ty0 + 62.0f;
-            float export_w = fminf(58.0f, ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_EXPORT), 12.0f, 44.0f));
-            float sec_w    = fminf(58.0f, ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_RESTORE), 12.0f, 44.0f));
-            float pri_w    = tw - export_w - sec_w - 8.0f;
+            float ops_w = fminf(tw * 0.48f, ui_btn_w(g_app.ren.tf_body, sv_tr(STR_LIB_DETAIL_OPS), 16.0f, 68.0f));
+            float pri_w = tw - ops_w - 6.0f;
             draw_button(pal, tx, by, pri_w, 28, sv_tr(STR_LIB_BACKUP_NOW), true, false, ACT_BACKUP_ONE, (int)i, nullptr);
-            draw_button(pal, tx + pri_w + 4.0f, by, export_w, 28, sv_tr(STR_LIB_EXPORT), false, false, ACT_EXPORT_LIVE_GAME_ZIP, (int)i, nullptr);
-            draw_button(pal, tx + pri_w + export_w + 8.0f, by, sec_w, 28, sv_tr(STR_LIB_RESTORE), false, false,
+            draw_button(pal, tx + pri_w + 6.0f, by, ops_w, 28, sv_tr(STR_LIB_DETAIL_OPS), false, false,
                         ACT_JUMP_RESTORE_GAME, (int)i, dg->entry.id);
         }
         int rows = (shown + cols - 1) / cols;
         g_app.content_h[TAB_BACKUP] = (float)rows * (card_h + gap_y) + 24.0f;
+    }
+
+    if (cur_hov_idx >= 0) {
+        if (g_app.anim.hov_card_idx != cur_hov_idx) {
+            g_app.anim.hov_card_idx = cur_hov_idx;
+            g_app.anim.hov_card_t = anim_system_enabled() ? 0.0f : 1.0f;
+        }
+        if (fabsf(g_app.anim.hov_card_target - 1.0f) > 0.001f) {
+            g_app.anim.hov_card_target = 1.0f;
+            if (anim_system_enabled()) anim_kick();
+            else g_app.anim.hov_card_t = 1.0f;
+        }
+    } else if (g_app.anim.hov_card_target > 0.0f) {
+        g_app.anim.hov_card_target = 0.0f;
+        if (anim_system_enabled()) anim_kick();
+        else { g_app.anim.hov_card_t = 0.0f; g_app.anim.hov_card_idx = -1; }
     }
 
     if (shown == 0) {
@@ -3132,15 +3670,47 @@ static void draw_tab_backup(const UiPalette *pal, float cx, float cy, float cw, 
 
     ui_pop_clip(&g_app.ren);
     // Keep partially scrolled cards from intercepting the fixed toolbar.
-    clip_hits_range(list_hit_start, cx, list_y, cw, list_h);
+    clip_hits_range(list_hit_start, cx - 2.0f, list_y, cw + 4.0f, list_h);
 }
 
 static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw, float ch) {
-    ui_draw_text(&g_app.ren, g_app.ren.tf_title, sv_tr(STR_HIST_TITLE), cx, cy, 420, 32,
+    const char *title = sv_tr(STR_HIST_TITLE);
+    float title_w = ui_btn_w(g_app.ren.tf_title, title, 12.0f, 80.0f);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_title, title, cx, cy, title_w, 32,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+    size_t matched_cnt = 0;
+    int sel_visual_rank = -1;
+    for (size_t k = 0; k < g_app.restore_order_count; ++k) {
+        size_t gi = g_app.restore_order[k];
+        if (gi >= g_app.backup_group_count) continue;
+        char gdisp[SV_MAX_NAME];
+        backup_group_display_name(&g_app.backups[gi], gdisp, sizeof(gdisp));
+        if (restore_group_matches_search(&g_app.backups[gi], gdisp)) {
+            if ((int)gi == g_app.selected_restore_group) sel_visual_rank = (int)matched_cnt;
+            ++matched_cnt;
+        }
+    }
+    char stat[64];
+    if (matched_cnt != g_app.backup_group_count)
+        snprintf(stat, sizeof(stat), "%zu / %zu", matched_cnt, g_app.backup_group_count);
+    else
+        snprintf(stat, sizeof(stat), "%zu", g_app.backup_group_count);
+    float stat_w = ui_btn_w(g_app.ren.tf_caption_bold, stat, 16.0f, 44.0f);
+    draw_badge(pal, cx + title_w + 4.0f, cy + 7.0f, stat_w, 18.0f, stat, pal->accent, pal->badge_bg);
+
+    // A1: Top header search bar aligned horizontally with Library tab
+    float s_min_x = cx + title_w + 4.0f + stat_w + 28.0f;
+    float s_max_r = cx + cw;
+    float avail_sw = s_max_r - s_min_x;
+    float search_w = fminf(540.0f, fmaxf(180.0f, avail_sw));
+    float search_x = s_min_x + fmaxf(0.0f, (avail_sw - search_w) * 0.25f);
+    if (search_x + search_w > s_max_r) search_w = fmaxf(120.0f, s_max_r - search_x);
+    draw_textbox(pal, EDIT_RESTORE_SEARCH, search_x, cy + 1.0f, search_w, 30.0f,
+                 sv_tr(STR_LIB_SEARCH_HINT), true);
+
     float top_y = cy + 44.0f;
-    float left_w = 274.0f;
+    float left_w = fminf(336.0f, fmaxf(288.0f, floorf(cw * 0.35f)));
     float right_x = cx + left_w + 16.0f;
     float right_w = cw - left_w - 16.0f;
     float body_h = ch - 44.0f;
@@ -3148,45 +3718,205 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
     ui_fill_round_rect(&g_app.ren, cx, top_y, left_w, body_h, 8.0f, pal->card_bg);
     ui_draw_round_rect(&g_app.ren, cx, top_y, left_w, body_h, 8.0f, pal->card_border, 1.0f);
 
-    if (g_app.backup_group_count == 0) {
-        ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_HIST_EMPTY), cx + 12, top_y + 30, left_w - 24, 30,
-                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        return;
+    // A2: Compact 38px left panel header — inline 4-icon view switcher + sort-only trigger
+    float seg_x = cx + 8.0f;
+    float seg_y = top_y + 5.0f;
+    float seg_h = 28.0f;
+    float ib_w = 30.0f;
+    float ib_h = 24.0f;
+    float ib_gap = 2.0f;
+    float seg_w = 4.0f + 4.0f * ib_w + 3.0f * ib_gap;
+    D2D1_COLOR_F seg_bg = pal->is_dark ? (D2D1_COLOR_F){1,1,1,0.04f} : (D2D1_COLOR_F){0,0,0,0.04f};
+    ui_fill_round_rect(&g_app.ren, seg_x, seg_y, seg_w, seg_h, 6.0f, seg_bg);
+    ui_draw_round_rect(&g_app.ren, seg_x, seg_y, seg_w, seg_h, 6.0f, pal->layer_border, 1.0f);
+    for (int mode = 0; mode < 4; ++mode) {
+        float bx_m = seg_x + 2.0f + (float)mode * (ib_w + ib_gap);
+        float by_m = seg_y + 2.0f;
+        bool active_m = ((int)g_app.cfg.restore_view_mode == mode);
+        bool hov_m = is_hovered(bx_m, by_m, ib_w, ib_h);
+        if (active_m) {
+            ui_fill_round_rect(&g_app.ren, bx_m, by_m, ib_w, ib_h, 4.5f, pal->nav_active);
+            ui_draw_round_rect(&g_app.ren, bx_m, by_m, ib_w, ib_h, 4.5f, pal->accent, 1.0f);
+        } else if (hov_m) {
+            ui_fill_round_rect(&g_app.ren, bx_m, by_m, ib_w, ib_h, 4.5f, pal->ctrl_hover);
+        }
+        D2D1_COLOR_F ic_m = active_m ? pal->accent : (hov_m ? pal->text_primary : pal->text_secondary);
+        draw_restore_view_icon(mode, bx_m, by_m, ib_w, ib_h, ic_m);
+        add_hit(bx_m, by_m, ib_w, ib_h, ACT_SET_RESTORE_VIEW, mode, nullptr);
     }
 
-    int left_hit_start = g_app.hit_count;
-    ui_push_clip(&g_app.ren, cx + 2, top_y + 4, left_w - 4, body_h - 8);
-    float gy = top_y + 8.0f - g_app.scroll_restore_left;
-    for (size_t i = 0; i < g_app.backup_group_count; ++i) {
-        const SvBackupGameGroup *g = &g_app.backups[i];
-        if (gy + 54 >= top_y && gy <= top_y + body_h) {
-            bool sel = ((int)i == g_app.selected_restore_group);
-            bool hov = is_hovered(cx + 6, gy, left_w - 12, 54);
-            if (sel || hov) {
-                ui_fill_round_rect(&g_app.ren, cx + 6, gy, left_w - 12, 54, 6.0f, sel ? pal->nav_active : pal->nav_hover);
-            }
-            if (sel) {
-                ui_fill_round_rect(&g_app.ren, cx + 8, gy + 13, 3.0f, 28, 1.5f, pal->accent);
-            }
+    int cur_cat = restore_sort_category(g_app.cfg.restore_sort_mode);
+    bool is_up = restore_sort_is_asc_arrow(g_app.cfg.restore_sort_mode);
+    const char *cat_lbl = restore_sort_cat_label(cur_cat);
+    float trig_tw = ui_measure_text_width(&g_app.ren, g_app.ren.tf_caption_bold, cat_lbl);
+    float max_trig_w = fmaxf(80.0f, left_w - (8.0f + seg_w + 10.0f + 8.0f));
+    float trig_w = fminf(max_trig_w, ceilf(trig_tw) + 32.0f);
+    float trig_x = cx + left_w - trig_w - 8.0f;
+    float trig_y = top_y + 5.0f;
+    float trig_h = 28.0f;
+    bool trig_hov = !g_app.restore_popover_open && is_hovered(trig_x, trig_y, trig_w, trig_h);
+    if (g_app.restore_popover_open || trig_hov) {
+        ui_fill_round_rect(&g_app.ren, trig_x, trig_y, trig_w, trig_h, 5.5f,
+                           g_app.restore_popover_open ? pal->nav_active : pal->nav_hover);
+    }
+    if (g_app.restore_popover_open) {
+        ui_draw_round_rect(&g_app.ren, trig_x, trig_y, trig_w, trig_h, 5.5f, pal->accent, 1.0f);
+    }
+    D2D1_COLOR_F trig_fg = g_app.restore_popover_open ? pal->accent : (trig_hov ? pal->text_primary : pal->text_secondary);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, cat_lbl,
+                 trig_x + 8.0f, trig_y, fmaxf(20.0f, trig_w - 26.0f), trig_h,
+                 trig_fg, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_restore_sort_arrow(trig_x + trig_w - 11.0f, trig_y + trig_h * 0.5f, is_up,
+                            g_app.restore_popover_open ? pal->accent : trig_fg);
+    add_hit(trig_x, trig_y, trig_w, trig_h, ACT_TOGGLE_RESTORE_POPOVER, 0, nullptr);
+    g_app.restore_pop_anchor_r = cx + left_w - 8.0f;
+    g_app.restore_pop_anchor_y = top_y + 38.0f;
 
+    ui_draw_line(&g_app.ren, cx + 1.0f, top_y + 38.0f, cx + left_w - 1.0f, top_y + 38.0f, pal->divider, 1.0f);
+
+    float list_top = top_y + 40.0f;
+    float list_h = body_h - 44.0f;
+    if (list_h < 0.0f) list_h = 0.0f;
+    RestoreLeftMetrics m = get_restore_left_metrics(left_w);
+    int total_rows = (matched_cnt > 0) ? (int)((matched_cnt + (size_t)m.cols - 1) / (size_t)m.cols) : 0;
+    float left_content_h = (float)total_rows * m.row_stride + 12.0f;
+    g_app.restore_left_x = cx;
+    g_app.restore_left_w = left_w;
+    g_app.restore_left_list_h = list_h;
+    g_app.restore_left_content_h = left_content_h;
+    float max_l = left_content_h - list_h;
+    if (max_l < 0.0f) max_l = 0.0f;
+    if (g_app.scroll_restore_left < 0.0f) g_app.scroll_restore_left = 0.0f;
+    if (g_app.scroll_restore_left > max_l) g_app.scroll_restore_left = max_l;
+
+    if (g_app.backup_group_count == 0) {
+        g_app.anim.restore_sel_init = false;
+        ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_HIST_EMPTY),
+                     cx + 12.0f, list_top + 26.0f, left_w - 24.0f, 36.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else if (matched_cnt == 0) {
+        g_app.anim.restore_sel_init = false;
+        ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_HIST_NO_MATCH),
+                     cx + 12.0f, list_top + 26.0f, left_w - 24.0f, 36.0f,
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        int left_hit_start = g_app.hit_count;
+        ui_push_clip(&g_app.ren, cx + 2.0f, list_top, left_w - 4.0f, list_h);
+
+        // Spring-sliding active pill for list modes
+        if (m.cols == 1 && sel_visual_rank >= 0) {
+            float target_y = (float)sel_visual_rank * m.row_stride;
+            if (!g_app.anim.restore_sel_init || g_app.anim.restore_sel_snap || !anim_system_enabled()) {
+                g_app.anim.restore_sel_y = target_y;
+                g_app.anim.restore_sel_target = target_y;
+                g_app.anim.restore_sel_vel = 0.0f;
+                g_app.anim.restore_sel_init = true;
+                g_app.anim.restore_sel_snap = false;
+            } else if (fabsf(g_app.anim.restore_sel_target - target_y) > 0.5f) {
+                g_app.anim.restore_sel_target = target_y;
+                anim_kick();
+            }
+            float pill_y = list_top + 6.0f + g_app.anim.restore_sel_y - g_app.scroll_restore_left;
+            if (pill_y + m.cell_h >= list_top && pill_y <= list_top + list_h) {
+                bool compact = (g_app.cfg.restore_view_mode == SV_RVIEW_COMPACT_LIST);
+                float bar_w = compact ? 3.0f : 3.5f;
+                float bar_h = compact ? 18.0f : 36.0f;
+                float bar_y = pill_y + (m.cell_h - bar_h) * 0.5f;
+                ui_fill_round_rect(&g_app.ren, cx + 6.0f, pill_y, left_w - 12.0f, m.cell_h, 6.0f, pal->nav_active);
+                ui_fill_round_rect(&g_app.ren, cx + 8.0f, bar_y, bar_w, bar_h, bar_w * 0.5f, pal->accent);
+            }
+        } else {
+            g_app.anim.restore_sel_init = false;
+        }
+
+        int shown_idx = 0;
+        for (size_t k = 0; k < g_app.restore_order_count; ++k) {
+            size_t i = g_app.restore_order[k];
+            if (i >= g_app.backup_group_count) continue;
+            const SvBackupGameGroup *g = &g_app.backups[i];
             char gdisp[SV_MAX_NAME];
             backup_group_display_name(g, gdisp, sizeof(gdisp));
-            const PosterSlot *ps = find_poster_slot_by_id(g->game_id);
-            draw_poster_artwork(ps, gdisp, cx + 16, gy + 5, 32, 44, 4.0f);
+            if (!restore_group_matches_search(g, gdisp)) continue;
 
-            ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, gdisp, cx + 56, gy + 7, left_w - 68, 20,
-                         pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            char meta[64], sz[32];
-            sv_format_size(g->total_size, sz, sizeof(sz));
-            snprintf(meta, sizeof(meta), "%zu · %s", g->version_count, sz);
-            ui_draw_text(&g_app.ren, g_app.ren.tf_caption, meta, cx + 56, gy + 29, left_w - 68, 18,
-                         pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            add_hit(cx + 6, gy, left_w - 12, 54, ACT_SELECT_RESTORE_GAME, (int)i, nullptr);
+            int row_i = shown_idx / m.cols;
+            int col_i = shown_idx % m.cols;
+            ++shown_idx;
+
+            float gx = cx + m.pad_x + (float)col_i * (m.cell_w + m.gap_x);
+            float gy = list_top + 6.0f + (float)row_i * m.row_stride - g_app.scroll_restore_left;
+            if (gy + m.cell_h < list_top || gy > list_top + list_h) continue;
+
+            bool sel = ((int)i == g_app.selected_restore_group);
+            bool hov = !g_app.restore_popover_open && is_hovered(gx, gy, m.cell_w, m.cell_h);
+
+            if (g_app.cfg.restore_view_mode == SV_RVIEW_COMPACT_LIST) {
+                if (!sel && hov) {
+                    ui_fill_round_rect(&g_app.ren, gx, gy, m.cell_w, m.cell_h, 6.0f, pal->nav_hover);
+                }
+                char vcnt[16];
+                snprintf(vcnt, sizeof(vcnt), "%zu", g->version_count);
+                float vw = ui_measure_text_width(&g_app.ren, g_app.ren.tf_caption, vcnt) + 12.0f;
+                if (vw < 28.0f) vw = 28.0f;
+                ui_draw_text(&g_app.ren, sel ? g_app.ren.tf_body_bold : g_app.ren.tf_body, gdisp,
+                             gx + 12.0f, gy, m.cell_w - vw - 20.0f, m.cell_h,
+                             sel ? pal->text_primary : pal->text_secondary,
+                             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, vcnt,
+                             gx + m.cell_w - vw - 6.0f, gy, vw, m.cell_h,
+                             pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else if (g_app.cfg.restore_view_mode == SV_RVIEW_SMALL_GRID ||
+                       g_app.cfg.restore_view_mode == SV_RVIEW_LARGE_GRID) {
+                bool is_large = (g_app.cfg.restore_view_mode == SV_RVIEW_LARGE_GRID);
+                float pad_p = is_large ? 3.0f : 2.0f;
+                if (sel || hov) {
+                    ui_fill_round_rect(&g_app.ren, gx, gy, m.cell_w, m.cell_h, 7.0f,
+                                       sel ? pal->nav_active : pal->nav_hover);
+                }
+                if (sel) {
+                    ui_draw_round_rect(&g_app.ren, gx, gy, m.cell_w, m.cell_h, 7.0f, pal->accent, 1.8f);
+                }
+                const PosterSlot *ps = find_poster_slot_by_id(g->game_id);
+                draw_poster_artwork(ps, gdisp, gx + pad_p, gy + pad_p, m.poster_w, m.poster_h, 5.0f);
+                ui_draw_round_rect(&g_app.ren, gx + pad_p, gy + pad_p, m.poster_w, m.poster_h, 5.0f,
+                                   (D2D1_COLOR_F){1.0f, 1.0f, 1.0f, 0.10f}, 1.0f);
+                if (is_large) {
+                    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, gdisp,
+                                 gx + 6.0f, gy + pad_p + m.poster_h + 4.0f, m.cell_w - 12.0f, 20.0f,
+                                 pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    char meta[64], sz[32];
+                    sv_format_size(g->total_size, sz, sizeof(sz));
+                    snprintf(meta, sizeof(meta), "%zu · %s", g->version_count, sz);
+                    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, meta,
+                                 gx + 6.0f, gy + pad_p + m.poster_h + 24.0f, m.cell_w - 12.0f, 16.0f,
+                                 pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                } else {
+                    ui_draw_text(&g_app.ren, sel ? g_app.ren.tf_caption_bold : g_app.ren.tf_caption, gdisp,
+                                 gx + 5.0f, gy + pad_p + m.poster_h + 3.0f, m.cell_w - 10.0f, 19.0f,
+                                 sel ? pal->text_primary : pal->text_secondary,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+            } else {
+                // SV_RVIEW_LIST: 72px row with 44x64 poster
+                if (!sel && hov) {
+                    ui_fill_round_rect(&g_app.ren, gx, gy, m.cell_w, m.cell_h, 6.0f, pal->nav_hover);
+                }
+                const PosterSlot *ps = find_poster_slot_by_id(g->game_id);
+                draw_poster_artwork(ps, gdisp, cx + 14.0f, gy + 4.0f, 44.0f, 64.0f, 5.0f);
+                ui_draw_round_rect(&g_app.ren, cx + 14.0f, gy + 4.0f, 44.0f, 64.0f, 5.0f,
+                                   (D2D1_COLOR_F){1.0f, 1.0f, 1.0f, 0.10f}, 1.0f);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, gdisp, cx + 68.0f, gy + 15.0f, left_w - 80.0f, 22.0f,
+                             pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                char meta[64], sz[32];
+                sv_format_size(g->total_size, sz, sizeof(sz));
+                snprintf(meta, sizeof(meta), "%zu · %s", g->version_count, sz);
+                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, meta, cx + 68.0f, gy + 39.0f, left_w - 80.0f, 20.0f,
+                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            add_hit(gx, gy, m.cell_w, m.cell_h, ACT_SELECT_RESTORE_GAME, (int)i, nullptr);
         }
-        gy += 58.0f;
+        ui_pop_clip(&g_app.ren);
+        clip_hits_range(left_hit_start, cx + 2.0f, list_top, left_w - 4.0f, list_h);
     }
-    ui_pop_clip(&g_app.ren);
-    clip_hits_range(left_hit_start, cx + 2, top_y + 4, left_w - 4, body_h - 8);
 
     if (g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int)g_app.backup_group_count) {
         const SvBackupGameGroup *g = &g_app.backups[g_app.selected_restore_group];
@@ -3205,63 +3935,129 @@ static void draw_tab_restore(const UiPalette *pal, float cx, float cy, float cw,
         g_app.tab_viewport_h[TAB_RESTORE] = body_h - 38.0f;
         ui_push_clip(&g_app.ren, right_x, top_y + 38, right_w, body_h - 38);
 
+        double ver_now = g_app.anim.restore_ver_enter_active ? anim_now_s() : 0.0;
+        bool ver_two_row = (right_w < 500.0f);
+        float card_h = ver_two_row ? 88.0f : 70.0f;
+        float row_stride = ver_two_row ? 96.0f : 78.0f;
         float vy = top_y + 40.0f - g_app.scroll_y[TAB_RESTORE];
         for (size_t j = 0; j < g->version_count; ++j) {
             const SvBackupVersion *v = &g->versions[j];
-            if (vy + 76 >= top_y + 38 && vy <= top_y + body_h) {
-                bool vsel = ((int)j == g_app.selected_restore_version);
-                bool vhov = is_hovered(right_x, vy, right_w - 8, 70);
-                ui_fill_round_rect(&g_app.ren, right_x, vy, right_w - 8, 70, 7.0f,
-                                   vsel ? pal->nav_active : (vhov ? pal->card_hover : pal->card_bg));
-                ui_draw_round_rect(&g_app.ren, right_x, vy, right_w - 8, 70, 7.0f,
-                                   vsel ? pal->accent : pal->card_border, vsel ? 1.5f : 1.0f);
-
-                const char *pin_lbl = v->is_permanent ? sv_tr(STR_HIST_UNPIN) : sv_tr(STR_HIST_PIN);
-                const char *dir_lbl = sv_tr(STR_HIST_OPEN_DIR);
-                const char *zip_lbl = sv_tr(STR_HIST_EXPORT_ZIP);
-                const char *rst_lbl = sv_tr(STR_HIST_RESTORE_BTN);
-                const char *del_lbl = sv_tr(STR_HIST_DELETE);
-
-                float w_del = ui_btn_w(g_app.ren.tf_body, del_lbl, 18.0f, 52.0f);
-                float w_rst = ui_btn_w(g_app.ren.tf_body_bold, rst_lbl, 22.0f, 68.0f);
-                float w_zip = ui_btn_w(g_app.ren.tf_body, zip_lbl, 18.0f, 56.0f);
-                float w_dir = ui_btn_w(g_app.ren.tf_body, dir_lbl, 18.0f, 64.0f);
-                float w_pin = ui_btn_w(g_app.ren.tf_body, pin_lbl, 18.0f, 56.0f);
-                float all_bw = w_pin + w_dir + w_zip + w_rst + w_del + 24.0f;
-                float bx = right_x + right_w - 14.0f - all_bw;
-                add_hit(right_x, vy, fmaxf(120.0f, bx - right_x - 8.0f), 70, ACT_SELECT_RESTORE_VER, (int)j, nullptr);
-
-                char disp_time[32];
-                sv_format_version_display(v->version_id, disp_time, sizeof(disp_time));
-                ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_time, right_x + 14, vy + 10, 186, 22,
-                             pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                if (v->is_permanent) {
-                    float pw = ui_btn_w(g_app.ren.tf_caption_bold, sv_tr(STR_HIST_PIN), 16.0f, 46.0f);
-                    draw_badge(pal, right_x + 202, vy + 11, pw, 20, sv_tr(STR_HIST_PIN), pal->warning,
-                               (D2D1_COLOR_F){ pal->warning.r, pal->warning.g, pal->warning.b, 0.16f });
+            if (vy + row_stride >= top_y + 38 && vy <= top_y + body_h) {
+                float vt = 1.0f;
+                if (g_app.anim.restore_ver_enter_active) {
+                    size_t s_idx = j < 8 ? j : 7;
+                    double el = ver_now - g_app.anim.restore_ver_enter_t0 - (double)s_idx * 0.04;
+                    if (el <= 0.0) vt = 0.0f;
+                    else if (el >= 0.22) vt = 1.0f;
+                    else vt = anim_ease_out_cubic((float)(el / 0.22));
                 }
+                float rvy = vy + (1.0f - vt) * 8.0f;
+                if (vt > 0.02f) {
+                    bool vsel = ((int)j == g_app.selected_restore_version);
+                    bool vhov = !g_app.restore_popover_open && is_hovered(right_x, rvy, right_w - 8, card_h);
+                    D2D1_COLOR_F vbg = vsel ? pal->nav_active : (vhov ? pal->card_hover : pal->card_bg);
+                    D2D1_COLOR_F vbrd = vsel ? pal->accent : pal->card_border;
+                    D2D1_COLOR_F vfg1 = pal->text_primary;
+                    D2D1_COLOR_F vfg2 = pal->text_secondary;
+                    vbg.a *= vt; vbrd.a *= vt; vfg1.a *= vt; vfg2.a *= vt;
+                    ui_fill_round_rect(&g_app.ren, right_x, rvy, right_w - 8, card_h, 7.0f, vbg);
+                    ui_draw_round_rect(&g_app.ren, right_x, rvy, right_w - 8, card_h, 7.0f, vbrd, vsel ? 1.5f : 1.0f);
 
-                char sz[32];
-                sv_format_size(v->size_bytes, sz, sizeof(sz));
-                ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sz, right_x + 14, vy + 36, fmaxf(120.0f, bx - right_x - 24.0f), 20,
-                             pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    const char *pin_lbl = v->is_permanent ? sv_tr(STR_HIST_UNPIN) : sv_tr(STR_HIST_PIN);
+                    const char *dir_lbl = sv_tr(STR_HIST_OPEN_DIR);
+                    const char *zip_lbl = sv_tr(STR_HIST_EXPORT_ZIP);
+                    const char *rst_lbl = sv_tr(STR_HIST_RESTORE_BTN);
+                    const char *del_lbl = sv_tr(STR_HIST_DELETE);
 
-                float cur_bx = bx;
-                draw_button(pal, cur_bx, vy + 20, w_pin, 30, pin_lbl, false, false, ACT_PIN_VERSION, (int)j, nullptr);
-                cur_bx += w_pin + 6.0f;
-                draw_button(pal, cur_bx, vy + 20, w_dir, 30, dir_lbl, false, false, ACT_OPEN_BACKUP_DIR, (int)j, nullptr);
-                cur_bx += w_dir + 6.0f;
-                draw_button(pal, cur_bx, vy + 20, w_zip, 30, zip_lbl, false, false, ACT_EXPORT_VERSION_ZIP, (int)j, nullptr);
-                cur_bx += w_zip + 6.0f;
-                draw_button(pal, cur_bx, vy + 20, w_rst, 30, rst_lbl, true, false, ACT_RESTORE_VERSION, (int)j, nullptr);
-                cur_bx += w_rst + 6.0f;
-                draw_button(pal, cur_bx, vy + 20, w_del, 30, del_lbl, false, true, ACT_DEL_VERSION, (int)j, nullptr);
+                    float bpad = ver_two_row ? 14.0f : 18.0f;
+                    float bgap = ver_two_row ? 5.0f : 6.0f;
+                    float w_del = ui_btn_w(g_app.ren.tf_body, del_lbl, bpad, 46.0f);
+                    float w_rst = ui_btn_w(g_app.ren.tf_body_bold, rst_lbl, bpad + 4.0f, 58.0f);
+                    float w_zip = ui_btn_w(g_app.ren.tf_body, zip_lbl, bpad, 48.0f);
+                    float w_dir = ui_btn_w(g_app.ren.tf_body, dir_lbl, bpad, 56.0f);
+                    float w_pin = ui_btn_w(g_app.ren.tf_body, pin_lbl, bpad, 48.0f);
+                    float all_bw = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
+                    float max_bw = fmaxf(120.0f, right_w - 32.0f);
+                    if (all_bw > max_bw) {
+                        float sc = max_bw / all_bw;
+                        w_pin = floorf(w_pin * sc);
+                        w_dir = floorf(w_dir * sc);
+                        w_zip = floorf(w_zip * sc);
+                        w_rst = floorf(w_rst * sc);
+                        w_del = floorf(w_del * sc);
+                        all_bw = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
+                    }
+
+                    char disp_time[32], sz[32];
+                    sv_format_version_display(v->version_id, disp_time, sizeof(disp_time));
+                    sv_format_size(v->size_bytes, sz, sizeof(sz));
+
+                    if (ver_two_row) {
+                        add_hit(right_x, rvy, right_w - 8, 42.0f, ACT_SELECT_RESTORE_VER, (int)j, nullptr);
+                        float sz_w = fmaxf(68.0f, ui_measure_text_width(&g_app.ren, g_app.ren.tf_caption, sz) + 10.0f);
+                        float time_w = fmaxf(80.0f, right_w - 36.0f - sz_w);
+                        ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_time, right_x + 12.0f, rvy + 10.0f, time_w, 22.0f,
+                                     vfg1, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (v->is_permanent) {
+                            float pw = ui_btn_w(g_app.ren.tf_caption_bold, sv_tr(STR_HIST_PIN), 14.0f, 42.0f);
+                            D2D1_COLOR_F pfg = pal->warning;
+                            D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
+                            pfg.a *= vt;
+                            draw_badge(pal, right_x + right_w - 20.0f - sz_w - pw - 6.0f, rvy + 11.0f, pw, 20.0f, sv_tr(STR_HIST_PIN), pfg, pbg);
+                        }
+                        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sz, right_x + right_w - 20.0f - sz_w, rvy + 10.0f, sz_w, 22.0f,
+                                     vfg2, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (vt > 0.25f) {
+                            float cur_bx = right_x + right_w - 18.0f - all_bw;
+                            float by = rvy + 46.0f;
+                            draw_button(pal, cur_bx, by, w_pin, 28.0f, pin_lbl, false, false, ACT_PIN_VERSION, (int)j, nullptr);
+                            cur_bx += w_pin + bgap;
+                            draw_button(pal, cur_bx, by, w_dir, 28.0f, dir_lbl, false, false, ACT_OPEN_BACKUP_DIR, (int)j, nullptr);
+                            cur_bx += w_dir + bgap;
+                            draw_button(pal, cur_bx, by, w_zip, 28.0f, zip_lbl, false, false, ACT_EXPORT_VERSION_ZIP, (int)j, nullptr);
+                            cur_bx += w_zip + bgap;
+                            draw_button(pal, cur_bx, by, w_rst, 28.0f, rst_lbl, true, false, ACT_RESTORE_VERSION, (int)j, nullptr);
+                            cur_bx += w_rst + bgap;
+                            draw_button(pal, cur_bx, by, w_del, 28.0f, del_lbl, false, true, ACT_DEL_VERSION, (int)j, nullptr);
+                        }
+                    } else {
+                        float bx = right_x + right_w - 14.0f - all_bw;
+                        add_hit(right_x, rvy, fmaxf(120.0f, bx - right_x - 8.0f), card_h, ACT_SELECT_RESTORE_VER, (int)j, nullptr);
+                        ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, disp_time, right_x + 14, rvy + 10, 186, 22,
+                                     vfg1, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (v->is_permanent) {
+                            float pw = ui_btn_w(g_app.ren.tf_caption_bold, sv_tr(STR_HIST_PIN), 16.0f, 46.0f);
+                            D2D1_COLOR_F pfg = pal->warning;
+                            D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
+                            pfg.a *= vt;
+                            draw_badge(pal, right_x + 202, rvy + 11, pw, 20, sv_tr(STR_HIST_PIN), pfg, pbg);
+                        }
+                        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sz, right_x + 14, rvy + 36, fmaxf(120.0f, bx - right_x - 24.0f), 20,
+                                     vfg2, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (vt > 0.25f) {
+                            float cur_bx = bx;
+                            draw_button(pal, cur_bx, rvy + 20, w_pin, 30, pin_lbl, false, false, ACT_PIN_VERSION, (int)j, nullptr);
+                            cur_bx += w_pin + bgap;
+                            draw_button(pal, cur_bx, rvy + 20, w_dir, 30, dir_lbl, false, false, ACT_OPEN_BACKUP_DIR, (int)j, nullptr);
+                            cur_bx += w_dir + bgap;
+                            draw_button(pal, cur_bx, rvy + 20, w_zip, 30, zip_lbl, false, false, ACT_EXPORT_VERSION_ZIP, (int)j, nullptr);
+                            cur_bx += w_zip + bgap;
+                            draw_button(pal, cur_bx, rvy + 20, w_rst, 30, rst_lbl, true, false, ACT_RESTORE_VERSION, (int)j, nullptr);
+                            cur_bx += w_rst + bgap;
+                            draw_button(pal, cur_bx, rvy + 20, w_del, 30, del_lbl, false, true, ACT_DEL_VERSION, (int)j, nullptr);
+                        }
+                    }
+                }
             }
-            vy += 78.0f;
+            vy += row_stride;
         }
         ui_pop_clip(&g_app.ren);
         clip_hits_range(ver_hit_start, right_x, top_y + 38, right_w, body_h - 38);
-        g_app.content_h[TAB_RESTORE] = g->version_count * 78.0f + 20.0f;
+        g_app.content_h[TAB_RESTORE] = g->version_count * row_stride + 20.0f;
+    } else {
+        ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_HIST_SELECT_GAME),
+                     right_x, top_y + 40.0f, right_w, fmaxf(60.0f, body_h - 80.0f),
+                     pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 }
 
@@ -3461,7 +4257,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
     const char *top_act_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL)
                               ? sv_tr(STR_CLOUD_UPLOAD_ALL) : sv_tr(STR_CLOUD_SYNC_ALL);
     wchar_t top_icon = busy ? 0xE895 : ((g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? 0xE898 : 0xE895);
-    float cta_w = ui_btn_w(g_app.ren.tf_body_bold, top_act_lbl, 44.0f, 124.0f);
+    float cta_w = ui_icon_btn_w(g_app.ren.tf_body_bold, top_act_lbl, 124.0f);
     float cta_x = bx + bw - cta_w;
     draw_button_ex(pal, cta_x, cy + 3.0f, cta_w, 32.0f, top_act_lbl,
                    top_icon, busy ? g_app.anim.sync_spin_deg : 0.0f,
@@ -3654,19 +4450,19 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                              pal->success, pal->success, pal->success_bg);
         }
 
-        // Subtitle
+        // Subtitle + Right controls: compute w_run first so subtitle never collides
+        const char *run_lbl = sv_tr(STR_SCHED_RUN_NOW);
+        float w_run = g_app.cfg.scheduled_sync_enabled ? ui_icon_btn_w(g_app.ren.tf_body, run_lbl, 102.0f) : 0.0f;
         const char *act_desc = (g_app.cfg.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR)
                                    ? sv_tr(STR_SCHED_ACT_BIDIR)
                                    : (g_app.cfg.scheduled_action == SV_SCHED_CLOUD_UPLOAD_ONLY
                                           ? sv_tr(STR_SCHED_ACT_UP_ONLY)
                                           : sv_tr(STR_SCHED_ACT_BACKUP_UP));
-        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, act_desc, col_x, y + 38.0f, col_w - 220.0f, 18.0f,
+        float sub_w = fmaxf(120.0f, col_w - (g_app.cfg.scheduled_sync_enabled ? (w_run + 88.0f) : 80.0f));
+        ui_draw_text(&g_app.ren, g_app.ren.tf_caption, act_desc, col_x, y + 38.0f, sub_w, 18.0f,
                      pal->text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Right controls: [Run Now] (when enabled) + Toggle
         if (g_app.cfg.scheduled_sync_enabled) {
-            const char *run_lbl = sv_tr(STR_SCHED_RUN_NOW);
-            float w_run = ui_btn_w(g_app.ren.tf_body, run_lbl, 34.0f, 88.0f);
             draw_button_ex(pal, bx + bw - 60.0f - w_run - 12.0f, y + 19.0f, w_run, 30.0f,
                            run_lbl, 0xE768, 0.0f, 0.0f, false, false, ACT_RUN_SCHED_NOW, 0, nullptr);
         }
@@ -3841,10 +4637,10 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
             float act_y = y + 80.0f;
             float btn_accent = ht;
             const char *up_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
-            float w_up = ui_btn_w(g_app.ren.tf_body_bold, up_lbl, 38.0f, 96.0f);
+            float w_up = ui_icon_btn_w(g_app.ren.tf_body_bold, up_lbl, 104.0f);
             float w_tst = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
             if (gd_local) {
-                float w_opn = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 54.0f, 132.0f);
+                float w_opn = ui_icon_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 132.0f);
                 float w_chg = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_CHANGE_DIR), 26.0f, 88.0f);
                 draw_button_ex(pal, col_x, act_y, w_opn, 32.0f, sv_tr(STR_CLOUD_OPEN_FOLDER), 0xE838, 0.0f, 0.0f, false, false, ACT_OPEN_GD_DIR, 0, nullptr);
                 draw_button_ex(pal, col_x + w_opn + 8.0f, act_y, w_chg, 32.0f, sv_tr(STR_CLOUD_CHANGE_DIR), 0, 0.0f, 0.0f, false, false, ACT_PICK_GD_DIR, 0, nullptr);
@@ -3861,7 +4657,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                                0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_GD, 0, nullptr);
             } else {
                 float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
-                float w_con = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 38.0f, 118.0f);
+                float w_con = ui_icon_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 118.0f);
                 draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_GD_DIR, 0, nullptr);
                 draw_button_ex(pal, bx + bw - w_con - 20.0f, act_y, w_con, 32.0f, sv_tr(STR_CLOUD_CONNECT), 0xE8A7, 0.0f,
                                btn_accent > 0.35f ? btn_accent : 0.35f, false, false, ACT_QUICK_GD, 0, nullptr);
@@ -3910,7 +4706,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                 float w_imp = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_IMPORT_JSON), 22.0f, 108.0f);
                 draw_button_ex(pal, bx + 20.0f, ay + 132.0f, w_imp, 28.0f, sv_tr(STR_CLOUD_IMPORT_JSON), 0, 0.0f, 0.0f, false, false, ACT_IMPORT_GD_JSON, 0, nullptr);
                 if (g_app.cfg.gdrive.account_email[0] || gd_local) {
-                    float w_dis = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 34.0f, 96.0f);
+                    float w_dis = ui_icon_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 102.0f);
                     draw_button_ex(pal, bx + bw - w_dis - 20.0f, ay + 132.0f, w_dis, 28.0f, sv_tr(STR_CLOUD_DISCONNECT), 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_GD, 0, nullptr);
                 }
                 ui_pop_clip(&g_app.ren);
@@ -3999,10 +4795,10 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
             float act_y = y + 80.0f;
             float btn_accent = ht;
             const char *up_lbl = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
-            float w_up = ui_btn_w(g_app.ren.tf_body_bold, up_lbl, 38.0f, 96.0f);
+            float w_up = ui_icon_btn_w(g_app.ren.tf_body_bold, up_lbl, 104.0f);
             float w_tst = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
             if (od_local) {
-                float w_opn = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 54.0f, 132.0f);
+                float w_opn = ui_icon_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_OPEN_FOLDER), 132.0f);
                 float w_chg = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_CHANGE_DIR), 26.0f, 88.0f);
                 draw_button_ex(pal, col_x, act_y, w_opn, 32.0f, sv_tr(STR_CLOUD_OPEN_FOLDER), 0xE838, 0.0f, 0.0f, false, false, ACT_OPEN_OD_DIR, 0, nullptr);
                 draw_button_ex(pal, col_x + w_opn + 8.0f, act_y, w_chg, 32.0f, sv_tr(STR_CLOUD_CHANGE_DIR), 0, 0.0f, 0.0f, false, false, ACT_PICK_OD_DIR, 0, nullptr);
@@ -4019,7 +4815,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                                0xE898, 0.0f, btn_accent, false, false, ACT_SYNC_OD, 0, nullptr);
             } else {
                 float w_bnd = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_BIND_LOCAL), 22.0f, 108.0f);
-                float w_con = ui_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 38.0f, 118.0f);
+                float w_con = ui_icon_btn_w(g_app.ren.tf_body_bold, sv_tr(STR_CLOUD_CONNECT), 118.0f);
                 draw_button_ex(pal, col_x, act_y, w_bnd, 32.0f, sv_tr(STR_CLOUD_BIND_LOCAL), 0, 0.0f, 0.0f, false, false, ACT_PICK_OD_DIR, 0, nullptr);
                 draw_button_ex(pal, bx + bw - w_con - 20.0f, act_y, w_con, 32.0f, sv_tr(STR_CLOUD_CONNECT), 0xE8A7, 0.0f,
                                btn_accent > 0.35f ? btn_accent : 0.35f, false, false, ACT_QUICK_OD, 0, nullptr);
@@ -4059,7 +4855,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
                 draw_toggle(pal, bx + bw - 60.0f, ay + 82.0f, g_app.cfg.onedrive.force_api_mode, ACT_TOGGLE_OD_FORCE_API, 0, nullptr);
 
                 if (g_app.cfg.onedrive.account_email[0] || od_local) {
-                    float w_dis = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 34.0f, 96.0f);
+                    float w_dis = ui_icon_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_DISCONNECT), 102.0f);
                     draw_button_ex(pal, bx + bw - w_dis - 20.0f, ay + 116.0f, w_dis, 28.0f, sv_tr(STR_CLOUD_DISCONNECT), 0xE711, 0.0f, 0.0f, true, true, ACT_DISCONNECT_OD, 0, nullptr);
                 }
                 ui_pop_clip(&g_app.ren);
@@ -4174,7 +4970,7 @@ static void draw_tab_cloud(const UiPalette *pal, float cx, float cy, float cw, f
 
             // Bottom row: DPAPI security hint (left) + Test & Save/Backup (right)
             const char *wd_up = (g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL) ? sv_tr(STR_CLOUD_UPLOAD_NOW) : sv_tr(STR_CLOUD_SYNC_NOW);
-            float w_wdu = ui_btn_w(g_app.ren.tf_body_bold, wd_up, 38.0f, 100.0f);
+            float w_wdu = ui_icon_btn_w(g_app.ren.tf_body_bold, wd_up, 104.0f);
             float w_wdt = ui_btn_w(g_app.ren.tf_body, sv_tr(STR_CLOUD_TEST_CONN), 22.0f, 84.0f);
             ui_draw_icon(&g_app.ren, 0xE72E, bx + 18.0f, fy + 174.0f, 16.0f, 20.0f, pal->text_tertiary);
             ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sv_tr(STR_CLOUD_WD_DPAPI_HINT),
@@ -4337,11 +5133,15 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
         draw_button(pal, cx + 26.0f + w_ag, y + 66, w_pa, 30, p_lbl,
                     false, false, ACT_AGENT_PAUSE_RESUME, 0, nullptr);
     }
+    const char *ht_lbl = sv_tr(STR_TRAY_HIDE_WINDOW);
+    float w_ht = ui_btn_w(g_app.ren.tf_body, ht_lbl, 26.0f, 110.0f);
+    draw_button(pal, cx + cw - w_ht - 24.0f, y + 66, w_ht, 30, ht_lbl,
+                false, false, ACT_HIDE_TO_TRAY, 0, nullptr);
     y += 124.0f;
 
     // 2. General, Language, Appearance & Backup Strategy Card
-    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 294, 8.0f, pal->card_bg);
-    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 294, 8.0f, pal->card_border, 1.0f);
+    ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 330, 8.0f, pal->card_bg);
+    ui_draw_round_rect(&g_app.ren, cx, y, cw - 8, 330, 8.0f, pal->card_border, 1.0f);
     ui_draw_text(&g_app.ren, g_app.ren.tf_heading, sv_tr(STR_SET_GENERAL_CARD), cx + 16, y + 12, 340, 24,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -4386,11 +5186,17 @@ static void draw_tab_settings(const UiPalette *pal, float cx, float cy, float cw
     ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_ALL_ACCOUNTS), cx + 318, y + 186, 232, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw_toggle(pal, cx + 556, y + 187, g_app.cfg.backup_all_accounts, ACT_TOGGLE_ALL_ACCOUNTS, 0, nullptr);
 
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_MAX_BACKUPS), cx + 16.0f, y + 230.0f, 260.0f, 28.0f,
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_CLOSE_TO_TRAY), cx + 16, y + 222, 224, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 244, y + 223, g_app.cfg.close_to_tray, ACT_TOGGLE_CLOSE_TO_TRAY, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_HIDE_TRAY), cx + 318, y + 222, 232, 22, pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw_toggle(pal, cx + 556, y + 223, g_app.cfg.hide_tray_icon, ACT_TOGGLE_HIDE_TRAY, 0, nullptr);
+
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body, sv_tr(STR_SET_MAX_BACKUPS), cx + 16.0f, y + 266.0f, 260.0f, 28.0f,
                  pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw_textbox(pal, EDIT_MAX_BACKUPS, cx + 280.0f, y + 230.0f, 64.0f, 28.0f, "5",
-                 y + 258.0f > cy + 40.0f && y + 230.0f < cy + ch);
-    y += 310.0f;
+    draw_textbox(pal, EDIT_MAX_BACKUPS, cx + 280.0f, y + 266.0f, 64.0f, 28.0f, "5",
+                 y + 294.0f > cy + 40.0f && y + 266.0f < cy + ch);
+    y += 346.0f;
 
     // 3. Log Retention Card (~/GameSaver/logs — days + total MB)
     ui_fill_round_rect(&g_app.ren, cx, y, cw - 8, 86, 8.0f, pal->card_bg);
@@ -4511,6 +5317,62 @@ static void draw_progress_banner(const UiPalette *pal, float x, float y, float w
                            ov_den > 0 ? (float)ov_num / (float)ov_den : 0.0f, pal->success);
 }
 
+static void draw_restore_popover_overlay(const UiPalette *pal) {
+    if (!g_app.restore_popover_open || g_app.tab != TAB_RESTORE) return;
+
+    float pop_w = 208.0f;
+    float pop_h = 8.0f + 20.0f + 4.0f * 34.0f + 6.0f;
+    float pop_x = g_app.restore_pop_anchor_r - pop_w;
+    if (pop_x < 12.0f) pop_x = 12.0f;
+    if (pop_x + pop_w > g_app.win_w - 12.0f) pop_x = g_app.win_w - 12.0f - pop_w;
+    float pop_y = g_app.restore_pop_anchor_y;
+    if (pop_y + pop_h > g_app.win_h - 12.0f) pop_y = g_app.win_h - 12.0f - pop_h;
+
+    add_hit(0.0f, 0.0f, g_app.win_w, g_app.win_h, ACT_CLOSE_RESTORE_POPOVER, 0, nullptr);
+    // Keep the inline view controls above the dismiss layer, below the menu.
+    for (int i = 0, count = g_app.hit_count; i < count; ++i) {
+        const HitBox *hit = &g_app.hits[i];
+        if (hit->act == ACT_SET_RESTORE_VIEW)
+            add_hit(hit->x, hit->y, hit->w, hit->h, hit->act, hit->idx, nullptr);
+    }
+
+    D2D1_COLOR_F sh_col = { 0.0f, 0.0f, 0.0f, pal->is_dark ? 0.45f : 0.18f };
+    ui_fill_round_rect(&g_app.ren, pop_x + 2.0f, pop_y + 4.0f, pop_w, pop_h, 8.0f, sh_col);
+
+    D2D1_COLOR_F pop_bg = pal->is_dark
+                              ? (D2D1_COLOR_F){ 0.145f, 0.155f, 0.185f, 1.0f }
+                              : (D2D1_COLOR_F){ 0.99f, 0.99f, 1.00f, 1.0f };
+    ui_fill_round_rect(&g_app.ren, pop_x, pop_y, pop_w, pop_h, 8.0f, pop_bg);
+    ui_draw_round_rect(&g_app.ren, pop_x, pop_y, pop_w, pop_h, 8.0f, pal->ctrl_border, 1.0f);
+    add_hit(pop_x, pop_y, pop_w, pop_h, ACT_RESTORE_POPOVER_NOOP, 0, nullptr);
+
+    float ry = pop_y + 8.0f;
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption_bold, sv_tr(STR_HIST_SORT_BY),
+                 pop_x + 14.0f, ry, pop_w - 28.0f, 18.0f,
+                 pal->text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ry += 20.0f;
+
+    int cur_cat = restore_sort_category(g_app.cfg.restore_sort_mode);
+    bool is_up = restore_sort_is_asc_arrow(g_app.cfg.restore_sort_mode);
+    for (int cat = 0; cat < 4; ++cat) {
+        bool active = (cat == cur_cat);
+        bool hov = is_hovered(pop_x + 6.0f, ry, pop_w - 12.0f, 32.0f);
+        if (hov || active) {
+            ui_fill_round_rect(&g_app.ren, pop_x + 6.0f, ry, pop_w - 12.0f, 32.0f, 5.0f,
+                               hov ? pal->ctrl_hover : pal->nav_active);
+        }
+        D2D1_COLOR_F fg = active ? pal->accent : (hov ? pal->text_primary : pal->text_secondary);
+        ui_draw_text(&g_app.ren, active ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
+                     restore_sort_cat_label(cat), pop_x + 14.0f, ry, pop_w - 46.0f, 32.0f,
+                     fg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (active) {
+            draw_restore_sort_arrow(pop_x + pop_w - 20.0f, ry + 16.0f, is_up, pal->accent);
+        }
+        add_hit(pop_x + 6.0f, ry, pop_w - 12.0f, 32.0f, ACT_SET_RESTORE_SORT_CAT, cat, nullptr);
+        ry += 34.0f;
+    }
+}
+
 void ui_app_on_paint(void) {
     if (!ui_renderer_begin(&g_app.ren)) return;
 
@@ -4579,55 +5441,67 @@ void ui_app_on_paint(void) {
                  cls_hov ? (D2D1_COLOR_F){1,1,1,1} : tb_fg);
     add_hit(w - cap_w, 0, cap_w, 40, ACT_CAPTION_CLOSE, 0, nullptr);
 
-    // 2. NavigationView Left Pane (208px, transparent over Mica)
-    float nav_w = 208.0f;
-    static const struct { SvStrId str_id; wchar_t icon; } nav_items[6] = {
-        {STR_NAV_LIBRARY,  0xE7FC},
-        {STR_NAV_HISTORY,  0xE81C},
-        {STR_NAV_CUSTOM,   0xE8EC},
-        {STR_NAV_CLOUD,    0xE753},
-        {STR_NAV_LOGS,     0xE9F9},
-        {STR_NAV_SETTINGS, 0xE713},
-    };
+    // 2. NavigationView Left Pane (slim dynamic width, transparent over Mica)
+    const char *ag_title = g_app.agent_status.connected
+        ? (g_app.agent_status.paused ? sv_tr(STR_AGENT_PAUSED) : sv_tr(STR_AGENT_RUNNING))
+        : sv_tr(STR_AGENT_STOPPED);
+    char sub_ag[64];
+    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "%d %s", g_app.agent_status.watched_games, sv_tr(STR_UNIT_GAMES));
+    else sv_strlcpy(sub_ag, sv_tr(STR_AGENT_CLICK_SETUP), sizeof(sub_ag));
+
+    float max_nav_tw = 0.0f;
+    for (int s = 0; s < 6; ++s) {
+        float nw = ui_measure_text_width(&g_app.ren, g_app.ren.tf_body_bold, sv_tr(k_nav_order[s].str_id));
+        if (nw > max_nav_tw) max_nav_tw = nw;
+    }
+    float ag_tw1 = ui_measure_text_width(&g_app.ren, g_app.ren.tf_body_bold, ag_title);
+    float ag_tw2 = ui_measure_text_width(&g_app.ren, g_app.ren.tf_caption, sub_ag);
+    float need_nav = 44.0f + ceilf(max_nav_tw) + 18.0f;
+    float need_ag  = 32.0f + ceilf(fmaxf(ag_tw1, ag_tw2)) + 18.0f;
+    float nav_w = fminf(204.0f, fmaxf(152.0f, fmaxf(need_nav, need_ag)));
+
     D2D1_COLOR_F nav_accent = ui_lerp_color(pal.text_tertiary, pal.accent, ft);
-    for (int i = 0; i < 6; ++i) {
-        float ny = anim_nav_item_y(i);
-        bool active = ((int)g_app.tab == i);
+    for (int s = 0; s < 6; ++s) {
+        float ny = 52.0f + (float)s * 40.0f;
+        bool active = (g_app.tab == k_nav_order[s].tab);
         bool hov = is_hovered(8, ny, nav_w - 16, 36);
         if (active || hov) {
             ui_fill_round_rect(&g_app.ren, 8, ny, nav_w - 16, 36, 4.0f, active ? pal.nav_active : pal.nav_hover);
         }
-        ui_draw_icon(&g_app.ren, nav_items[i].icon, 18, ny, 22, 36, active ? nav_accent : pal.text_secondary);
+        ui_draw_icon(&g_app.ren, k_nav_order[s].icon, 16, ny, 22, 36, active ? nav_accent : pal.text_secondary);
         ui_draw_text(&g_app.ren, active ? g_app.ren.tf_body_bold : g_app.ren.tf_body,
-                     sv_tr(nav_items[i].str_id), 48, ny, nav_w - 60, 36,
+                     sv_tr(k_nav_order[s].str_id), 44, ny, nav_w - 56, 36,
                      active ? pal.text_primary : pal.text_secondary,
                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        add_hit(8, ny, nav_w - 16, 36, ACT_NAV_TAB, i, nullptr);
+        add_hit(8, ny, nav_w - 16, 36, ACT_NAV_TAB, (int)k_nav_order[s].tab, nullptr);
     }
     // Animated Stretch-Slide Active Indicator Pill (3px wide, focus-aware Accent)
     float ind_h = g_app.anim.nav_bot - g_app.anim.nav_top;
     if (ind_h < 16.0f) ind_h = 16.0f;
     ui_fill_round_rect(&g_app.ren, 8.0f, g_app.anim.nav_top, 3.0f, ind_h, 1.5f, nav_accent);
 
-    // Sidebar Footer: Agent Status Card + Theme Toggle Icon
+    // Sidebar Footer: Agent Status Card + Tray/Theme Icons
     float footer_row_y = h - 38.0f;
     float pill_y = footer_row_y - 60.0f;
-    ui_fill_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 52, 8.0f, pal.card_bg);
-    ui_draw_round_rect(&g_app.ren, 12, pill_y, nav_w - 24, 52, 8.0f, pal.card_border, 1.0f);
+    ui_fill_round_rect(&g_app.ren, 10, pill_y, nav_w - 20, 52, 8.0f, pal.card_bg);
+    ui_draw_round_rect(&g_app.ren, 10, pill_y, nav_w - 20, 52, 8.0f, pal.card_border, 1.0f);
     D2D1_COLOR_F dot_col = !g_app.agent_status.connected ? pal.text_tertiary : (g_app.agent_status.paused ? pal.warning : pal.success);
-    ui_fill_circle(&g_app.ren, 26, pill_y + 19, 4.0f, dot_col);
-    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold,
-                 g_app.agent_status.connected ? (g_app.agent_status.paused ? sv_tr(STR_AGENT_PAUSED) : sv_tr(STR_AGENT_RUNNING)) : sv_tr(STR_AGENT_STOPPED),
-                 38, pill_y + 8, nav_w - 54, 20, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    char sub_ag[64];
-    if (g_app.agent_status.connected) snprintf(sub_ag, sizeof(sub_ag), "%d %s", g_app.agent_status.watched_games, sv_tr(STR_UNIT_GAMES));
-    else sv_strlcpy(sub_ag, sv_tr(STR_AGENT_CLICK_SETUP), sizeof(sub_ag));
-    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub_ag, 38, pill_y + 27, nav_w - 54, 18,
+    ui_fill_circle(&g_app.ren, 22, pill_y + 19, 4.0f, dot_col);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_body_bold, ag_title,
+                 32, pill_y + 8, nav_w - 46, 20, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    ui_draw_text(&g_app.ren, g_app.ren.tf_caption, sub_ag, 32, pill_y + 27, nav_w - 46, 18,
                  pal.text_tertiary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    add_hit(12, pill_y, nav_w - 24, 52, ACT_NAV_TAB, TAB_SETTINGS, nullptr);
+    add_hit(10, pill_y, nav_w - 20, 52, ACT_NAV_TAB, TAB_SETTINGS, nullptr);
 
-    // Subtle Sun/Moon Theme Toggle in sidebar footer (removed duplicate v1.1.0 · Win11 Mica!)
-    float th_x = nav_w - 40.0f;
+    // Subtle Hide-to-Tray & Sun/Moon Theme Toggle in sidebar footer
+    float th_x = nav_w - 38.0f;
+    float tr_x = th_x - 30.0f;
+    bool tr_hov = is_hovered(tr_x, footer_row_y, 28.0f, 28.0f);
+    if (tr_hov) ui_fill_round_rect(&g_app.ren, tr_x, footer_row_y, 28.0f, 28.0f, 4.0f, pal.nav_hover);
+    ui_draw_icon(&g_app.ren, 0xE74B, tr_x, footer_row_y, 28.0f, 28.0f,
+                 tr_hov ? pal.text_primary : pal.text_secondary);
+    add_hit(tr_x, footer_row_y, 28.0f, 28.0f, ACT_HIDE_TO_TRAY, 0, nullptr);
+
     bool th_hov = is_hovered(th_x, footer_row_y, 28.0f, 28.0f);
     if (th_hov) ui_fill_round_rect(&g_app.ren, th_x, footer_row_y, 28.0f, 28.0f, 4.0f, pal.nav_hover);
     ui_draw_icon(&g_app.ren, ui_app_is_dark() ? 0xE706 : 0xE708, th_x, footer_row_y, 28.0f, 28.0f,
@@ -4640,7 +5514,7 @@ void ui_app_on_paint(void) {
     ui_draw_round_rect(&g_app.ren, lx, ly, lw + 8.0f, lh + 8.0f, 8.0f, pal.layer_border, 1.0f);
 
     float enter_dy = (1.0f - g_app.anim.tab_enter_t) * 12.0f + (1.0f - g_app.anim.open_enter_t) * 8.0f;
-    float cx = lx + 28.0f, cy = ly + 22.0f + enter_dy, cw = lw - 48.0f, ch = lh - 34.0f;
+    float cx = lx + 24.0f, cy = ly + 22.0f + enter_dy, cw = lw - 44.0f, ch = lh - 34.0f;
     ui_push_clip(&g_app.ren, lx + 1.0f, ly + 1.0f, lw - 2.0f, lh - 2.0f);
     if (g_app.prog_visible) {
         draw_progress_banner(&pal, cx, cy, cw);
@@ -4660,6 +5534,10 @@ void ui_app_on_paint(void) {
     if (g_app.open_dd != DD_NONE) {
         if (!g_app.open_dd_seen) g_app.open_dd = DD_NONE;
         else draw_dropdown_overlay(&pal);
+    }
+    if (g_app.restore_popover_open) {
+        if (g_app.tab != TAB_RESTORE) g_app.restore_popover_open = false;
+        else draw_restore_popover_overlay(&pal);
     }
 
     // 4. InfoBar Toast Notification (Smooth slide-in / fade-out)
@@ -4688,6 +5566,7 @@ void ui_app_on_paint(void) {
 // ======================================================================
 static void sync_edits_from_state(void) {
     set_edit_text_utf8(EDIT_SEARCH, g_app.search_query);
+    set_edit_text_utf8(EDIT_RESTORE_SEARCH, g_app.restore_search_query);
     set_edit_text_utf8(EDIT_CUSTOM_TITLE, g_app.custom_title);
     set_edit_text_utf8(EDIT_CUSTOM_EXE, g_app.custom_exe);
     set_edit_text_utf8(EDIT_CUSTOM_PATH, g_app.custom_path);
@@ -4734,7 +5613,10 @@ static void commit_edit_focus_loss(int prev_idx) {
 }
 
 static void set_focused_edit(int next_idx) {
-    if (next_idx >= 0) g_app.open_dd = DD_NONE;
+    if (next_idx >= 0) {
+        g_app.open_dd = DD_NONE;
+        g_app.restore_popover_open = false;
+    }
     if (g_app.focused_edit == next_idx) {
         if (next_idx >= 0) {
             g_app.caret_visible = true;
@@ -4871,7 +5753,11 @@ static void execute_hit(const HitBox *hb) {
     switch (hb->act) {
         case ACT_NAV_TAB:
             g_app.open_dd = DD_NONE;
+            g_app.restore_popover_open = false;
             if ((int)g_app.tab != hb->idx) {
+                g_app.anim.hov_card_idx = -1;
+                g_app.anim.hov_card_t = 0.0f;
+                g_app.anim.hov_card_target = 0.0f;
                 g_app.tab = (UiTab)hb->idx;
                 anim_start_nav_transition(hb->idx);
             }
@@ -4882,6 +5768,7 @@ static void execute_hit(const HitBox *hb) {
             break;
         case ACT_TOGGLE_DROPDOWN: {
             DropdownId clicked = (DropdownId)hb->idx;
+            g_app.restore_popover_open = false;
             g_app.open_dd = (g_app.open_dd == clicked) ? DD_NONE : clicked;
             break;
         }
@@ -4891,6 +5778,72 @@ static void execute_hit(const HitBox *hb) {
             break;
         case ACT_CLOSE_DROPDOWN:
             g_app.open_dd = DD_NONE;
+            break;
+        case ACT_TOGGLE_RESTORE_POPOVER:
+            g_app.open_dd = DD_NONE;
+            g_app.restore_popover_open = !g_app.restore_popover_open;
+            break;
+        case ACT_CLOSE_RESTORE_POPOVER:
+            g_app.restore_popover_open = false;
+            break;
+        case ACT_RESTORE_POPOVER_NOOP:
+            break;
+        case ACT_SET_RESTORE_SORT_CAT: {
+            int cat = hb->idx;
+            SvRestoreSortMode cur = g_app.cfg.restore_sort_mode;
+            SvRestoreSortMode next = cur;
+            switch (cat) {
+                case 0: next = (cur == SV_RSORT_BACKUP_NEW) ? SV_RSORT_BACKUP_OLD : SV_RSORT_BACKUP_NEW; break;
+                case 1: next = (cur == SV_RSORT_NAME_ASC)   ? SV_RSORT_NAME_DESC  : SV_RSORT_NAME_ASC;   break;
+                case 2: next = (cur == SV_RSORT_SIZE_DESC)  ? SV_RSORT_SIZE_ASC   : SV_RSORT_SIZE_DESC;  break;
+                case 3: next = (cur == SV_RSORT_COUNT_DESC) ? SV_RSORT_COUNT_ASC  : SV_RSORT_COUNT_DESC; break;
+                default: break;
+            }
+            g_app.cfg.restore_sort_mode = next;
+            rebuild_restore_order();
+            if (g_app.selected_restore_group >= 0) scroll_restore_group_into_view(g_app.selected_restore_group);
+            else g_app.scroll_restore_left = 0.0f;
+            sv_config_save(&g_app.cfg, nullptr);
+            break;
+        }
+        case ACT_SET_RESTORE_VIEW: {
+            int mode = hb->idx;
+            if (mode >= SV_RVIEW_COMPACT_LIST && mode <= SV_RVIEW_LARGE_GRID) {
+                g_app.restore_popover_open = false;
+                g_app.cfg.restore_view_mode = (SvRestoreViewMode)mode;
+                g_app.anim.restore_sel_snap = true;
+                if (g_app.selected_restore_group >= 0) scroll_restore_group_into_view(g_app.selected_restore_group);
+                else g_app.scroll_restore_left = 0.0f;
+                sv_config_save(&g_app.cfg, nullptr);
+            }
+            break;
+        }
+        case ACT_CLEAR_SEARCH: {
+            EditId eid = (EditId)hb->idx;
+            if (eid == EDIT_SEARCH || eid == EDIT_RESTORE_SEARCH) {
+                HIMC himc = ImmGetContext(g_app.hwnd);
+                if (himc) {
+                    ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    ImmReleaseContext(g_app.hwnd, himc);
+                }
+                set_edit_text_utf8(eid, "");
+                apply_edit_change(eid);
+            }
+            break;
+        }
+        case ACT_HIDE_TO_TRAY:
+            PostMessageW(g_app.hwnd, WM_APP_HIDE_TO_TRAY, 0, 0);
+            break;
+        case ACT_TOGGLE_CLOSE_TO_TRAY:
+            g_app.cfg.close_to_tray = !g_app.cfg.close_to_tray;
+            sv_config_save(&g_app.cfg, nullptr);
+            PostMessageW(g_app.hwnd, WM_APP_SYNC_TRAY, 0, 0);
+            break;
+        case ACT_TOGGLE_HIDE_TRAY:
+            g_app.cfg.hide_tray_icon = !g_app.cfg.hide_tray_icon;
+            sv_config_save(&g_app.cfg, nullptr);
+            notify_agent_reload_async();
+            PostMessageW(g_app.hwnd, WM_APP_SYNC_TRAY, 0, 0);
             break;
         case ACT_CAPTION_MIN:   PostMessageW(g_app.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0); break;
         case ACT_CAPTION_MAX:   PostMessageW(g_app.hwnd, WM_SYSCOMMAND, IsZoomed(g_app.hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); break;
@@ -4967,6 +5920,7 @@ static void execute_hit(const HitBox *hb) {
             }
             break;
         case ACT_JUMP_RESTORE_GAME: {
+            bool had_sel_init = g_app.anim.restore_sel_init;
             reload_backups_and_sync_state();
             char clean_id[SV_MAX_ID];
             sv_strlcpy(clean_id, hb->str_arg, sizeof(clean_id));
@@ -4978,21 +5932,44 @@ static void execute_hit(const HitBox *hb) {
                     break;
                 }
             }
-            g_app.tab = TAB_RESTORE;
+            g_app.anim.hov_card_idx = -1;
+            g_app.anim.hov_card_t = 0.0f;
+            g_app.anim.hov_card_target = 0.0f;
+            if (g_app.tab != TAB_RESTORE) {
+                g_app.tab = TAB_RESTORE;
+                anim_start_nav_transition(TAB_RESTORE);
+            }
             g_app.scroll_y[TAB_RESTORE] = 0;
             if (found_gi >= 0) {
+                char gdisp[SV_MAX_NAME];
+                backup_group_display_name(&g_app.backups[found_gi], gdisp, sizeof(gdisp));
+                bool cleared_search = false;
+                if (!restore_group_matches_search(&g_app.backups[found_gi], gdisp)) {
+                    g_app.restore_search_query[0] = '\0';
+                    set_edit_text_utf8(EDIT_RESTORE_SEARCH, "");
+                    cleared_search = true;
+                }
+                g_app.anim.restore_sel_snap = (!had_sel_init || cleared_search);
                 g_app.selected_restore_group = found_gi;
-                g_app.selected_restore_version = 0;
+                g_app.selected_restore_version = (g_app.backups[found_gi].version_count > 0) ? 0 : -1;
+                scroll_restore_group_into_view(found_gi);
+                anim_start_restore_ver_entrance();
             } else {
-                show_toast(0, "该游戏暂无本地备份记录，请先点击「立即备份」");
+                g_app.selected_restore_group = -1;
+                g_app.selected_restore_version = -1;
+                show_toast(0, sv_tr(STR_HIST_NO_GAME_BACKUP));
             }
             break;
         }
         case ACT_SELECT_RESTORE_GAME:
-            g_app.selected_restore_group = hb->idx;
-            g_app.selected_restore_version = (hb->idx >= 0 && hb->idx < (int)g_app.backup_group_count &&
-                                              g_app.backups[hb->idx].version_count > 0) ? 0 : -1;
-            g_app.scroll_y[TAB_RESTORE] = 0;
+            if (hb->idx != g_app.selected_restore_group) {
+                g_app.anim.restore_sel_snap = false;
+                g_app.selected_restore_group = hb->idx;
+                g_app.selected_restore_version = (hb->idx >= 0 && hb->idx < (int)g_app.backup_group_count &&
+                                                  g_app.backups[hb->idx].version_count > 0) ? 0 : -1;
+                g_app.scroll_y[TAB_RESTORE] = 0;
+                anim_start_restore_ver_entrance();
+            }
             break;
         case ACT_SELECT_RESTORE_VER:
             g_app.selected_restore_version = hb->idx;
@@ -5710,6 +6687,9 @@ void ui_app_destroy(void) {
     g_app.log_cache = nullptr;
     free(g_app.display_order);
     g_app.display_order = nullptr;
+    free(g_app.restore_order);
+    g_app.restore_order = nullptr;
+    g_app.restore_order_count = 0;
     sv_backup_groups_free(g_app.backups, g_app.backup_group_count);
     sv_detected_games_free(g_app.detected, g_app.detected_count);
     sv_game_entries_free(g_app.custom_games, g_app.custom_count);
@@ -5800,8 +6780,9 @@ static void append_utf8_to_focused(const char *utf8) {
 }
 
 void ui_app_on_key_down(WPARAM vk) {
-    if (vk == VK_ESCAPE && g_app.open_dd != DD_NONE) {
+    if (vk == VK_ESCAPE && (g_app.open_dd != DD_NONE || g_app.restore_popover_open)) {
         g_app.open_dd = DD_NONE;
+        g_app.restore_popover_open = false;
         InvalidateRect(g_app.hwnd, nullptr, FALSE);
         return;
     }
@@ -5947,12 +6928,19 @@ void ui_app_on_ime_start(HWND hwnd) {
 
 void ui_app_on_wheel(float delta) {
     if (g_app.open_dd != DD_NONE) g_app.open_dd = DD_NONE;
-    if (g_app.tab == TAB_RESTORE && g_app.mouse_x >= 216.0f && g_app.mouse_x <= 520.0f) {
+    if (g_app.restore_popover_open) g_app.restore_popover_open = false;
+    if (g_app.tab == TAB_RESTORE &&
+        g_app.mouse_x >= g_app.restore_left_x &&
+        g_app.mouse_x <= g_app.restore_left_x + g_app.restore_left_w) {
         g_app.scroll_restore_left -= delta * 0.45f;
-        float max_l = (float)g_app.backup_group_count * 58.0f - (g_app.win_h - 160.0f);
+        float max_l = g_app.restore_left_content_h - g_app.restore_left_list_h;
         if (max_l < 0.0f) max_l = 0.0f;
         if (g_app.scroll_restore_left < 0.0f) g_app.scroll_restore_left = 0.0f;
         if (g_app.scroll_restore_left > max_l) g_app.scroll_restore_left = max_l;
+        if (g_app.anim.restore_sel_init) {
+            g_app.anim.restore_sel_y = g_app.anim.restore_sel_target;
+            g_app.anim.restore_sel_vel = 0.0f;
+        }
         InvalidateRect(g_app.hwnd, nullptr, FALSE);
         return;
     }

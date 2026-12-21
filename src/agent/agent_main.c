@@ -16,11 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WM_SV_TRAY (WM_APP + 1)
-#define ID_TRAY_OPEN   1001
-#define ID_TRAY_PAUSE  1002
-#define ID_TRAY_RELOAD 1003
-#define ID_TRAY_EXIT   1004
+#define WM_SV_TRAY         (WM_APP + 1)
+#define WM_SV_SYNC_TRAY    (WM_APP + 2)
+#define ID_TRAY_OPEN       1001
+#define ID_TRAY_PAUSE      1002
+#define ID_TRAY_RELOAD     1003
+#define ID_TRAY_EXIT       1004
+#define ID_TRAY_HIDE_UI    1005
+#define ID_TRAY_HIDE_ICON  1006
 
 typedef struct ActiveSession {
     DWORD pid;
@@ -47,6 +50,7 @@ typedef struct AgentState {
     volatile LONG sched_force_flag;
     HWND hwnd;
     NOTIFYICONDATAW nid;
+    bool tray_added;
 
     SvConfig cfg;
     SvLauncherInfo launcher;
@@ -65,6 +69,26 @@ typedef struct AgentState {
 } AgentState;
 
 static AgentState g_agent;
+static UINT g_msg_activate = 0;
+static UINT g_msg_hide_main = 0;
+static UINT g_msg_quit_main = 0;
+static UINT g_msg_reload_cfg = 0;
+static UINT g_msg_taskbar_created = 0;
+
+static void sync_agent_tray_icon(void) {
+    if (!g_agent.hwnd) return;
+    EnterCriticalSection(&g_agent.lock);
+    bool hide = g_agent.cfg.hide_tray_icon;
+    LeaveCriticalSection(&g_agent.lock);
+    if (hide && g_agent.tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_agent.nid);
+        g_agent.tray_added = false;
+    } else if (!hide && !g_agent.tray_added) {
+        if (Shell_NotifyIconW(NIM_ADD, &g_agent.nid)) {
+            g_agent.tray_added = true;
+        }
+    }
+}
 
 static void agent_log(const char *fmt, ...) {
     char msg[512];
@@ -108,7 +132,10 @@ static void agent_log(const char *fmt, ...) {
 }
 
 static void show_tray_balloon(const char *title, const char *body) {
-    if (!g_agent.cfg.monitor_notify || !g_agent.hwnd) return;
+    EnterCriticalSection(&g_agent.lock);
+    bool skip = !g_agent.cfg.monitor_notify || g_agent.cfg.hide_tray_icon;
+    LeaveCriticalSection(&g_agent.lock);
+    if (skip || !g_agent.tray_added || !g_agent.hwnd) return;
     NOTIFYICONDATAW nid = g_agent.nid;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
@@ -138,6 +165,7 @@ static void reload_watch_list(bool force_rescan) {
         EnterCriticalSection(&g_agent.lock);
         g_agent.cfg = new_cfg;
         LeaveCriticalSection(&g_agent.lock);
+        if (g_agent.hwnd) PostMessageW(g_agent.hwnd, WM_SV_SYNC_TRAY, 0, 0);
         return;
     }
 
@@ -174,6 +202,7 @@ static void reload_watch_list(bool force_rescan) {
     g_agent.last_mon_prefs_mtime = mon_mt;
     LeaveCriticalSection(&g_agent.lock);
 
+    if (g_agent.hwnd) PostMessageW(g_agent.hwnd, WM_SV_SYNC_TRAY, 0, 0);
     sv_detected_games_free(old_watched, old_watched_cnt);
     HeapCompact(GetProcessHeap(), 0);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
@@ -652,7 +681,7 @@ static DWORD WINAPI pipe_server_thread(LPVOID param) {
                 WriteFile(pipe, reply, (DWORD)strlen(reply), &wr, nullptr);
             }
         }
-        DisconnectNamedPipe(pipe);
+        // This instance is never reused. Disconnect would discard unread replies.
         CloseHandle(pipe);
     }
     return 0;
@@ -669,35 +698,96 @@ static void launch_main_ui(void) {
     }
 }
 
+static void activate_or_launch_main_ui(void) {
+    HWND main_hwnd = FindWindowW(L"GameSaverMainWindowClass", nullptr);
+    if (main_hwnd) {
+        DWORD prev_pid = 0;
+        GetWindowThreadProcessId(main_hwnd, &prev_pid);
+        AllowSetForegroundWindow(prev_pid ? prev_pid : ASFW_ANY);
+        if (g_msg_activate != 0) {
+            PostMessageW(main_hwnd, g_msg_activate, 0, 0);
+        } else {
+            ShowWindow(main_hwnd, IsIconic(main_hwnd) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(main_hwnd);
+        }
+    } else {
+        launch_main_ui();
+    }
+}
+
 static LRESULT CALLBACK agent_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_SV_TRAY) {
-        if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
-            launch_main_ui();
-        } else if (LOWORD(lParam) == WM_RBUTTONUP) {
+    if (msg == WM_SV_SYNC_TRAY) {
+        sync_agent_tray_icon();
+        return 0;
+    } else if (g_msg_taskbar_created != 0 && msg == g_msg_taskbar_created) {
+        g_agent.tray_added = false;
+        sync_agent_tray_icon();
+        return 0;
+    } else if (msg == WM_SV_TRAY) {
+        UINT ev = LOWORD(lParam);
+        if (ev == WM_LBUTTONDBLCLK) {
+            activate_or_launch_main_ui();
+        } else if (ev == WM_LBUTTONUP) {
+            HWND main_hwnd = FindWindowW(L"GameSaverMainWindowClass", nullptr);
+            if (main_hwnd && (!IsWindowVisible(main_hwnd) || IsIconic(main_hwnd))) {
+                activate_or_launch_main_ui();
+            }
+        } else if (ev == WM_RBUTTONUP) {
             POINT pt;
             GetCursorPos(&pt);
+            HWND main_hwnd = FindWindowW(L"GameSaverMainWindowClass", nullptr);
+            bool main_shown = main_hwnd && IsWindowVisible(main_hwnd) && !IsIconic(main_hwnd);
             HMENU menu = CreatePopupMenu();
+            if (main_shown) {
+                AppendMenuW(menu, MF_STRING, ID_TRAY_HIDE_UI, L"隐藏主界面到托盘");
+            }
             AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"打开 Game Saver 主界面");
             bool is_paused = InterlockedCompareExchange(&g_agent.paused, 0, 0) != 0;
             AppendMenuW(menu, MF_STRING, ID_TRAY_PAUSE, is_paused ? L"恢复后台自动运行" : L"暂停后台自动运行");
             AppendMenuW(menu, MF_STRING, ID_TRAY_RELOAD, L"刷新游戏列表");
+            AppendMenuW(menu, MF_STRING, ID_TRAY_HIDE_ICON, L"隐藏托盘图标");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出后台自动运行");
+            AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出 Game Saver");
             SetForegroundWindow(hwnd);
             int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
-            if (cmd == ID_TRAY_OPEN) launch_main_ui();
-            else if (cmd == ID_TRAY_PAUSE) InterlockedExchange(&g_agent.paused, is_paused ? 0 : 1);
-            else if (cmd == ID_TRAY_RELOAD) { InterlockedExchange(&g_agent.reload_flag, 2); if (g_agent.wake_event) SetEvent(g_agent.wake_event); }
-            else if (cmd == ID_TRAY_EXIT) {
+            if (cmd == ID_TRAY_HIDE_UI) {
+                if (main_hwnd && g_msg_hide_main != 0) PostMessageW(main_hwnd, g_msg_hide_main, 0, 0);
+            } else if (cmd == ID_TRAY_OPEN) {
+                activate_or_launch_main_ui();
+            } else if (cmd == ID_TRAY_PAUSE) {
+                InterlockedExchange(&g_agent.paused, is_paused ? 0 : 1);
+            } else if (cmd == ID_TRAY_RELOAD) {
+                InterlockedExchange(&g_agent.reload_flag, 2);
+                if (g_agent.wake_event) SetEvent(g_agent.wake_event);
+            } else if (cmd == ID_TRAY_HIDE_ICON) {
+                SvConfig cfg;
+                sv_config_load(&cfg, nullptr);
+                cfg.hide_tray_icon = true;
+                sv_config_save(&cfg, nullptr);
+                sv_strlist_free(&cfg.install_override_ids);
+                sv_strlist_free(&cfg.install_override_paths);
+                EnterCriticalSection(&g_agent.lock);
+                g_agent.cfg.hide_tray_icon = true;
+                LeaveCriticalSection(&g_agent.lock);
+                sync_agent_tray_icon();
+                if (main_hwnd && g_msg_reload_cfg != 0) PostMessageW(main_hwnd, g_msg_reload_cfg, 0, 0);
+            } else if (cmd == ID_TRAY_EXIT) {
+                if (main_hwnd && !IsWindowVisible(main_hwnd) && g_msg_quit_main != 0) {
+                    PostMessageW(main_hwnd, g_msg_quit_main, 0, 0);
+                }
                 InterlockedExchange(&g_agent.stop_flag, 1);
                 if (g_agent.wake_event) SetEvent(g_agent.wake_event);
-                PostQuitMessage(0);
+                DestroyWindow(hwnd);
             }
         }
         return 0;
     } else if (msg == WM_DESTROY) {
-        Shell_NotifyIconW(NIM_DELETE, &g_agent.nid);
+        if (g_agent.tray_added) {
+            Shell_NotifyIconW(NIM_DELETE, &g_agent.nid);
+            g_agent.tray_added = false;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -729,9 +819,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
 
     memset(&g_agent, 0, sizeof(g_agent));
     InitializeCriticalSection(&g_agent.lock);
+    sv_config_load(&g_agent.cfg, nullptr);
     g_agent.wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     sv_launcher_init(&g_agent.launcher);
     sv_gamedb_init(&g_agent.db);
+
+    g_msg_activate = RegisterWindowMessageW(L"GameSaver.ActivateMainWindow");
+    g_msg_hide_main = RegisterWindowMessageW(L"GameSaver.HideMainWindow");
+    g_msg_quit_main = RegisterWindowMessageW(L"GameSaver.QuitMainWindow");
+    g_msg_reload_cfg = RegisterWindowMessageW(L"GameSaver.ReloadUiConfig");
+    g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSEXW wc = {
         .cbSize = sizeof(wc),
@@ -752,7 +849,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     g_agent.nid.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
     if (!g_agent.nid.hIcon) g_agent.nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
     wcscpy(g_agent.nid.szTip, L"Game Saver 后台自动运行");
-    Shell_NotifyIconW(NIM_ADD, &g_agent.nid);
+    sync_agent_tray_icon();
 
     HANDLE hm = CreateThread(nullptr, 0, monitor_thread, nullptr, 0, nullptr);
     HANDLE hp = CreateThread(nullptr, 0, pipe_server_thread, nullptr, 0, nullptr);

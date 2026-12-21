@@ -1,14 +1,78 @@
 #include "ui_app.h"
 #include "sv_agent_ipc.h"
+#include "sv_config.h"
 
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
 
+#define WM_UI_TRAY           (WM_APP + 1)
+#define ID_UI_TRAY_OPEN      2101
+#define ID_UI_TRAY_HIDE_ICON 2102
+#define ID_UI_TRAY_EXIT      2103
+
 static float g_dpi_scale = 1.0f;
 static UINT g_msg_activate = 0;
+static UINT g_msg_hide_main = 0;
+static UINT g_msg_quit_main = 0;
+static UINT g_msg_reload_cfg = 0;
+static UINT g_msg_taskbar_created = 0;
 static int g_nc_pressed = 0;
+static HINSTANCE g_hinst = nullptr;
+static NOTIFYICONDATAW g_ui_nid = {0};
+static bool g_ui_tray_added = false;
+static bool g_force_quit = false;
+
+static bool is_agent_mutex_alive(void) {
+    char mutex_name[128];
+    sv_agent_scoped_name(SV_AGENT_MUTEX_NAME, mutex_name, sizeof(mutex_name));
+    HANDLE h = OpenMutexA(SYNCHRONIZE, FALSE, mutex_name);
+    if (h) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+static void remove_ui_fallback_tray(void) {
+    if (g_ui_tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_ui_nid);
+        g_ui_tray_added = false;
+    }
+}
+
+static void sync_ui_fallback_tray(HWND hwnd) {
+    bool want = !IsWindowVisible(hwnd) && !ui_app_is_tray_icon_hidden() && !is_agent_mutex_alive();
+    if (want) {
+        if (!g_ui_tray_added) {
+            if (!g_ui_nid.cbSize) {
+                g_ui_nid.cbSize = sizeof(g_ui_nid);
+                g_ui_nid.hWnd = hwnd;
+                g_ui_nid.uID = 1;
+                g_ui_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                g_ui_nid.uCallbackMessage = WM_UI_TRAY;
+                g_ui_nid.hIcon = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+                if (!g_ui_nid.hIcon) g_ui_nid.hIcon = LoadIconW(g_hinst, MAKEINTRESOURCEW(101));
+                if (!g_ui_nid.hIcon) g_ui_nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+                wcscpy(g_ui_nid.szTip, L"Game Saver");
+            }
+            g_ui_nid.hWnd = hwnd;
+            if (Shell_NotifyIconW(NIM_ADD, &g_ui_nid)) {
+                g_ui_tray_added = true;
+            }
+        }
+    } else {
+        remove_ui_fallback_tray();
+    }
+}
+
+static void restore_main_window(HWND hwnd) {
+    remove_ui_fallback_tray();
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+}
 
 static int get_resize_border_y(HWND hwnd) {
     UINT dpi = GetDpiForWindow(hwnd);
@@ -18,13 +82,28 @@ static int get_resize_border_y(HWND hwnd) {
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_msg_activate != 0 && msg == g_msg_activate) {
-        if (IsIconic(hwnd)) {
-            ShowWindow(hwnd, SW_RESTORE);
-        } else if (!IsWindowVisible(hwnd)) {
-            ShowWindow(hwnd, SW_SHOW);
-        }
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
+        restore_main_window(hwnd);
+        return 0;
+    }
+    if (g_msg_hide_main != 0 && msg == g_msg_hide_main) {
+        ShowWindow(hwnd, SW_HIDE);
+        ui_app_on_minimized();
+        sync_ui_fallback_tray(hwnd);
+        return 0;
+    }
+    if (g_msg_quit_main != 0 && msg == g_msg_quit_main) {
+        g_force_quit = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (g_msg_reload_cfg != 0 && msg == g_msg_reload_cfg) {
+        ui_app_reload_tray_config();
+        sync_ui_fallback_tray(hwnd);
+        return 0;
+    }
+    if (g_msg_taskbar_created != 0 && msg == g_msg_taskbar_created) {
+        g_ui_tray_added = false;
+        sync_ui_fallback_tray(hwnd);
         return 0;
     }
     switch (msg) {
@@ -161,6 +240,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
             ui_app_on_lbutton_down((float)GET_X_LPARAM(lParam) / g_dpi_scale,
                                    (float)GET_Y_LPARAM(lParam) / g_dpi_scale);
             return 0;
@@ -210,7 +290,60 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ui_app_on_names_ready();
             return 0;
 
+        case WM_CLOSE:
+            if (!g_force_quit && ui_app_should_close_to_tray()) {
+                PostMessageW(hwnd, WM_APP_HIDE_TO_TRAY, 0, 0);
+                return 0;
+            }
+            break;
+
+        case WM_APP_HIDE_TO_TRAY:
+            ShowWindow(hwnd, SW_HIDE);
+            ui_app_on_minimized();
+            sync_ui_fallback_tray(hwnd);
+            return 0;
+
+        case WM_APP_SYNC_TRAY:
+            sync_ui_fallback_tray(hwnd);
+            return 0;
+
+        case WM_UI_TRAY: {
+            UINT ev = LOWORD(lParam);
+            if (ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP) {
+                restore_main_window(hwnd);
+            } else if (ev == WM_RBUTTONUP) {
+                POINT pt;
+                GetCursorPos(&pt);
+                HMENU menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_STRING, ID_UI_TRAY_OPEN, L"打开 Game Saver 主界面");
+                AppendMenuW(menu, MF_STRING, ID_UI_TRAY_HIDE_ICON, L"隐藏托盘图标");
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, ID_UI_TRAY_EXIT, L"退出 Game Saver");
+                SetForegroundWindow(hwnd);
+                int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                if (cmd == ID_UI_TRAY_OPEN) {
+                    restore_main_window(hwnd);
+                } else if (cmd == ID_UI_TRAY_HIDE_ICON) {
+                    SvConfig cfg;
+                    sv_config_load(&cfg, nullptr);
+                    cfg.hide_tray_icon = true;
+                    sv_config_save(&cfg, nullptr);
+                    sv_strlist_free(&cfg.install_override_ids);
+                    sv_strlist_free(&cfg.install_override_paths);
+                    ui_app_reload_tray_config();
+                    sync_ui_fallback_tray(hwnd);
+                } else if (cmd == ID_UI_TRAY_EXIT) {
+                    g_force_quit = true;
+                    DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+        }
+
         case WM_DESTROY:
+            remove_ui_fallback_tray();
             ui_app_destroy();
             PostQuitMessage(0);
             return 0;
@@ -223,7 +356,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+    g_hinst = hInst;
     g_msg_activate = RegisterWindowMessageW(L"GameSaver.ActivateMainWindow");
+    g_msg_hide_main = RegisterWindowMessageW(L"GameSaver.HideMainWindow");
+    g_msg_quit_main = RegisterWindowMessageW(L"GameSaver.QuitMainWindow");
+    g_msg_reload_cfg = RegisterWindowMessageW(L"GameSaver.ReloadUiConfig");
+    g_msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     char mutex_name[160];
     sv_agent_scoped_name("Local\\GameSaverMainUIMutex", mutex_name, sizeof(mutex_name));

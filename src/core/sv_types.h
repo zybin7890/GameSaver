@@ -20,7 +20,7 @@ static_assert(sizeof(void *) == 8, "SaveVault requires 64-bit pointers");
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.1.1"
+#define SV_APP_VERSION "1.1.2"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION
@@ -116,6 +116,24 @@ typedef enum SvSortMode {
     SV_SORT_SIZE_DESC = 6,
     SV_SORT_SIZE_ASC = 7,
 } SvSortMode;
+
+typedef enum SvRestoreSortMode {
+    SV_RSORT_BACKUP_NEW = 0,
+    SV_RSORT_BACKUP_OLD = 1,
+    SV_RSORT_NAME_ASC   = 2,
+    SV_RSORT_NAME_DESC  = 3,
+    SV_RSORT_SIZE_DESC  = 4,
+    SV_RSORT_SIZE_ASC   = 5,
+    SV_RSORT_COUNT_DESC = 6,
+    SV_RSORT_COUNT_ASC  = 7,
+} SvRestoreSortMode;
+
+typedef enum {
+    SV_RVIEW_COMPACT_LIST = 0,
+    SV_RVIEW_LIST = 1,
+    SV_RVIEW_SMALL_GRID = 2,
+    SV_RVIEW_LARGE_GRID = 3,
+} SvRestoreViewMode;
 
 typedef struct SvStrList {
     char **items;
@@ -277,6 +295,10 @@ typedef struct SvConfig {
     SvSyncMode sync_mode;
     SvViewMode view_mode;
     SvSortMode sort_mode;
+    SvRestoreSortMode restore_sort_mode; // History/Restore left panel sort (default SV_RSORT_BACKUP_NEW)
+    SvRestoreViewMode restore_view_mode; // History/Restore left panel view mode (default SV_RVIEW_LIST)
+    bool close_to_tray;                  // Hide main window to tray on close (default false)
+    bool hide_tray_icon;                 // Hide system tray icon (default false)
     char language[16];            // "zh_CN" or "en_US"
     SvCloudProvider active_cloud; // Primary auto-sync provider
     bool redundant_cloud_backup;  // Sync a copy to multiple enabled cloud drives (default false)

@@ -56,6 +56,10 @@ void sv_config_defaults(SvConfig *cfg) {
     cfg->sync_mode = SV_SYNC_INCREMENTAL;
     cfg->view_mode = SV_VIEW_GRID;
     cfg->sort_mode = SV_SORT_NAME_ASC;
+    cfg->restore_sort_mode = SV_RSORT_BACKUP_NEW;
+    cfg->restore_view_mode = SV_RVIEW_LIST;
+    cfg->close_to_tray = false;
+    cfg->hide_tray_icon = false;
     sv_strlcpy(cfg->language, "zh_CN", sizeof(cfg->language));
     cfg->active_cloud = SV_CLOUD_NONE;
     cfg->redundant_cloud_backup = false;
@@ -165,6 +169,22 @@ static bool config_from_cjson(SvConfig *cfg, const cJSON *root) {
         if (it->valueint >= SV_SORT_NAME_ASC && it->valueint <= SV_SORT_SIZE_ASC) {
             cfg->sort_mode = (SvSortMode)it->valueint;
         }
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "restore_sort_mode")) && cJSON_IsNumber(it)) {
+        if (it->valueint >= SV_RSORT_BACKUP_NEW && it->valueint <= SV_RSORT_COUNT_ASC) {
+            cfg->restore_sort_mode = (SvRestoreSortMode)it->valueint;
+        }
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "restore_view_mode")) && cJSON_IsNumber(it)) {
+        if (it->valueint >= SV_RVIEW_COMPACT_LIST && it->valueint <= SV_RVIEW_LARGE_GRID) {
+            cfg->restore_view_mode = (SvRestoreViewMode)it->valueint;
+        }
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "close_to_tray")) && cJSON_IsBool(it)) {
+        cfg->close_to_tray = cJSON_IsTrue(it);
+    }
+    if ((it = cJSON_GetObjectItemCaseSensitive(root, "hide_tray_icon")) && cJSON_IsBool(it)) {
+        cfg->hide_tray_icon = cJSON_IsTrue(it);
     }
     json_get_str(root, "language", cfg->language, sizeof(cfg->language));
     if ((it = cJSON_GetObjectItemCaseSensitive(root, "active_cloud")) && cJSON_IsNumber(it)) {
@@ -338,6 +358,10 @@ static cJSON *config_to_cjson(const SvConfig *cfg, bool use_dpapi, bool include_
     cJSON_AddNumberToObject(root, "sync_mode", (int)cfg->sync_mode);
     cJSON_AddNumberToObject(root, "view_mode", (int)cfg->view_mode);
     cJSON_AddNumberToObject(root, "sort_mode", (int)cfg->sort_mode);
+    cJSON_AddNumberToObject(root, "restore_sort_mode", (int)cfg->restore_sort_mode);
+    cJSON_AddNumberToObject(root, "restore_view_mode", (int)cfg->restore_view_mode);
+    cJSON_AddBoolToObject(root, "close_to_tray", cfg->close_to_tray);
+    cJSON_AddBoolToObject(root, "hide_tray_icon", cfg->hide_tray_icon);
     cJSON_AddStringToObject(root, "language", cfg->language);
     cJSON_AddNumberToObject(root, "active_cloud", (int)cfg->active_cloud);
     cJSON_AddBoolToObject(root, "redundant_cloud_backup", cfg->redundant_cloud_backup);

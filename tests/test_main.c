@@ -114,6 +114,10 @@ static void test_config_roundtrip(const char *root) {
     cfg.sync_mode = SV_SYNC_INCREMENTAL;
     cfg.view_mode = SV_VIEW_LIST;
     cfg.sort_mode = SV_SORT_BACKUP_TIME;
+    cfg.restore_sort_mode = SV_RSORT_COUNT_ASC;
+    cfg.restore_view_mode = SV_RVIEW_LARGE_GRID;
+    cfg.close_to_tray = true;
+    cfg.hide_tray_icon = true;
     cfg.webdav.enabled = true;
     sv_strlcpy(cfg.webdav.url, "https://dav.example.com/SaveVault", sizeof(cfg.webdav.url));
     sv_strlcpy(cfg.webdav.username, "tester", sizeof(cfg.webdav.username));
@@ -135,6 +139,10 @@ static void test_config_roundtrip(const char *root) {
     CHECK(loaded.sync_mode == SV_SYNC_INCREMENTAL, "sync_mode preserved");
     CHECK(loaded.view_mode == SV_VIEW_LIST, "view_mode preserved");
     CHECK(loaded.sort_mode == SV_SORT_BACKUP_TIME, "sort_mode preserved");
+    CHECK(loaded.restore_sort_mode == SV_RSORT_COUNT_ASC, "restore_sort_mode=SV_RSORT_COUNT_ASC preserved");
+    CHECK(loaded.restore_view_mode == SV_RVIEW_LARGE_GRID, "restore_view_mode=SV_RVIEW_LARGE_GRID preserved");
+    CHECK(loaded.close_to_tray == true, "close_to_tray=true preserved");
+    CHECK(loaded.hide_tray_icon == true, "hide_tray_icon=true preserved");
     CHECK(loaded.onedrive.use_local_sync && strcmp(loaded.onedrive.local_sync_dir, "C:\\FakeOneDrive") == 0,
           "use_local_sync & local_sync_dir preserved");
     CHECK(strcmp(loaded.webdav.password, "wd_secret_xyz") == 0, "WebDAV password decrypted");
@@ -165,6 +173,10 @@ static void test_config_roundtrip(const char *root) {
     SvConfig def_cfg;
     sv_config_defaults(&def_cfg);
     CHECK(!def_cfg.redundant_cloud_backup, "redundant_cloud_backup defaults to false");
+    CHECK(def_cfg.restore_sort_mode == SV_RSORT_BACKUP_NEW, "restore_sort_mode defaults to SV_RSORT_BACKUP_NEW");
+    CHECK(def_cfg.restore_view_mode == SV_RVIEW_LIST, "restore_view_mode defaults to SV_RVIEW_LIST");
+    CHECK(!def_cfg.close_to_tray, "close_to_tray defaults to false");
+    CHECK(!def_cfg.hide_tray_icon, "hide_tray_icon defaults to false");
     CHECK(def_cfg.local_backup_concurrency == 12 &&
           def_cfg.cloud_upload_concurrency == 12 &&
           def_cfg.cloud_download_concurrency == 12,
@@ -191,6 +203,21 @@ static void test_config_roundtrip(const char *root) {
     CHECK(clamped.cloud_download_concurrency == 6, "cloud_download_concurrency=6 preserved");
     CHECK(strcmp(clamped.onedrive.remote_folder, "game_saver") == 0, "Legacy unconfigured SaveVault normalized to game_saver");
     CHECK(strcmp(clamped.gdrive.remote_folder, "custom_saves") == 0, "Configured custom remote_folder slashes trimmed");
+
+    // Out-of-range restore_sort_mode and restore_view_mode fall back to defaults
+    const char *raw_rsort_low = "{\"restore_sort_mode\":-1,\"restore_view_mode\":-1}";
+    const char *raw_rsort_high = "{\"restore_sort_mode\":99,\"restore_view_mode\":99}";
+    SvConfig rsort_low, rsort_high;
+    sv_write_entire_file(clamp_path, raw_rsort_low, strlen(raw_rsort_low));
+    CHECK(sv_config_load(&rsort_low, clamp_path) &&
+          rsort_low.restore_sort_mode == SV_RSORT_BACKUP_NEW &&
+          rsort_low.restore_view_mode == SV_RVIEW_LIST,
+          "Negative restore_sort_mode/restore_view_mode fall back to defaults");
+    sv_write_entire_file(clamp_path, raw_rsort_high, strlen(raw_rsort_high));
+    CHECK(sv_config_load(&rsort_high, clamp_path) &&
+          rsort_high.restore_sort_mode == SV_RSORT_BACKUP_NEW &&
+          rsort_high.restore_view_mode == SV_RVIEW_LIST,
+          "Out-of-range high restore_sort_mode/restore_view_mode fall back to defaults");
 }
 
 static void test_placeholders_glob_and_reg(const char *root) {

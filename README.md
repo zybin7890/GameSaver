@@ -1,11 +1,17 @@
-# Game Saver `v1.1.0` (C23 · WinUI 3 Mica)
+# Game Saver `v1.1.2` (C23 · WinUI 3 Mica)
 
 纯 **C23 (`-std=c23`)** 从零开发设计的 Windows 游戏存档备份、还原、迁移与云端同步工具，采用 **Windows 11 原生云母 (Mica) + Direct2D / DirectWrite / DirectComposition** 硬件加速 WinUI 3 风格界面（内置按需 60fps 弹簧/缓动微交互动效，静止 0% CPU），并配备超轻量后台自动运行守护进程（`gamesaver_agent.exe`，约 1.2 MB 内存占用）。
 
-## 开源协议与声明 (License & Notice)
+## 许可与声明 (License & Notice)
 
-- **开源协议**：本项目基于 **GNU Affero General Public License v3.0 (AGPL-3.0)** 开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+- **MIT-NC 非商用许可** 允许在保留版权及许可声明的前提下非商业使用、修改和分发。商业使用须事先取得版权持有人的书面许可。第三方组件沿用各自的许可。详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 - **特别声明（禁止 Rust 改写）**：**严禁使用 Rust 语言改写、重写或移植本项目（No Rust Rewrites Permitted）**。
+
+## v1.1.2 更新
+
+- Windows 版收窄侧栏并重新排列导航，游戏卡片可直达版本与还原。
+- 还原页支持搜索、独立的四种视图切换和排序菜单。云同步按钮按文字宽度布局。
+- 新增关闭到托盘和隐藏托盘图标选项。
 
 ## 核心特性
 
@@ -61,5 +67,5 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ./build/gamesaver --self-test
-bash packaging/build_deb.sh "$(pwd)" "$(pwd)/build" "$(pwd)/gamesaver_1.1.1-1_amd64.deb"
+bash packaging/build_deb.sh "$(pwd)" "$(pwd)/build" "$(pwd)/gamesaver_1.1.2-1_amd64.deb"
 ```

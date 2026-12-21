@@ -28,12 +28,19 @@ bool sv_agent_send_cmd(const char *cmd, char *out_reply, size_t reply_cap) {
 
     char pipe_name[128];
     sv_agent_scoped_name(SV_AGENT_PIPE_NAME, pipe_name, sizeof(pipe_name));
-    if (!WaitNamedPipeA(pipe_name, 300)) {
-        return false;
+    // The agent creates a new instance between commands. Retry only the open,
+    // never a command that may already have been executed.
+    const ULONGLONG deadline = GetTickCount64() + 300;
+    HANDLE pipe;
+    for (;;) {
+        pipe = CreateFileA(pipe_name, GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        DWORD err = GetLastError();
+        if (err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND) return false;
+        if (GetTickCount64() >= deadline) return false;
+        Sleep(10);
     }
-    HANDLE pipe = CreateFileA(pipe_name, GENERIC_READ | GENERIC_WRITE,
-                              0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) return false;
 
     DWORD mode = PIPE_READMODE_MESSAGE;
     SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
