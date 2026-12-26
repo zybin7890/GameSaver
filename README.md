@@ -4,15 +4,15 @@
 
 Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进度带到另一台电脑。只想在本机备份，打开就能用，不用登录网盘。
 
-## 下载 v1.1.2
+## 下载 v1.1.3
 
 | 你的电脑 | 下载 | 怎么用 |
 | --- | --- | --- |
-| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.1.2/GameSaver-v1.1.2-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
-| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.1.2/GameSaver-v1.1.2-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
-| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.1.2/gamesaver_1.1.2-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.1.2-1_amd64.deb` |
+| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.1.3/GameSaver-v1.1.3-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
+| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.1.3/GameSaver-v1.1.3-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
+| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.1.3/gamesaver_1.1.3-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.1.3-1_amd64.deb` |
 
-两个 Windows 包功能一样，选一个就好。**便携版免安装，但也会把备份放在用户目录里。** 换电脑时，光拷走程序文件夹，存档不会跟着走。
+两个 Windows 包功能一样，选一个就好。各版本改动记录见 [更新日志](CHANGELOG.md)。**便携版免安装，但也会把备份放在用户目录里。** 换电脑时，光拷走程序文件夹，存档不会跟着走。
 
 ## 第一次用，先确认它找对了存档
 
@@ -49,11 +49,11 @@ Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进�
 
 Windows 上可以把上面的路径直接粘到资源管理器地址栏。如果改过目录，以「设置」里的「本地备份存储目录」为准。
 
-想在云端也留一份，可以在「云同步」里选 Google Drive、OneDrive 或 WebDAV。第一次建议先选「仅上传」，用一个小存档试一遍，确认云端能看到备份，再设定定时任务。
+想在云端也留一份，可以在「云同步」里选 Google Drive、OneDrive 或 WebDAV。第一次建议先选「仅上传」，用一个小存档试一遍，确认云端能看到备份，再设定定时任务。换到另一台电脑想拉回云端存档时，直接在 Google Drive 或 OneDrive 卡片上点「立即下载」就行；传输过程中有上下两条独立进度条，分别显示当前游戏的版本进度和总的游戏完成数。
 
 ## Linux 版
 
-Linux 版有 GTK 3 界面和命令行，能查找 Steam、Proton、Heroic、Lutris、Bottles 和 Wine 环境里的存档。终端里运行 `gamesaver scan` 扫描游戏，`gamesaver list` 查看备份。后台服务、依赖和打包步骤见 [Linux 使用说明](https://github.com/zybin7890/GameSaver/blob/v1.1.2/linux/README.md)。
+Linux 版有 GTK 3 界面和命令行，能查找 Steam、Proton、Heroic、Lutris、Bottles 和 Wine 环境里的存档。终端里运行 `gamesaver scan` 扫描游戏，`gamesaver list` 查看备份。后台服务、依赖和打包步骤见 [Linux 使用说明](https://github.com/zybin7890/GameSaver/blob/v1.1.3/linux/README.md)。
 
 <details>
 <summary>从源码构建 Windows 版</summary>

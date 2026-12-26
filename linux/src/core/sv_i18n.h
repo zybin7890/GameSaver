@@ -2,13 +2,15 @@
 
 #include "sv_types.h"
 
-typedef enum SvLang {
+typedef enum SvLang
+{
     SV_LANG_ZH_CN = 0,
     SV_LANG_EN    = 1,
     SV_LANG_COUNT = 2,
 } SvLang;
 
-typedef enum SvStrId {
+typedef enum SvStrId
+{
     STR_APP_SUBTITLE = 0,
 
     STR_NAV_LIBRARY,
@@ -123,9 +125,9 @@ typedef enum SvStrId {
     STR_COUNT
 } SvStrId;
 
-void sv_i18n_set_lang(SvLang lang);
-SvLang sv_i18n_get_lang(void);
-SvLang sv_i18n_from_code(const char *code);
-const char *sv_i18n_code(SvLang lang);
-const char *sv_i18n_display_name(SvLang lang);
-const char *sv_tr(SvStrId id);
+void        sv_i18n_set_lang ( SvLang lang );
+SvLang      sv_i18n_get_lang ( void );
+SvLang      sv_i18n_from_code ( const char* code );
+const char* sv_i18n_code ( SvLang lang );
+const char* sv_i18n_display_name ( SvLang lang );
+const char* sv_tr ( SvStrId id );

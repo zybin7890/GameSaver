@@ -1,6 +1,6 @@
 # GameSaver Linux (64-bit C23 / GTK3)
 
-Native 64-bit Linux port (`-std=c23 -m64`) of **GameSaver v1.1.2** for Debian, Ubuntu, and Kubuntu (`amd64`).
+Native 64-bit Linux port (`-std=c23 -m64`) of **GameSaver v1.1.3** for Debian, Ubuntu, and Kubuntu (`amd64`).
 
 ## Features
 
@@ -21,6 +21,6 @@ cd linux
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
-bash packaging/build_deb.sh "$(pwd)" "$(pwd)/build" "$(pwd)/gamesaver_1.1.2-1_amd64.deb"
-sudo apt install ./gamesaver_1.1.2-1_amd64.deb
+bash packaging/build_deb.sh "$(pwd)" "$(pwd)/build" "$(pwd)/gamesaver_1.1.3-1_amd64.deb"
+sudo apt install ./gamesaver_1.1.3-1_amd64.deb
 ```

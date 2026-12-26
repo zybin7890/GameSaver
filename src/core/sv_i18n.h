@@ -2,7 +2,8 @@
 
 #include "sv_types.h"
 
-typedef enum SvLang {
+typedef enum SvLang
+{
     SV_LANG_ZH_CN = 0,
     SV_LANG_EN    = 1,
     SV_LANG_JA    = 2,
@@ -12,7 +13,8 @@ typedef enum SvLang {
     SV_LANG_COUNT = 6,
 } SvLang;
 
-typedef enum SvStrId {
+typedef enum SvStrId
+{
     STR_APP_SUBTITLE = 0,
 
     // Navigation (6 tabs — Claude Opus 5.5 High unified IA)
@@ -112,6 +114,7 @@ typedef enum SvStrId {
     STR_CLOUD_CONNECT,
     STR_CLOUD_TEST_CONN,
     STR_CLOUD_UPLOAD_NOW,
+    STR_CLOUD_DOWNLOAD_NOW,
     STR_CLOUD_SYNC_NOW,
     STR_CLOUD_ADVANCED,
     STR_CLOUD_USE_OAUTH,
@@ -221,13 +224,26 @@ typedef enum SvStrId {
     STR_SET_HIDE_TRAY,
     STR_TRAY_HIDE_WINDOW,
 
+    STR_AUTO_BK_TITLE,
+    STR_AUTO_BK_MODE_IMM,
+    STR_AUTO_BK_MODE_SCHED,
+    STR_AUTO_BK_PILL_IMM,
+    STR_AUTO_BK_PILL_IMM_LOCAL,
+    STR_AUTO_BK_SUB_IMM,
+    STR_AUTO_BK_SUB_SCHED,
+    STR_CLOUD_HERO_SUB_SCHED,
+    STR_CLOUD_MODE_WEB_OAUTH,
+    STR_CLOUD_GD_WEB_AUTH_BTN,
+    STR_CLOUD_WEB_REAUTH_BTN,
+    STR_CLOUD_GD_WEB_UNAUTH_DESC,
+
     STR_COUNT
 } SvStrId;
 
-void sv_i18n_set_lang(SvLang lang);
-SvLang sv_i18n_get_lang(void);
-SvLang sv_i18n_from_code(const char *code);
-const char *sv_i18n_code(SvLang lang);
-const char *sv_i18n_display_name(SvLang lang);
-const wchar_t *sv_i18n_locale_w(SvLang lang);
-const char *sv_tr(SvStrId id);
+void           sv_i18n_set_lang ( SvLang lang );
+SvLang         sv_i18n_get_lang ( void );
+SvLang         sv_i18n_from_code ( const char* code );
+const char*    sv_i18n_code ( SvLang lang );
+const char*    sv_i18n_display_name ( SvLang lang );
+const wchar_t* sv_i18n_locale_w ( SvLang lang );
+const char*    sv_tr ( SvStrId id );

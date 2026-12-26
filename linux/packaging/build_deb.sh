@@ -5,7 +5,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="${1:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BUILD_DIR="${2:-$SRC_DIR/build}"
-OUT_DEB="${3:-$SRC_DIR/gamesaver_1.1.2-1_amd64.deb}"
+OUT_DEB="${3:-$SRC_DIR/gamesaver_1.1.3-1_amd64.deb}"
 STAGE="$BUILD_DIR/deb-stage"
 
 pick_file() {
@@ -64,7 +64,7 @@ install -m 0644 "$NOTICE_PATH" "$STAGE/usr/share/doc/gamesaver/NOTICE"
 cat > "$STAGE/usr/share/doc/gamesaver/copyright" << 'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: gamesaver
-Source: GameSaver v1.1.2 (Linux x86_64 C23 port)
+Source: GameSaver v1.1.3 (Linux x86_64 C23 port)
 
 Files: *
 Copyright: 2026 GameSaver Contributors
@@ -78,7 +78,7 @@ DEPS="libc6 (>= 2.38), libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-
 
 cat > "$STAGE/DEBIAN/control" << EOF
 Package: gamesaver
-Version: 1.1.2-1
+Version: 1.1.3-1
 Section: utils
 Priority: optional
 Architecture: amd64
