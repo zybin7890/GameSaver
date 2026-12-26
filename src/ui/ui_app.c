@@ -319,6 +319,7 @@ typedef struct AppState
     float              restore_pop_anchor_y;
     int                selected_restore_group;
     int                selected_restore_version;
+    char               selected_restore_ver_id[ 64 ];
     SvAgentStatus      agent_status;
 
     char search_query[ 128 ];
@@ -1514,6 +1515,18 @@ static void apply_edit_change ( EditId id )
                 g_app.selected_restore_group = first_match;
                 g_app.selected_restore_version =
                     ( first_match >= 0 && g_app.backups[ first_match ].version_count > 0 ) ? 0 : -1;
+                if ( g_app.selected_restore_version >= 0 )
+                {
+                    sv_strlcpy (
+                        g_app.selected_restore_ver_id,
+                        g_app.backups[ first_match ].versions[ 0 ].version_id,
+                        sizeof ( g_app.selected_restore_ver_id )
+                    );
+                }
+                else
+                {
+                    g_app.selected_restore_ver_id[ 0 ] = '\0';
+                }
                 g_app.scroll_y[ TAB_RESTORE ] = 0;
                 if ( first_match >= 0 )
                     anim_start_restore_ver_entrance ();
@@ -2833,6 +2846,43 @@ static void scroll_restore_group_into_view ( int group_idx )
         g_app.scroll_restore_left = max_l;
 }
 
+static size_t count_game_backups_in_state ( const char* game_id )
+{
+    if ( !game_id || !game_id[ 0 ] )
+        return 0;
+    char clean_id[ SV_MAX_ID ];
+    sv_strlcpy ( clean_id, game_id, sizeof ( clean_id ) );
+    for ( char* p = clean_id; *p; ++p )
+    {
+        if ( *p == ':' )
+            *p = '_';
+    }
+    for ( size_t g = 0; g < g_app.backup_group_count; ++g )
+    {
+        if ( sv_strcasecmp ( g_app.backups[ g ].game_id, clean_id ) == 0 )
+            return g_app.backups[ g ].version_count;
+    }
+    return 0;
+}
+
+static int find_version_idx_by_id ( const SvBackupGameGroup* g, const char* ver_id, int fallback_idx )
+{
+    if ( !g || g->version_count == 0 )
+        return -1;
+    if ( ver_id && ver_id[ 0 ] )
+    {
+        for ( size_t k = 0; k < g->version_count; ++k )
+        {
+            if ( strcmp ( g->versions[ k ].version_id, ver_id ) == 0 )
+                return (int) k;
+        }
+        return -1;
+    }
+    if ( fallback_idx >= 0 && fallback_idx < (int) g->version_count )
+        return fallback_idx;
+    return -1;
+}
+
 static void reload_backups_and_sync_state_ex ( bool allow_network_posters )
 {
     char prev_gid[ SV_MAX_ID ] = "";
@@ -2865,15 +2915,50 @@ static void reload_backups_and_sync_state_ex ( bool allow_network_posters )
     g_app.selected_restore_group = next_sel;
     if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
     {
-        int vc = (int) g_app.backups[ g_app.selected_restore_group ].version_count;
-        if ( g_app.selected_restore_version >= vc )
+        const SvBackupGameGroup* grp      = &g_app.backups[ g_app.selected_restore_group ];
+        int                      vc       = (int) grp->version_count;
+        bool                     same_gid = prev_gid[ 0 ] && sv_strcasecmp ( grp->game_id, prev_gid ) == 0;
+        if ( same_gid && g_app.selected_restore_ver_id[ 0 ] )
+        {
+            int found_vi = find_version_idx_by_id ( grp, g_app.selected_restore_ver_id, -1 );
+            if ( found_vi >= 0 )
+            {
+                g_app.selected_restore_version = found_vi;
+            }
+            else
+            {
+                g_app.selected_restore_version = vc > 0 ? 0 : -1;
+            }
+        }
+        else if ( !same_gid )
+        {
             g_app.selected_restore_version = vc > 0 ? 0 : -1;
-        if ( g_app.selected_restore_version < 0 && vc > 0 )
-            g_app.selected_restore_version = 0;
+        }
+        else
+        {
+            if ( g_app.selected_restore_version >= vc )
+                g_app.selected_restore_version = vc > 0 ? 0 : -1;
+            if ( g_app.selected_restore_version < 0 && vc > 0 )
+                g_app.selected_restore_version = 0;
+        }
+
+        if ( g_app.selected_restore_version >= 0 && g_app.selected_restore_version < vc )
+        {
+            sv_strlcpy (
+                g_app.selected_restore_ver_id,
+                grp->versions[ g_app.selected_restore_version ].version_id,
+                sizeof ( g_app.selected_restore_ver_id )
+            );
+        }
+        else
+        {
+            g_app.selected_restore_ver_id[ 0 ] = '\0';
+        }
     }
     else
     {
-        g_app.selected_restore_version = -1;
+        g_app.selected_restore_version     = -1;
+        g_app.selected_restore_ver_id[ 0 ] = '\0';
     }
 
     // Refresh latest_backup_str on currently detected games in memory (fast, no re-scan needed)
@@ -3083,7 +3168,9 @@ static void commit_backup_directory ( char* path )
         return;
     }
     set_edit_text_utf8 ( EDIT_BACKUP_DIR, path );
-    g_app.selected_restore_group = -1;
+    g_app.selected_restore_group       = -1;
+    g_app.selected_restore_version     = -1;
+    g_app.selected_restore_ver_id[ 0 ] = '\0';
     reload_backups_and_sync_state ();
     notify_agent_reload_async ();
     show_toast ( 1, "已更改本机备份位置" );
@@ -5140,8 +5227,14 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
             const PosterSlot* ps = find_poster_slot_by_id ( dg->entry.id );
             draw_poster_artwork ( ps, disp_name, cx + 10, ry + 7, 38, 52, 5.0f );
 
-            const char* bak_lbl      = sv_tr ( STR_LIB_BACKUP_NOW );
-            const char* ops_lbl      = sv_tr ( STR_LIB_DETAIL_OPS );
+            const char* bak_lbl = sv_tr ( STR_LIB_BACKUP_NOW );
+            size_t      ver_cnt = count_game_backups_in_state ( dg->entry.id );
+            char        ops_lbl_buf[ 64 ];
+            if ( ver_cnt > 0 )
+                snprintf ( ops_lbl_buf, sizeof ( ops_lbl_buf ), "%s (%zu)", sv_tr ( STR_LIB_RESTORE ), ver_cnt );
+            else
+                sv_strlcpy ( ops_lbl_buf, sv_tr ( STR_LIB_RESTORE ), sizeof ( ops_lbl_buf ) );
+            const char* ops_lbl      = ops_lbl_buf;
             float       w_bak        = ui_btn_w ( g_app.ren.tf_body_bold, bak_lbl, 22.0f, 88.0f );
             float       w_ops        = ui_btn_w ( g_app.ren.tf_body, ops_lbl, 22.0f, 88.0f );
             float       right_btns_w = 30.0f + 8.0f + w_bak + 8.0f + w_ops + 12.0f;
@@ -5436,9 +5529,15 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
 
-            float by = ty0 + 54.0f;
-            float ops_w =
-                fminf ( tw * 0.48f, ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_LIB_DETAIL_OPS ), 16.0f, 68.0f ) );
+            size_t ver_cnt = count_game_backups_in_state ( dg->entry.id );
+            char   ops_lbl_buf[ 64 ];
+            if ( ver_cnt > 0 )
+                snprintf ( ops_lbl_buf, sizeof ( ops_lbl_buf ), "%s (%zu)", sv_tr ( STR_LIB_RESTORE ), ver_cnt );
+            else
+                sv_strlcpy ( ops_lbl_buf, sv_tr ( STR_LIB_RESTORE ), sizeof ( ops_lbl_buf ) );
+
+            float by    = ty0 + 54.0f;
+            float ops_w = fminf ( tw * 0.56f, ui_btn_w ( g_app.ren.tf_body, ops_lbl_buf, 16.0f, 64.0f ) );
             float pri_w = tw - ops_w - 6.0f;
             draw_button (
                 pal,
@@ -5459,7 +5558,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 by,
                 ops_w,
                 28,
-                sv_tr ( STR_LIB_DETAIL_OPS ),
+                ops_lbl_buf,
                 false,
                 false,
                 ACT_JUMP_RESTORE_GAME,
@@ -6107,7 +6206,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
 
                     if ( ver_two_row )
                     {
-                        add_hit ( right_x, rvy, right_w - 8, 42.0f, ACT_SELECT_RESTORE_VER, (int) j, nullptr );
+                        add_hit ( right_x, rvy, right_w - 8, 42.0f, ACT_SELECT_RESTORE_VER, (int) j, v->version_id );
                         float sz_w =
                             fmaxf ( 68.0f, ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, sz ) + 10.0f );
                         float time_w = fmaxf ( 80.0f, right_w - 36.0f - sz_w );
@@ -6167,7 +6266,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_PIN_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_pin + bgap;
                             draw_button (
@@ -6181,7 +6280,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_OPEN_BACKUP_DIR,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_dir + bgap;
                             draw_button (
@@ -6195,7 +6294,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_EXPORT_VERSION_ZIP,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_zip + bgap;
                             draw_button (
@@ -6209,7 +6308,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_RESTORE_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_rst + bgap;
                             draw_button (
@@ -6223,7 +6322,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 true,
                                 ACT_DEL_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                         }
                     }
@@ -6237,7 +6336,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                             card_h,
                             ACT_SELECT_RESTORE_VER,
                             (int) j,
-                            nullptr
+                            v->version_id
                         );
                         ui_draw_text (
                             &g_app.ren,
@@ -6295,7 +6394,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_PIN_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_pin + bgap;
                             draw_button (
@@ -6309,7 +6408,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_OPEN_BACKUP_DIR,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_dir + bgap;
                             draw_button (
@@ -6323,7 +6422,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_EXPORT_VERSION_ZIP,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_zip + bgap;
                             draw_button (
@@ -6337,7 +6436,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 false,
                                 ACT_RESTORE_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                             cur_bx += w_rst + bgap;
                             draw_button (
@@ -6351,7 +6450,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                                 true,
                                 ACT_DEL_VERSION,
                                 (int) j,
-                                nullptr
+                                v->version_id
                             );
                         }
                     }
@@ -10469,30 +10568,91 @@ static void launch_restore_for_version ( const SvBackupVersion* ver )
 {
     if ( !ver )
         return;
-    bool force = false;
-    if ( sv_restore_check_conflict ( &g_app.cfg, &g_app.launcher, ver ) )
+
+    bool local_is_newer = sv_restore_check_conflict ( &g_app.cfg, &g_app.launcher, ver );
+
+    char gdisp[ SV_MAX_NAME ] = "";
+    for ( size_t gi = 0; gi < g_app.backup_group_count; ++gi )
     {
-        int ans = MessageBoxW (
-            g_app.hwnd,
-            L"检测到本地当前存档比此备份更新，确定要覆盖还原吗？",
-            L"Game Saver 还原冲突确认",
-            MB_YESNO | MB_ICONWARNING
-        );
-        if ( ans != IDYES )
-            return;
-        force = true;
+        if ( sv_strcasecmp ( g_app.backups[ gi ].game_id, ver->game_id ) == 0 )
+        {
+            backup_group_display_name ( &g_app.backups[ gi ], gdisp, sizeof ( gdisp ) );
+            break;
+        }
     }
+    if ( !gdisp[ 0 ] )
+    {
+        sv_strlcpy ( gdisp, ver->game_title[ 0 ] ? ver->game_title : ver->game_id, sizeof ( gdisp ) );
+    }
+
+    char disp_time[ 32 ], sz[ 32 ];
+    sv_format_version_display ( ver->version_id, disp_time, sizeof ( disp_time ) );
+    sv_format_size ( ver->size_bytes, sz, sizeof ( sz ) );
+
+    bool en = ( sv_i18n_get_lang () == SV_LANG_EN );
+    char msg_u8[ 1024 ];
+    if ( en )
+    {
+        snprintf (
+            msg_u8,
+            sizeof ( msg_u8 ),
+            "Game: %s\n"
+            "Target Backup: %s (%s)\n"
+            "%s"
+            "\n"
+            "Restoring will [COMPLETELY REPLACE] all current gameplay saves for this game with this backup "
+            "(any extra saves created after this backup will be cleaned up; graphics and keybinding settings are "
+            "preserved; a local safety snapshot will be created automatically before replacement).\n\n"
+            "Are you sure you want to restore immediately?",
+            gdisp,
+            disp_time[ 0 ] ? disp_time : ver->version_id,
+            sz,
+            local_is_newer ? "\n⚠ Warning: Your current local save has a newer modification time than this backup!\n"
+                           : ""
+        );
+    }
+    else
+    {
+        snprintf (
+            msg_u8,
+            sizeof ( msg_u8 ),
+            "游戏：%s\n"
+            "目标备份版本：%s（%s）\n"
+            "%s"
+            "\n"
+            "还原将用此备份【完整替换】该游戏当前的全部游玩存档（备份后新增的多余存档将被清理，画面与按键设置保留不变；"
+            "替换前会自动生成一份本地保护快照）。\n\n"
+            "确定立即还原吗？",
+            gdisp,
+            disp_time[ 0 ] ? disp_time : ver->version_id,
+            sz,
+            local_is_newer ? "\n⚠ 检测到本地当前存档修改时间比此备份更新！\n" : ""
+        );
+    }
+
+    const wchar_t* dlg_title =
+        en ? ( local_is_newer ? L"Game Saver Restore Conflict Confirmation" : L"Game Saver Restore Confirmation" )
+           : ( local_is_newer ? L"Game Saver 还原冲突确认" : L"Game Saver 存档还原确认" );
+    wchar_t* wmsg = sv_utf8_to_wide ( msg_u8 );
+    if ( !wmsg )
+        return;
+    UINT flags = MB_YESNO | ( local_is_newer ? MB_ICONWARNING : MB_ICONQUESTION ) | MB_DEFBUTTON2;
+    int  ans   = MessageBoxW ( g_app.hwnd, wmsg, dlg_title, flags );
+    free ( wmsg );
+    if ( ans != IDYES )
+        return;
+
     WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
     if ( !job )
         return;
     job->task            = WTASK_RESTORE_ONE;
     job->cfg             = g_app.cfg;
-    job->bool_arg1       = force;
+    job->bool_arg1       = true;
     job->restore_ver     = clone_backup_version ( ver );
     job->has_restore_ver = true;
     clone_launcher_info ( &g_app.launcher, &job->launcher_copy );
     job->has_launcher_copy = true;
-    spawn_worker_job ( job, "正在后台还原存档..." );
+    spawn_worker_job ( job, en ? "Restoring save backup in background..." : "正在后台还原存档..." );
 }
 
 static void execute_hit ( const HitBox* hb )
@@ -10763,13 +10923,26 @@ static void execute_hit ( const HitBox* hb )
             g_app.anim.restore_sel_snap    = ( !had_sel_init || cleared_search );
             g_app.selected_restore_group   = found_gi;
             g_app.selected_restore_version = ( g_app.backups[ found_gi ].version_count > 0 ) ? 0 : -1;
+            if ( g_app.selected_restore_version >= 0 )
+            {
+                sv_strlcpy (
+                    g_app.selected_restore_ver_id,
+                    g_app.backups[ found_gi ].versions[ 0 ].version_id,
+                    sizeof ( g_app.selected_restore_ver_id )
+                );
+            }
+            else
+            {
+                g_app.selected_restore_ver_id[ 0 ] = '\0';
+            }
             scroll_restore_group_into_view ( found_gi );
             anim_start_restore_ver_entrance ();
         }
         else
         {
-            g_app.selected_restore_group   = -1;
-            g_app.selected_restore_version = -1;
+            g_app.selected_restore_group       = -1;
+            g_app.selected_restore_version     = -1;
+            g_app.selected_restore_ver_id[ 0 ] = '\0';
             show_toast ( 0, sv_tr ( STR_HIST_NO_GAME_BACKUP ) );
         }
         break;
@@ -10783,74 +10956,133 @@ static void execute_hit ( const HitBox* hb )
                                                  && g_app.backups[ hb->idx ].version_count > 0 )
                                                ? 0
                                                : -1;
-            g_app.scroll_y[ TAB_RESTORE ]  = 0;
+            if ( g_app.selected_restore_version >= 0 )
+            {
+                sv_strlcpy (
+                    g_app.selected_restore_ver_id,
+                    g_app.backups[ hb->idx ].versions[ 0 ].version_id,
+                    sizeof ( g_app.selected_restore_ver_id )
+                );
+            }
+            else
+            {
+                g_app.selected_restore_ver_id[ 0 ] = '\0';
+            }
+            g_app.scroll_y[ TAB_RESTORE ] = 0;
             anim_start_restore_ver_entrance ();
         }
         break;
     case ACT_SELECT_RESTORE_VER:
-        g_app.selected_restore_version = hb->idx;
+        if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
+        {
+            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
+            {
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
+            }
+            g_app.selected_restore_version = vi;
+            sv_strlcpy (
+                g_app.selected_restore_ver_id,
+                g->versions[ vi ].version_id,
+                sizeof ( g_app.selected_restore_ver_id )
+            );
+        }
         break;
     case ACT_PIN_VERSION:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
-            if ( hb->idx >= 0 && hb->idx < (int) g->version_count )
+            SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
             {
-                sv_set_backup_pin ( &g->versions[ hb->idx ], !g->versions[ hb->idx ].is_permanent );
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
             }
+            sv_set_backup_pin ( &g->versions[ vi ], !g->versions[ vi ].is_permanent );
         }
         break;
     case ACT_OPEN_BACKUP_DIR:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
-            if ( hb->idx >= 0 && hb->idx < (int) g->version_count )
+            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
             {
-                wchar_t* wd = sv_utf8_to_wide ( g->versions[ hb->idx ].full_path );
-                if ( wd )
-                {
-                    ShellExecuteW ( nullptr, L"open", wd, nullptr, nullptr, SW_SHOWNORMAL );
-                    free ( wd );
-                }
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
+            }
+            wchar_t* wd = sv_utf8_to_wide ( g->versions[ vi ].full_path );
+            if ( wd )
+            {
+                ShellExecuteW ( nullptr, L"open", wd, nullptr, nullptr, SW_SHOWNORMAL );
+                free ( wd );
             }
         }
         break;
     case ACT_RESTORE_VERSION:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
-            if ( hb->idx >= 0 && hb->idx < (int) g->version_count )
+            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
             {
-                g_app.selected_restore_version = hb->idx;
-                launch_restore_for_version ( &g->versions[ hb->idx ] );
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
             }
+            g_app.selected_restore_version = vi;
+            sv_strlcpy (
+                g_app.selected_restore_ver_id,
+                g->versions[ vi ].version_id,
+                sizeof ( g_app.selected_restore_ver_id )
+            );
+            launch_restore_for_version ( &g->versions[ vi ] );
         }
         break;
     case ACT_RESTORE_SELECTED:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
-            int                      vi = g_app.selected_restore_version;
-            if ( vi >= 0 && vi < (int) g->version_count )
-            {
-                launch_restore_for_version ( &g->versions[ vi ] );
-            }
-            else
+            const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
+            if ( !g_app.selected_restore_ver_id[ 0 ] && g_app.selected_restore_version < 0 )
             {
                 show_toast ( 0, "请先选择一个备份版本" );
+                break;
             }
+            int vi = find_version_idx_by_id ( g, g_app.selected_restore_ver_id, g_app.selected_restore_version );
+            if ( vi < 0 )
+            {
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
+            }
+            g_app.selected_restore_version = vi;
+            sv_strlcpy (
+                g_app.selected_restore_ver_id,
+                g->versions[ vi ].version_id,
+                sizeof ( g_app.selected_restore_ver_id )
+            );
+            launch_restore_for_version ( &g->versions[ vi ] );
         }
         break;
     case ACT_DEL_VERSION:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
-            if ( hb->idx >= 0 && hb->idx < (int) g->version_count )
+            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
             {
-                sv_delete_backup_version ( &g->versions[ hb->idx ] );
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
                 reload_backups_and_sync_state ();
-                show_toast ( 0, "已删除备份版本" );
+                break;
             }
+            sv_delete_backup_version ( &g->versions[ vi ] );
+            reload_backups_and_sync_state ();
+            show_toast ( 0, "已删除备份版本" );
         }
         break;
     case ACT_SYNC_ONE_GAME:
@@ -11052,10 +11284,16 @@ static void execute_hit ( const HitBox* hb )
     case ACT_EXPORT_VERSION_ZIP:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
-            const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
-            if ( hb->idx >= 0 && hb->idx < (int) g->version_count )
+            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
+            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
+            if ( vi < 0 )
             {
-                const SvBackupVersion* v = &g->versions[ hb->idx ];
+                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                reload_backups_and_sync_state ();
+                break;
+            }
+            {
+                const SvBackupVersion* v = &g->versions[ vi ];
                 char                   clean_nm[ 128 ], init_nm[ 192 ], out_zip[ SV_MAX_PATH ];
                 backup_group_display_name ( g, clean_nm, sizeof ( clean_nm ) );
                 for ( char* p = clean_nm; *p; ++p )
@@ -11864,11 +12102,12 @@ bool ui_app_create ( HWND hwnd )
     memset ( &g_app, 0, sizeof ( g_app ) );
     InitializeSRWLock ( &g_app.db_lock );
     InitializeSRWLock ( &g_app.prog_lock );
-    g_app.hwnd                     = hwnd;
-    g_app.focused_edit             = -1;
-    g_app.export_include_cfg       = true;
-    g_app.selected_restore_group   = -1;
-    g_app.selected_restore_version = -1;
+    g_app.hwnd                         = hwnd;
+    g_app.focused_edit                 = -1;
+    g_app.export_include_cfg           = true;
+    g_app.selected_restore_group       = -1;
+    g_app.selected_restore_version     = -1;
+    g_app.selected_restore_ver_id[ 0 ] = '\0';
 
     sv_config_load ( &g_app.cfg, nullptr );
     sv_launcher_init ( &g_app.launcher );

@@ -216,14 +216,15 @@ static void reload_watch_list ( bool force_rescan )
     );
     sv_game_entries_free ( new_custom, new_custom_cnt );
     sv_gamedb_free ( &new_db );
-    sv_launcher_free ( &new_launcher );
 
     EnterCriticalSection ( &g_agent.lock );
     bool            first_load      = !g_agent.has_loaded_once;
     SvDetectedGame* old_watched     = g_agent.watched;
     size_t          old_watched_cnt = g_agent.watched_count;
+    SvLauncherInfo  old_launcher    = g_agent.launcher;
 
     g_agent.cfg             = new_cfg;
+    g_agent.launcher        = new_launcher;
     g_agent.watched         = new_watched;
     g_agent.watched_count   = new_watched_cnt;
     g_agent.has_loaded_once = true;
@@ -231,6 +232,8 @@ static void reload_watch_list ( bool force_rescan )
     g_agent.last_custom_mtime    = cust_mt;
     g_agent.last_mon_prefs_mtime = mon_mt;
     LeaveCriticalSection ( &g_agent.lock );
+
+    sv_launcher_free ( &old_launcher );
 
     if ( g_agent.hwnd )
         PostMessageW ( g_agent.hwnd, WM_SV_SYNC_TRAY, 0, 0 );
@@ -414,9 +417,158 @@ static DWORD WINAPI exit_backup_thread ( LPVOID param )
     return 0;
 }
 
+static bool is_agent_skipped_container ( const char* name )
+{
+    static const char* const containers[] = {
+        "SteamLibrary",
+        "EpicLibrary",
+        "EaLibrary",
+        "UplayLibrary",
+        "RstarLibrary",
+        "XboxLibrary",
+        "GamesLibrary",
+        "Games",
+        "PC Games",
+        "common",
+        "steamapps",
+        "saved",
+    };
+    for ( size_t i = 0; i < sizeof ( containers ) / sizeof ( containers[ 0 ] ); ++i )
+    {
+        if ( sv_strcasecmp ( name, containers[ i ] ) == 0 )
+            return true;
+    }
+    return false;
+}
+
+static void upsert_cfg_install_override ( SvConfig* cfg, const char* game_id, const char* install_dir )
+{
+    if ( !cfg || !game_id || !game_id[ 0 ] || !install_dir || !install_dir[ 0 ] )
+        return;
+    for ( size_t i = 0; i < cfg->install_override_ids.count && i < cfg->install_override_paths.count; ++i )
+    {
+        if ( sv_strcasecmp ( cfg->install_override_ids.items[ i ], game_id ) == 0 )
+        {
+            char* copy = _strdup ( install_dir );
+            if ( copy )
+            {
+                free ( cfg->install_override_paths.items[ i ] );
+                cfg->install_override_paths.items[ i ] = copy;
+            }
+            return;
+        }
+    }
+    sv_strlist_push ( &cfg->install_override_ids, game_id );
+    sv_strlist_push ( &cfg->install_override_paths, install_dir );
+}
+
+static void learn_install_dir_from_running_proc ( HANDLE h_proc, const SvGameEntry* game, const char* game_title )
+{
+    if ( !h_proc || !game || !game->id[ 0 ] )
+        return;
+    wchar_t wimg[ SV_MAX_PATH ] = { 0 };
+    DWORD   wlen                = SV_MAX_PATH;
+    if ( !QueryFullProcessImageNameW ( h_proc, 0, wimg, &wlen ) || wlen == 0 )
+        return;
+
+    char exe_full[ SV_MAX_PATH ] = "";
+    sv_wide_to_utf8_buf ( wimg, exe_full, sizeof ( exe_full ) );
+    sv_path_normalize_win ( exe_full );
+    if ( !exe_full[ 0 ] )
+        return;
+
+    bool has_game_tpl = false;
+    for ( size_t t = 0; t < game->win_templates.count; ++t )
+    {
+        if ( sv_strcasestr ( game->win_templates.items[ t ], "{{p|game}}" ) != nullptr
+             || sv_strcasestr ( game->win_templates.items[ t ], "<base>" ) != nullptr
+             || sv_strcasestr ( game->win_templates.items[ t ], "<game>" ) != nullptr )
+        {
+            has_game_tpl = true;
+            break;
+        }
+    }
+
+    char anc[ 4 ][ SV_MAX_PATH ];
+    int  anc_cnt = 0;
+    char cur[ SV_MAX_PATH ];
+    sv_path_dirname ( cur, sizeof ( cur ), exe_full );
+    for ( int step = 0; step < 4 && cur[ 0 ] && strlen ( cur ) > 3; ++step )
+    {
+        sv_strlcpy ( anc[ anc_cnt++ ], cur, SV_MAX_PATH );
+        char parent[ SV_MAX_PATH ];
+        sv_path_dirname ( parent, sizeof ( parent ), cur );
+        if ( !parent[ 0 ] || strcmp ( parent, cur ) == 0 )
+            break;
+        sv_strlcpy ( cur, parent, sizeof ( cur ) );
+    }
+
+    char learned[ SV_MAX_PATH ] = "";
+    // 1. Prefer an ancestor matching an install_roots child (and satisfying {{p|game}} subpath if present)
+    for ( int a = anc_cnt - 1; a >= 0 && !learned[ 0 ]; --a )
+    {
+        const char* bn = sv_path_basename ( anc[ a ] );
+        if ( is_agent_skipped_container ( bn ) )
+            continue;
+        char parent[ SV_MAX_PATH ];
+        sv_path_dirname ( parent, sizeof ( parent ), anc[ a ] );
+        if ( parent[ 0 ] && sv_strlist_contains_ci ( &g_agent.launcher.install_roots, parent ) )
+        {
+            if ( !has_game_tpl || sv_validate_game_install_dir ( anc[ a ], &game->win_templates, &game->exe_names ) )
+            {
+                sv_strlcpy ( learned, anc[ a ], sizeof ( learned ) );
+            }
+        }
+    }
+    // 2. Otherwise match any ancestor satisfying a {{p|game}} template subpath
+    if ( !learned[ 0 ] && has_game_tpl )
+    {
+        for ( int a = 0; a < anc_cnt; ++a )
+        {
+            const char* bn = sv_path_basename ( anc[ a ] );
+            if ( is_agent_skipped_container ( bn ) )
+                continue;
+            if ( sv_validate_game_install_dir ( anc[ a ], &game->win_templates, nullptr ) )
+            {
+                sv_strlcpy ( learned, anc[ a ], sizeof ( learned ) );
+                break;
+            }
+        }
+    }
+    if ( !learned[ 0 ] )
+        return;
+
+    const char* cur_ovr = nullptr;
+    for (
+        size_t i = 0; i < g_agent.cfg.install_override_ids.count && i < g_agent.cfg.install_override_paths.count; ++i
+    )
+    {
+        if ( sv_strcasecmp ( g_agent.cfg.install_override_ids.items[ i ], game->id ) == 0 )
+        {
+            cur_ovr = g_agent.cfg.install_override_paths.items[ i ];
+            break;
+        }
+    }
+    if ( cur_ovr && sv_strcasecmp ( cur_ovr, learned ) == 0 )
+        return;
+
+    upsert_cfg_install_override ( &g_agent.cfg, game->id, learned );
+    SvConfig disk_cfg;
+    if ( sv_config_load ( &disk_cfg, nullptr ) )
+    {
+        upsert_cfg_install_override ( &disk_cfg, game->id, learned );
+        sv_config_save ( &disk_cfg, nullptr );
+        sv_strlist_free ( &disk_cfg.install_override_ids );
+        sv_strlist_free ( &disk_cfg.install_override_paths );
+    }
+    agent_log ( "已自动学习游戏安装目录: %s -> %s", game_title, learned );
+}
+
 // Only the monitor thread changes process handles. STATUS reads session fields under lock.
 static void observe_process ( DWORD pid, const char* exe, bool seen[ 32 ] )
 {
+    if ( !exe || !exe[ 0 ] || sv_is_ignored_helper_exe ( exe ) )
+        return;
     int free_slot = -1;
     for ( int i = 0; i < 32; ++i )
     {
@@ -433,8 +585,6 @@ static void observe_process ( DWORD pid, const char* exe, bool seen[ 32 ] )
     {
         const SvGameEntry* game = &g_agent.watched[ i ].entry;
         if ( !game->auto_monitor || !sv_strlist_contains_ci ( &game->exe_names, exe ) )
-            continue;
-        if ( !game->is_custom && sv_strcasecmp ( exe, "GameLaunchHelper.exe" ) == 0 )
             continue;
         bool running = false;
         for ( int j = 0; j < 32; ++j )
@@ -467,6 +617,10 @@ static void observe_process ( DWORD pid, const char* exe, bool seen[ 32 ] )
         s->exit_code      = 0;
         s->has_exit_code  = false;
         seen[ free_slot ] = true;
+        if ( s->h_proc )
+        {
+            learn_install_dir_from_running_proc ( s->h_proc, game, s->game_title );
+        }
         if ( !running )
             agent_log ( "检测到游戏启动: %s (%s, PID %lu)", s->game_title, exe, (unsigned long) pid );
         return;

@@ -4,13 +4,28 @@
 #include "miniz.h"
 #include "sv_config.h"
 #include "sv_gamedb.h"
+#include "sv_launcher.h"
 #include "sv_log.h"
 
+// clang-format off
 #include <bcrypt.h>
+#include <tlhelp32.h>
+// clang-format on
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool is_custom_game_id_ci ( const char* id )
+{
+    return id && ( sv_strncasecmp ( id, "custom_", 7 ) == 0 || sv_strncasecmp ( id, "custom:", 7 ) == 0 );
+}
+
+static bool is_custom_game_entry_ci ( const SvGameEntry* e )
+{
+    return e && ( e->is_custom || is_custom_game_id_ci ( e->id ) );
+}
 
 static bool make_stage ( const char* parent, char* out, size_t cap )
 {
@@ -313,7 +328,13 @@ static int cmp_fp_item ( const void* a, const void* b )
     return strcmp ( ia->rel, ib->rel );
 }
 
-static void fp_collect_dir ( FpFileList* list, const char* root_dir, const char* cur_dir, size_t root_len )
+static void fp_collect_dir (
+    FpFileList* list,
+    const char* root_dir,
+    const char* cur_dir,
+    size_t      root_len,
+    bool        gameplay_only
+)
 {
     char pat[ SV_MAX_PATH ];
     sv_path_join ( pat, sizeof ( pat ), cur_dir, "*" );
@@ -352,9 +373,11 @@ static void fp_collect_dir ( FpFileList* list, const char* root_dir, const char*
         rel[ n ] = '\0';
         if ( is_volatile_noise_rel ( rel ) )
             continue;
+        if ( gameplay_only && sv_is_non_save_child ( rel ) )
+            continue;
         if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
         {
-            fp_collect_dir ( list, root_dir, child, root_len );
+            fp_collect_dir ( list, root_dir, child, root_len, gameplay_only );
         }
         else
         {
@@ -399,7 +422,13 @@ static bool sha256_hash_file_contents ( SvSha256Ctx* ctx, const char* path, uint
     return ctx->ok;
 }
 
-static void sha256_mix_dir_contents ( SvSha256Ctx* ctx, const char* dir_path, uint8_t* io_buf, size_t io_cap )
+static void sha256_mix_dir_contents (
+    SvSha256Ctx* ctx,
+    const char*  dir_path,
+    uint8_t*     io_buf,
+    size_t       io_cap,
+    bool         gameplay_only
+)
 {
     char root[ SV_MAX_PATH ];
     sv_strlcpy ( root, dir_path, sizeof ( root ) );
@@ -409,7 +438,7 @@ static void sha256_mix_dir_contents ( SvSha256Ctx* ctx, const char* dir_path, ui
         root[ --rlen ] = '\0';
 
     FpFileList list = { 0 };
-    fp_collect_dir ( &list, root, root, rlen );
+    fp_collect_dir ( &list, root, root, rlen, gameplay_only );
     if ( list.count > 1 )
     {
         qsort ( list.items, list.count, sizeof ( FpFileItem ), cmp_fp_item );
@@ -431,7 +460,8 @@ static void sha256_mix_single_file_as (
     const char*  file_path,
     const char*  override_name,
     uint8_t*     io_buf,
-    size_t       io_cap
+    size_t       io_cap,
+    bool         gameplay_only
 )
 {
     const char* base = override_name ? override_name : sv_path_basename ( file_path );
@@ -444,6 +474,8 @@ static void sha256_mix_single_file_as (
     }
     rel[ n ] = '\0';
     if ( !override_name && is_volatile_noise_rel ( rel ) )
+        return;
+    if ( !override_name && gameplay_only && sv_is_non_save_filename ( base ) )
         return;
     wchar_t* wp = sv_utf8_to_wide ( file_path );
     if ( !wp )
@@ -462,19 +494,65 @@ static void sha256_mix_single_file_as (
     sha256_hash_file_contents ( ctx, file_path, io_buf, io_cap );
 }
 
-static void sha256_mix_single_file ( SvSha256Ctx* ctx, const char* file_path, uint8_t* io_buf, size_t io_cap )
+static void sha256_mix_single_file (
+    SvSha256Ctx* ctx,
+    const char*  file_path,
+    uint8_t*     io_buf,
+    size_t       io_cap,
+    bool         gameplay_only
+)
 {
-    sha256_mix_single_file_as ( ctx, file_path, nullptr, io_buf, io_cap );
+    sha256_mix_single_file_as ( ctx, file_path, nullptr, io_buf, io_cap, gameplay_only );
+}
+
+static uint64_t count_live_gameplay_items ( const SvDetectedGame* game )
+{
+    if ( !game )
+        return 0;
+    bool     gameplay_only = !is_custom_game_entry_ci ( &game->entry );
+    uint64_t total         = 0;
+    for ( size_t i = 0; i < game->path_count; ++i )
+    {
+        const SvResolvedPath* rp = &game->paths[ i ];
+        if ( rp->type == SV_PATH_REG )
+        {
+            if ( sv_reg_key_exists ( rp->resolved ) )
+                total += 1;
+        }
+        else if ( rp->type == SV_PATH_DIR )
+        {
+            if ( gameplay_only && sv_is_pure_config_template ( rp->template_str ) )
+                continue;
+            uint64_t fl = 0;
+            if ( gameplay_only )
+                sv_walk_stats_gameplay ( rp->resolved, nullptr, nullptr, &fl );
+            else
+                sv_walk_stats ( rp->resolved, true, nullptr, nullptr, &fl );
+            total += fl;
+        }
+        else
+        {
+            if ( gameplay_only
+                 && ( sv_is_pure_config_template ( rp->template_str )
+                      || sv_is_non_save_filename ( sv_path_basename ( rp->resolved ) ) ) )
+            {
+                continue;
+            }
+            if ( sv_file_exists ( rp->resolved ) )
+                total += 1;
+        }
+    }
+    return total;
 }
 
 // Computes a deterministic true-content SHA-256 fingerprint of the current save
 // files (sorted UTF-8 relative paths + actual bytes + exported registry values;
-// never mtime). Ignores volatile noise such as logs, caches, steam_autocloud.vdf,
-// and remotecache.vdf.
+// never mtime). Ignores volatile noise and, for non-custom games, config/log files.
 static bool sv_compute_source_fingerprint ( const SvDetectedGame* game, char* out_hex, size_t cap )
 {
     if ( !game || !out_hex || cap < 65 )
         return false;
+    bool        gameplay_only = !is_custom_game_entry_ci ( &game->entry );
     SvSha256Ctx ctx;
     if ( !sha256_init ( &ctx ) )
         return false;
@@ -484,12 +562,48 @@ static bool sv_compute_source_fingerprint ( const SvDetectedGame* game, char* ou
         sha256_final_hex ( &ctx, out_hex, cap );
         return false;
     }
-    sha256_update ( &ctx, "SV_CONTENT_SHA256_V2", 20 );
-    sha256_update_u64 ( &ctx, (uint64_t) game->path_count );
+
+    size_t active_cnt = 0;
     for ( size_t i = 0; i < game->path_count; ++i )
     {
-        const SvResolvedPath* rp   = &game->paths[ i ];
-        unsigned char         ttag = ( rp->type == SV_PATH_REG ) ? 'R' : ( rp->type == SV_PATH_DIR ? 'D' : 'L' );
+        const SvResolvedPath* rp = &game->paths[ i ];
+        if ( gameplay_only && rp->type != SV_PATH_REG )
+        {
+            if ( sv_is_pure_config_template ( rp->template_str ) )
+                continue;
+            if ( rp->type == SV_PATH_FILE && sv_is_non_save_filename ( sv_path_basename ( rp->resolved ) ) )
+                continue;
+            if ( rp->type == SV_PATH_DIR )
+            {
+                uint64_t fl = 0;
+                sv_walk_stats_gameplay ( rp->resolved, nullptr, nullptr, &fl );
+                if ( fl == 0 )
+                    continue;
+            }
+        }
+        ++active_cnt;
+    }
+
+    sha256_update ( &ctx, "SV_CONTENT_SHA256_V2", 20 );
+    sha256_update_u64 ( &ctx, (uint64_t) active_cnt );
+    for ( size_t i = 0; i < game->path_count; ++i )
+    {
+        const SvResolvedPath* rp = &game->paths[ i ];
+        if ( gameplay_only && rp->type != SV_PATH_REG )
+        {
+            if ( sv_is_pure_config_template ( rp->template_str ) )
+                continue;
+            if ( rp->type == SV_PATH_FILE && sv_is_non_save_filename ( sv_path_basename ( rp->resolved ) ) )
+                continue;
+            if ( rp->type == SV_PATH_DIR )
+            {
+                uint64_t fl = 0;
+                sv_walk_stats_gameplay ( rp->resolved, nullptr, nullptr, &fl );
+                if ( fl == 0 )
+                    continue;
+            }
+        }
+        unsigned char ttag = ( rp->type == SV_PATH_REG ) ? 'R' : ( rp->type == SV_PATH_DIR ? 'D' : 'L' );
         sha256_update ( &ctx, &ttag, 1 );
         if ( rp->type == SV_PATH_REG )
         {
@@ -508,7 +622,7 @@ static bool sv_compute_source_fingerprint ( const SvDetectedGame* game, char* ou
                 sv_path_join ( tmp_reg, sizeof ( tmp_reg ), tmp_dir, leaf );
                 if ( sv_reg_export_file ( rp->resolved, tmp_reg ) )
                 {
-                    sha256_mix_single_file_as ( &ctx, tmp_reg, "registry_backup.reg", io_buf, 65536 );
+                    sha256_mix_single_file_as ( &ctx, tmp_reg, "registry_backup.reg", io_buf, 65536, false );
                     wchar_t* wr = sv_utf8_to_wide ( tmp_reg );
                     if ( wr )
                     {
@@ -523,14 +637,14 @@ static bool sv_compute_source_fingerprint ( const SvDetectedGame* game, char* ou
         {
             if ( sv_dir_exists ( rp->resolved ) )
             {
-                sha256_mix_dir_contents ( &ctx, rp->resolved, io_buf, 65536 );
+                sha256_mix_dir_contents ( &ctx, rp->resolved, io_buf, 65536, gameplay_only );
             }
         }
         else
         {
             if ( sv_file_exists ( rp->resolved ) )
             {
-                sha256_mix_single_file ( &ctx, rp->resolved, io_buf, 65536 );
+                sha256_mix_single_file ( &ctx, rp->resolved, io_buf, 65536, gameplay_only );
             }
         }
     }
@@ -545,7 +659,10 @@ static bool sv_compute_backup_dir_content_sha256 ( const char* vdir, const cJSON
 {
     if ( !vdir || !root || !out_hex || cap < 65 )
         return false;
-    const cJSON* arr = cJSON_GetObjectItemCaseSensitive ( root, "backup_paths" );
+    const cJSON* jgid          = cJSON_GetObjectItemCaseSensitive ( root, "game_id" );
+    const char*  gid_str       = ( cJSON_IsString ( jgid ) && jgid->valuestring ) ? jgid->valuestring : "";
+    bool         gameplay_only = !is_custom_game_id_ci ( gid_str );
+    const cJSON* arr           = cJSON_GetObjectItemCaseSensitive ( root, "backup_paths" );
     if ( !cJSON_IsArray ( arr ) )
         return false;
     int pcount = cJSON_GetArraySize ( arr );
@@ -584,14 +701,14 @@ static bool sv_compute_backup_dir_content_sha256 ( const char* vdir, const cJSON
             sv_path_join ( reg_file, sizeof ( reg_file ), pdir, "registry_backup.reg" );
             if ( sv_file_exists ( reg_file ) )
             {
-                sha256_mix_single_file ( &ctx, reg_file, io_buf, 65536 );
+                sha256_mix_single_file ( &ctx, reg_file, io_buf, 65536, false );
             }
         }
         else if ( ptype == SV_PATH_DIR )
         {
             if ( sv_dir_exists ( pdir ) )
             {
-                sha256_mix_dir_contents ( &ctx, pdir, io_buf, 65536 );
+                sha256_mix_dir_contents ( &ctx, pdir, io_buf, 65536, gameplay_only );
             }
         }
         else
@@ -614,7 +731,7 @@ static bool sv_compute_backup_dir_content_sha256 ( const char* vdir, const cJSON
                         char fname[ SV_MAX_NAME ], full[ SV_MAX_PATH ];
                         sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
                         sv_path_join ( full, sizeof ( full ), pdir, fname );
-                        sha256_mix_single_file ( &ctx, full, io_buf, 65536 );
+                        sha256_mix_single_file ( &ctx, full, io_buf, 65536, gameplay_only );
                         break;
                     }
                     while ( FindNextFileW ( h, &fd ) );
@@ -733,6 +850,10 @@ static bool write_backup_info_json ( const char* dir, const SvBackupVersion* ver
         cJSON* p = cJSON_CreateObject ();
         cJSON_AddStringToObject ( p, "folder_name", ver->paths[ i ].folder_name );
         cJSON_AddStringToObject ( p, "template", ver->paths[ i ].template_str );
+        if ( ver->paths[ i ].source_template[ 0 ] )
+        {
+            cJSON_AddStringToObject ( p, "source_template", ver->paths[ i ].source_template );
+        }
         cJSON_AddStringToObject ( p, "install_folder", ver->paths[ i ].install_folder );
         const char* tstr =
             ver->paths[ i ].type == SV_PATH_REG ? "reg" : ( ver->paths[ i ].type == SV_PATH_DIR ? "folder" : "file" );
@@ -817,12 +938,15 @@ static bool read_backup_info_json (
                     SvBackupPathMeta* m   = &out->paths[ idx ];
                     const cJSON*      fn  = cJSON_GetObjectItemCaseSensitive ( el, "folder_name" );
                     const cJSON*      tp  = cJSON_GetObjectItemCaseSensitive ( el, "template" );
+                    const cJSON*      stp = cJSON_GetObjectItemCaseSensitive ( el, "source_template" );
                     const cJSON*      inf = cJSON_GetObjectItemCaseSensitive ( el, "install_folder" );
                     const cJSON*      ty  = cJSON_GetObjectItemCaseSensitive ( el, "type" );
                     if ( cJSON_IsString ( fn ) && fn->valuestring )
                         sv_strlcpy ( m->folder_name, fn->valuestring, sizeof ( m->folder_name ) );
                     if ( cJSON_IsString ( tp ) && tp->valuestring )
                         sv_strlcpy ( m->template_str, tp->valuestring, sizeof ( m->template_str ) );
+                    if ( cJSON_IsString ( stp ) && stp->valuestring )
+                        sv_strlcpy ( m->source_template, stp->valuestring, sizeof ( m->source_template ) );
                     if ( cJSON_IsString ( inf ) && inf->valuestring )
                         sv_strlcpy ( m->install_folder, inf->valuestring, sizeof ( m->install_folder ) );
                     if ( cJSON_IsString ( ty ) && ty->valuestring )
@@ -1146,6 +1270,14 @@ SvStatus sv_backup_game_ex2 (
             sv_strlcpy ( err_buf, "No save paths found for game.", err_cap );
         return SV_ERR_INVALID;
     }
+    bool gameplay_only = !is_custom_game_entry_ci ( &game->entry );
+    if ( gameplay_only && count_live_gameplay_items ( game ) == 0 )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "未找到有效的游戏进度存档文件（已排除设置与日志）", err_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+
     char safe_id[ SV_MAX_ID ];
     sanitize_folder_id ( game->entry.id, safe_id, sizeof ( safe_id ) );
 
@@ -1235,6 +1367,7 @@ SvStatus sv_backup_game_ex2 (
         return SV_ERR_IO;
     }
 
+    uint64_t total_copied_items = 0;
     for ( size_t i = 0; i < game->path_count; ++i )
     {
         if ( prog_fn )
@@ -1253,37 +1386,74 @@ SvStatus sv_backup_game_ex2 (
             prog_fn ( prog_ctx, &pinfo );
         }
         const SvResolvedPath* rp = &game->paths[ i ];
-        char                  pfolder[ 64 ];
-        snprintf ( pfolder, sizeof ( pfolder ), "path%zu", i + 1 );
+        if ( gameplay_only && rp->type != SV_PATH_REG )
+        {
+            if ( sv_is_pure_config_template ( rp->template_str ) )
+                continue;
+            if ( rp->type == SV_PATH_FILE && sv_is_non_save_filename ( sv_path_basename ( rp->resolved ) ) )
+                continue;
+        }
+
+        char pfolder[ 64 ];
+        snprintf ( pfolder, sizeof ( pfolder ), "path%zu", ver.path_count + 1 );
         char target_dir[ SV_MAX_PATH ];
         sv_path_join ( target_dir, sizeof ( target_dir ), ver_dir, pfolder );
 
         SvBackupPathMeta* meta = &ver.paths[ ver.path_count ];
+        memset ( meta, 0, sizeof ( *meta ) );
         sv_strlcpy ( meta->folder_name, pfolder, sizeof ( meta->folder_name ) );
         sv_strlcpy (
             meta->template_str,
             rp->final_template[ 0 ] ? rp->final_template : rp->template_str,
             sizeof ( meta->template_str )
         );
+        if ( rp->template_str[ 0 ] && ( strchr ( rp->template_str, '*' ) || strchr ( rp->template_str, '?' ) ) )
+        {
+            sv_strlcpy ( meta->source_template, rp->template_str, sizeof ( meta->source_template ) );
+        }
         sv_strlcpy ( meta->install_folder, game->entry.install_folder, sizeof ( meta->install_folder ) );
         meta->type = rp->type;
 
-        bool copied = false;
+        bool     copied     = false;
+        uint64_t dir_copied = 0;
         if ( rp->type == SV_PATH_REG )
         {
             char reg_dst[ SV_MAX_PATH ];
             sv_path_join ( reg_dst, sizeof ( reg_dst ), target_dir, "registry_backup.reg" );
             copied = sv_reg_export_file ( rp->resolved, reg_dst );
+            if ( copied )
+                total_copied_items += 1;
         }
         else if ( rp->type == SV_PATH_DIR )
         {
-            copied = sv_copy_tree ( rp->resolved, target_dir );
+            if ( gameplay_only )
+            {
+                copied = sv_copy_tree_gameplay ( rp->resolved, target_dir, &dir_copied );
+                if ( copied && dir_copied == 0 )
+                {
+                    sv_remove_tree ( target_dir );
+                    continue;
+                }
+                total_copied_items += dir_copied;
+            }
+            else
+            {
+                copied = sv_copy_tree ( rp->resolved, target_dir );
+                if ( copied )
+                {
+                    uint64_t fl = 0;
+                    sv_walk_stats ( target_dir, true, nullptr, nullptr, &fl );
+                    total_copied_items += ( fl > 0 ? fl : 1 );
+                }
+            }
         }
         else
         {
             char dst_file[ SV_MAX_PATH ];
             sv_path_join ( dst_file, sizeof ( dst_file ), target_dir, sv_path_basename ( rp->resolved ) );
             copied = sv_copy_file ( rp->resolved, dst_file );
+            if ( copied )
+                total_copied_items += 1;
         }
         if ( !copied )
         {
@@ -1335,6 +1505,15 @@ SvStatus sv_backup_game_ex2 (
             pinfo.overall_items_total = games_total > 0 ? games_total : 1;
             prog_fn ( prog_ctx, &pinfo );
         }
+    }
+
+    if ( ( gameplay_only && total_copied_items == 0 ) || ver.path_count == 0 )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "未找到有效的游戏进度存档文件（已排除设置与日志）", err_cap );
+        free ( ver.paths );
+        sv_remove_tree ( ver_dir );
+        return SV_ERR_NOT_FOUND;
     }
 
     sv_walk_stats ( ver_dir, true, &ver.size_bytes, nullptr, nullptr );
@@ -1604,27 +1783,378 @@ bool sv_delete_backup_version ( const SvBackupVersion* ver )
     return sv_remove_tree ( ver->full_path );
 }
 
+static bool parse_steam_digits_from_id ( const char* game_id, char* out_steam_id, size_t cap )
+{
+    if ( !out_steam_id || cap == 0 )
+        return false;
+    out_steam_id[ 0 ] = '\0';
+    if ( !game_id )
+        return false;
+    if ( sv_strncasecmp ( game_id, "steam_", 6 ) != 0 && sv_strncasecmp ( game_id, "steam:", 6 ) != 0 )
+        return false;
+    const char* digits = game_id + 6;
+    if ( !digits[ 0 ] )
+        return false;
+    for ( const char* p = digits; *p; ++p )
+    {
+        if ( !isdigit ( (unsigned char) *p ) )
+            return false;
+    }
+    sv_strlcpy ( out_steam_id, digits, cap );
+    return true;
+}
+
+static bool same_game_id_normalized ( const char* a, const char* b )
+{
+    if ( !a || !b )
+        return false;
+    char sa[ SV_MAX_ID ], sb[ SV_MAX_ID ];
+    sanitize_folder_id ( a, sa, sizeof ( sa ) );
+    sanitize_folder_id ( b, sb, sizeof ( sb ) );
+    return sv_strcasecmp ( sa, sb ) == 0;
+}
+
+static bool template_uses_game_placeholder ( const char* tpl )
+{
+    return tpl
+        && ( sv_strcasestr ( tpl, "{{p|game}}" ) != nullptr || sv_strcasestr ( tpl, "<base>" ) != nullptr
+             || sv_strcasestr ( tpl, "<game>" ) != nullptr );
+}
+
+bool sv_is_game_running (
+    const SvConfig*       cfg,
+    const SvLauncherInfo* launcher,
+    const char*           game_id,
+    char*                 out_exe,
+    size_t                out_cap
+)
+{
+    if ( out_exe && out_cap > 0 )
+        out_exe[ 0 ] = '\0';
+    if ( !game_id || !game_id[ 0 ] )
+        return false;
+
+    bool      is_custom = is_custom_game_id_ci ( game_id );
+    SvStrList exes;
+    sv_strlist_init ( &exes );
+    char install_dir[ SV_MAX_PATH ] = "";
+
+    if ( cfg && cfg->install_override_ids.count == cfg->install_override_paths.count )
+    {
+        for ( size_t i = 0; i < cfg->install_override_ids.count; ++i )
+        {
+            if ( same_game_id_normalized ( cfg->install_override_ids.items[ i ], game_id )
+                 && sv_dir_exists ( cfg->install_override_paths.items[ i ] ) )
+            {
+                sv_strlcpy ( install_dir, cfg->install_override_paths.items[ i ], sizeof ( install_dir ) );
+                break;
+            }
+        }
+    }
+
+    if ( is_custom )
+    {
+        SvGameEntry* cgames = nullptr;
+        size_t       ccnt   = 0;
+        sv_custom_games_load ( nullptr, &cgames, &ccnt );
+        for ( size_t i = 0; i < ccnt; ++i )
+        {
+            if ( same_game_id_normalized ( cgames[ i ].id, game_id ) )
+            {
+                for ( size_t x = 0; x < cgames[ i ].exe_names.count; ++x )
+                    sv_strlist_push_unique_ci ( &exes, cgames[ i ].exe_names.items[ x ] );
+                if ( !install_dir[ 0 ] && cgames[ i ].install_path[ 0 ] && sv_dir_exists ( cgames[ i ].install_path ) )
+                    sv_strlcpy ( install_dir, cgames[ i ].install_path, sizeof ( install_dir ) );
+                else if ( !install_dir[ 0 ] && launcher && cgames[ i ].install_folder[ 0 ] )
+                    sv_launcher_find_install (
+                        launcher,
+                        cgames[ i ].install_folder,
+                        nullptr,
+                        install_dir,
+                        sizeof ( install_dir )
+                    );
+                break;
+            }
+        }
+        sv_game_entries_free ( cgames, ccnt );
+    }
+    else
+    {
+        char steam_id[ 32 ] = "";
+        parse_steam_digits_from_id ( game_id, steam_id, sizeof ( steam_id ) );
+
+        SvGameDb db;
+        sv_gamedb_init ( &db );
+        if ( sv_gamedb_load ( &db, cfg ? cfg->db_path : nullptr ) )
+        {
+            for ( size_t i = 0; i < db.count; ++i )
+            {
+                const SvGameEntry* e = &db.entries[ i ];
+                if ( same_game_id_normalized ( e->id, game_id )
+                     || ( steam_id[ 0 ] && strcmp ( e->steam_id, steam_id ) == 0 ) )
+                {
+                    for ( size_t x = 0; x < e->exe_names.count; ++x )
+                    {
+                        if ( !sv_is_ignored_helper_exe ( e->exe_names.items[ x ] ) )
+                            sv_strlist_push_unique_ci ( &exes, e->exe_names.items[ x ] );
+                    }
+                    if ( install_dir[ 0 ] && !sv_validate_game_install_dir ( install_dir, &e->win_templates, &exes ) )
+                    {
+                        install_dir[ 0 ] = '\0';
+                    }
+                    if ( !install_dir[ 0 ] && launcher )
+                    {
+                        sv_launcher_find_install_for_entry (
+                            launcher,
+                            e->install_folder,
+                            e->steam_id[ 0 ] ? e->steam_id : steam_id,
+                            &e->win_templates,
+                            install_dir,
+                            sizeof ( install_dir )
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        sv_gamedb_free ( &db );
+
+        if ( !install_dir[ 0 ] && steam_id[ 0 ] && launcher )
+        {
+            sv_launcher_find_install ( launcher, nullptr, steam_id, install_dir, sizeof ( install_dir ) );
+        }
+    }
+
+    if ( install_dir[ 0 ] && sv_dir_exists ( install_dir ) )
+    {
+        sv_discover_game_exes ( install_dir, &exes );
+    }
+    if ( exes.count == 0 )
+    {
+        sv_strlist_free ( &exes );
+        return false;
+    }
+
+    HANDLE snap = CreateToolhelp32Snapshot ( TH32CS_SNAPPROCESS, 0 );
+    if ( snap == INVALID_HANDLE_VALUE )
+    {
+        sv_strlist_free ( &exes );
+        return false;
+    }
+    DWORD           self_pid = GetCurrentProcessId ();
+    PROCESSENTRY32W pe       = { .dwSize = sizeof ( pe ) };
+    bool            running  = false;
+    if ( Process32FirstW ( snap, &pe ) )
+    {
+        do
+        {
+            if ( pe.th32ProcessID == self_pid )
+                continue;
+            char proc_exe[ SV_MAX_NAME ];
+            sv_wide_to_utf8_buf ( pe.szExeFile, proc_exe, sizeof ( proc_exe ) );
+            if ( !is_custom && sv_is_ignored_helper_exe ( proc_exe ) )
+                continue;
+            if ( sv_strlist_contains_ci ( &exes, proc_exe ) )
+            {
+                if ( out_exe && out_cap > 0 )
+                    sv_strlcpy ( out_exe, proc_exe, out_cap );
+                running = true;
+                break;
+            }
+        }
+        while ( Process32NextW ( snap, &pe ) );
+    }
+    CloseHandle ( snap );
+    sv_strlist_free ( &exes );
+    return running;
+}
+
+static bool resolve_restore_target (
+    const SvConfig*         cfg,
+    const SvLauncherInfo*   launcher,
+    const SvBackupVersion*  ver,
+    const SvBackupPathMeta* m,
+    char*                   out_dst,
+    size_t                  dst_cap,
+    char*                   err_buf,
+    size_t                  err_cap
+)
+{
+    if ( !ver || !m || !out_dst || dst_cap == 0 )
+        return false;
+    out_dst[ 0 ] = '\0';
+
+    bool      uses_game                   = template_uses_game_placeholder ( m->template_str );
+    bool      is_custom                   = is_custom_game_id_ci ( ver->game_id );
+    char      install_path[ SV_MAX_PATH ] = "";
+    SvStrList tpl_list;
+    sv_strlist_init ( &tpl_list );
+    sv_strlist_push ( &tpl_list, m->template_str );
+    if ( m->source_template[ 0 ] )
+        sv_strlist_push_unique_ci ( &tpl_list, m->source_template );
+
+    // (1) cfg install_path_overrides for ver->game_id if exists (validated against {{p|game}} subpath if non-custom)
+    char fallback_ovr[ SV_MAX_PATH ] = "";
+    if ( cfg && cfg->install_override_ids.count == cfg->install_override_paths.count )
+    {
+        for ( size_t i = 0; i < cfg->install_override_ids.count; ++i )
+        {
+            if ( same_game_id_normalized ( cfg->install_override_ids.items[ i ], ver->game_id ) )
+            {
+                const char* ovr = cfg->install_override_paths.items[ i ];
+                if ( ovr && sv_dir_exists ( ovr ) )
+                {
+                    if ( is_custom || !uses_game || sv_validate_game_install_dir ( ovr, &tpl_list, nullptr ) )
+                    {
+                        sv_strlcpy ( install_path, ovr, sizeof ( install_path ) );
+                    }
+                    else
+                    {
+                        sv_strlcpy ( fallback_ovr, ovr, sizeof ( fallback_ovr ) );
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // (2) steam_id parsed from steam_<digits> via sv_launcher_find_install
+    if ( !install_path[ 0 ] && launcher )
+    {
+        char steam_id[ 32 ] = "";
+        if ( parse_steam_digits_from_id ( ver->game_id, steam_id, sizeof ( steam_id ) ) )
+        {
+            char cand[ SV_MAX_PATH ] = "";
+            if ( sv_launcher_find_install ( launcher, nullptr, steam_id, cand, sizeof ( cand ) )
+                 && sv_dir_exists ( cand ) )
+            {
+                sv_strlcpy ( install_path, cand, sizeof ( install_path ) );
+            }
+        }
+    }
+
+    // (3) m->install_folder
+    if ( !install_path[ 0 ] && launcher && m->install_folder[ 0 ] )
+    {
+        char cand[ SV_MAX_PATH ] = "";
+        if ( sv_launcher_find_install ( launcher, m->install_folder, nullptr, cand, sizeof ( cand ) )
+             && sv_dir_exists ( cand ) )
+        {
+            sv_strlcpy ( install_path, cand, sizeof ( install_path ) );
+        }
+    }
+
+    // (4) {{p|game}}\<seg1> subpath probe across launcher->installed_paths / install_roots
+    if ( !install_path[ 0 ] && uses_game && launcher )
+    {
+        char cand[ SV_MAX_PATH ] = "";
+        if ( sv_launcher_find_install_for_entry ( launcher, nullptr, nullptr, &tpl_list, cand, sizeof ( cand ) )
+             && sv_dir_exists ( cand ) )
+        {
+            sv_strlcpy ( install_path, cand, sizeof ( install_path ) );
+        }
+    }
+
+    // If steps 2-4 didn't find a relocated folder, accept an existing override directory (e.g. fresh install before
+    // first save)
+    if ( !install_path[ 0 ] && fallback_ovr[ 0 ] && sv_dir_exists ( fallback_ovr ) )
+    {
+        sv_strlcpy ( install_path, fallback_ovr, sizeof ( install_path ) );
+    }
+
+    sv_strlist_free ( &tpl_list );
+
+    if ( uses_game && ( !install_path[ 0 ] || !sv_dir_exists ( install_path ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "未找到该游戏的安装目录，请确认游戏已安装", err_cap );
+        return false;
+    }
+
+    if ( !sv_resolve_restore_path_with_install ( m->template_str, install_path, launcher, out_dst, dst_cap ) )
+    {
+        if ( err_buf )
+            snprintf ( err_buf, err_cap, "无法解析还原目标路径: %s", m->template_str );
+        return false;
+    }
+    return true;
+}
+
+static bool find_backed_up_single_file (
+    const char* src_dir,
+    const char* preferred_basename,
+    char*       out_file,
+    size_t      out_cap
+)
+{
+    if ( preferred_basename && preferred_basename[ 0 ] && !strchr ( preferred_basename, '*' )
+         && !strchr ( preferred_basename, '?' ) )
+    {
+        char cand[ SV_MAX_PATH ];
+        sv_path_join ( cand, sizeof ( cand ), src_dir, preferred_basename );
+        if ( sv_file_exists ( cand ) )
+        {
+            sv_strlcpy ( out_file, cand, out_cap );
+            return true;
+        }
+    }
+    char pat[ SV_MAX_PATH ];
+    sv_path_join ( pat, sizeof ( pat ), src_dir, "*" );
+    wchar_t* wp = sv_utf8_to_wide ( pat );
+    if ( !wp )
+        return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE           h = FindFirstFileW ( wp, &fd );
+    free ( wp );
+    if ( h == INVALID_HANDLE_VALUE )
+        return false;
+    bool found = false;
+    do
+    {
+        if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+            continue;
+        char fname[ SV_MAX_NAME ];
+        sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
+        if ( sv_strcasecmp ( fname, "backup_info.json" ) == 0 )
+            continue;
+        sv_path_join ( out_file, out_cap, src_dir, fname );
+        found = true;
+        break;
+    }
+    while ( FindNextFileW ( h, &fd ) );
+    FindClose ( h );
+    return found;
+}
+
 bool sv_restore_check_conflict ( const SvConfig* cfg, const SvLauncherInfo* launcher, const SvBackupVersion* ver )
 {
-    (void) cfg;
     if ( !ver || ver->path_count == 0 || ver->path_count > 64 )
         return false;
+    bool     is_custom  = is_custom_game_id_ci ( ver->game_id );
     uint64_t max_src_mt = 0, max_dst_mt = 0;
     for ( size_t i = 0; i < ver->path_count; ++i )
     {
         const SvBackupPathMeta* m = &ver->paths[ i ];
-        char                    dst[ SV_MAX_PATH ];
-        if ( !sv_resolve_restore_path ( m->template_str, m->install_folder, launcher, dst, sizeof ( dst ) ) )
-        {
+        if ( !is_custom && m->type != SV_PATH_REG && sv_is_pure_config_template ( m->template_str ) )
             continue;
-        }
+        char dst[ SV_MAX_PATH ];
+        if ( !resolve_restore_target ( cfg, launcher, ver, m, dst, sizeof ( dst ), nullptr, 0 ) )
+            continue;
         if ( m->type != SV_PATH_REG )
         {
             char src[ SV_MAX_PATH ];
             sv_path_join ( src, sizeof ( src ), ver->full_path, m->folder_name );
             uint64_t smt = 0, dmt = 0;
-            sv_walk_stats ( src, true, nullptr, &smt, nullptr );
-            sv_walk_stats ( dst, false, nullptr, &dmt, nullptr );
+            if ( is_custom )
+            {
+                sv_walk_stats ( src, true, nullptr, &smt, nullptr );
+                sv_walk_stats ( dst, false, nullptr, &dmt, nullptr );
+            }
+            else
+            {
+                sv_walk_stats_gameplay ( src, nullptr, &smt, nullptr );
+                sv_walk_stats_gameplay ( dst, nullptr, &dmt, nullptr );
+            }
             if ( smt > max_src_mt )
                 max_src_mt = smt;
             if ( dmt > max_dst_mt )
@@ -1632,6 +2162,470 @@ bool sv_restore_check_conflict ( const SvConfig* cfg, const SvLauncherInfo* laun
         }
     }
     return ( max_dst_mt / 60000ULL ) > ( max_src_mt / 60000ULL );
+}
+
+static void preserve_live_non_save_children_rec ( const char* cur_live, size_t live_root_len, const char* stage_root )
+{
+    char pat[ SV_MAX_PATH ];
+    sv_path_join ( pat, sizeof ( pat ), cur_live, "*" );
+    wchar_t* wp = sv_utf8_to_wide ( pat );
+    if ( !wp )
+        return;
+    WIN32_FIND_DATAW fd;
+    HANDLE           h = FindFirstFileW ( wp, &fd );
+    free ( wp );
+    if ( h == INVALID_HANDLE_VALUE )
+        return;
+    do
+    {
+        if ( wcscmp ( fd.cFileName, L"." ) == 0 || wcscmp ( fd.cFileName, L".." ) == 0 )
+            continue;
+        if ( fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
+            continue;
+        char name[ SV_MAX_NAME ], live_child[ SV_MAX_PATH ];
+        sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
+        sv_path_join ( live_child, sizeof ( live_child ), cur_live, name );
+        const char* rel = live_child + live_root_len;
+        while ( *rel == '\\' || *rel == '/' )
+            ++rel;
+        if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+        {
+            preserve_live_non_save_children_rec ( live_child, live_root_len, stage_root );
+        }
+        else if ( sv_is_non_save_child ( rel ) )
+        {
+            char stage_child[ SV_MAX_PATH ];
+            sv_path_join ( stage_child, sizeof ( stage_child ), stage_root, rel );
+            if ( !sv_path_exists ( stage_child ) )
+            {
+                (void) sv_copy_file ( live_child, stage_child );
+            }
+        }
+    }
+    while ( FindNextFileW ( h, &fd ) );
+    FindClose ( h );
+}
+
+static bool remove_gameplay_children_in_place_rec (
+    const char* cur_dir,
+    size_t      root_len,
+    bool        is_custom,
+    bool*       out_has_remaining
+)
+{
+    char pat[ SV_MAX_PATH ];
+    sv_path_join ( pat, sizeof ( pat ), cur_dir, "*" );
+    wchar_t* wp = sv_utf8_to_wide ( pat );
+    if ( !wp )
+        return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE           h = FindFirstFileW ( wp, &fd );
+    free ( wp );
+    if ( h == INVALID_HANDLE_VALUE )
+        return GetLastError () == ERROR_FILE_NOT_FOUND;
+
+    bool ok            = true;
+    bool has_remaining = false;
+    do
+    {
+        if ( wcscmp ( fd.cFileName, L"." ) == 0 || wcscmp ( fd.cFileName, L".." ) == 0 )
+            continue;
+        char name[ SV_MAX_NAME ], child[ SV_MAX_PATH ];
+        sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
+        sv_path_join ( child, sizeof ( child ), cur_dir, name );
+        const char* rel = child + root_len;
+        while ( *rel == '\\' || *rel == '/' )
+            ++rel;
+        if ( !is_custom && sv_is_non_save_child ( rel ) )
+        {
+            has_remaining = true;
+            continue;
+        }
+        if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+        {
+            bool sub_rem = false;
+            if ( !remove_gameplay_children_in_place_rec ( child, root_len, is_custom, &sub_rem ) )
+            {
+                ok = false;
+                break;
+            }
+            if ( sub_rem )
+            {
+                has_remaining = true;
+            }
+            else
+            {
+                wchar_t* wc = sv_utf8_to_wide ( child );
+                if ( wc )
+                {
+                    SetFileAttributesW ( wc, FILE_ATTRIBUTE_NORMAL );
+                    RemoveDirectoryW ( wc );
+                    free ( wc );
+                }
+            }
+        }
+        else
+        {
+            wchar_t* wc = sv_utf8_to_wide ( child );
+            if ( wc )
+            {
+                SetFileAttributesW ( wc, FILE_ATTRIBUTE_NORMAL );
+                if ( !DeleteFileW ( wc ) && GetLastError () != ERROR_FILE_NOT_FOUND )
+                    ok = false;
+                free ( wc );
+            }
+            if ( !ok )
+                break;
+        }
+    }
+    while ( FindNextFileW ( h, &fd ) );
+    FindClose ( h );
+    if ( out_has_remaining )
+        *out_has_remaining = has_remaining;
+    return ok;
+}
+
+static bool restore_dir_full_replacement ( const char* src_dir, const char* dst_dir, bool is_custom )
+{
+    char norm_dst[ SV_MAX_PATH ];
+    sv_strlcpy ( norm_dst, dst_dir, sizeof ( norm_dst ) );
+    sv_path_normalize_win ( norm_dst );
+    size_t dlen = strlen ( norm_dst );
+    while ( dlen > 3 && norm_dst[ dlen - 1 ] == '\\' )
+        norm_dst[ --dlen ] = '\0';
+
+    char parent[ SV_MAX_PATH ];
+    sv_path_dirname ( parent, sizeof ( parent ), norm_dst );
+    if ( parent[ 0 ] && !sv_ensure_dir ( parent ) )
+        return false;
+
+    DWORD pid = GetCurrentProcessId ();
+    char  stage_dir[ SV_MAX_PATH + 32 ], prev_dir[ SV_MAX_PATH + 32 ];
+    snprintf ( stage_dir, sizeof ( stage_dir ), "%s.sv_stage_%lu", norm_dst, (unsigned long) pid );
+    snprintf ( prev_dir, sizeof ( prev_dir ), "%s.sv_prev_%lu", norm_dst, (unsigned long) pid );
+    sv_remove_tree ( stage_dir );
+    sv_remove_tree ( prev_dir );
+    if ( !sv_ensure_dir ( stage_dir ) )
+        return false;
+
+    bool staged_ok = false;
+    if ( is_custom )
+    {
+        staged_ok = sv_copy_tree ( src_dir, stage_dir );
+    }
+    else
+    {
+        uint64_t copied = 0;
+        staged_ok       = sv_copy_tree_gameplay ( src_dir, stage_dir, &copied );
+    }
+    if ( !staged_ok )
+    {
+        sv_remove_tree ( stage_dir );
+        return false;
+    }
+
+    if ( !is_custom && sv_dir_exists ( norm_dst ) )
+    {
+        preserve_live_non_save_children_rec ( norm_dst, dlen, stage_dir );
+    }
+
+    if ( !sv_dir_exists ( norm_dst ) )
+    {
+        if ( move_path ( stage_dir, norm_dst, MOVEFILE_WRITE_THROUGH ) )
+            return true;
+        bool ok = sv_copy_tree ( stage_dir, norm_dst );
+        sv_remove_tree ( stage_dir );
+        return ok;
+    }
+
+    sv_ensure_writable_tree ( norm_dst );
+    if ( move_path ( norm_dst, prev_dir, MOVEFILE_WRITE_THROUGH ) )
+    {
+        if ( move_path ( stage_dir, norm_dst, MOVEFILE_WRITE_THROUGH ) && sv_dir_exists ( norm_dst ) )
+        {
+            sv_remove_tree ( prev_dir );
+            return true;
+        }
+        // Rollback atomic swap
+        move_path ( prev_dir, norm_dst, MOVEFILE_WRITE_THROUGH );
+        sv_remove_tree ( stage_dir );
+        return false;
+    }
+
+    // Fallback when an open folder handle blocks renaming norm_dst itself
+    if ( !sv_copy_tree ( norm_dst, prev_dir ) )
+    {
+        sv_remove_tree ( stage_dir );
+        return false;
+    }
+    bool dummy_rem = false;
+    bool ok        = remove_gameplay_children_in_place_rec ( norm_dst, dlen, is_custom, &dummy_rem )
+                  && sv_copy_tree ( stage_dir, norm_dst );
+    if ( !ok )
+    {
+        (void) sv_copy_tree ( prev_dir, norm_dst );
+    }
+    sv_remove_tree ( stage_dir );
+    sv_remove_tree ( prev_dir );
+    return ok;
+}
+
+static bool restore_file_atomic ( const char* src_file, const char* dst_file )
+{
+    char parent[ SV_MAX_PATH ];
+    sv_path_dirname ( parent, sizeof ( parent ), dst_file );
+    if ( parent[ 0 ] && !sv_ensure_dir ( parent ) )
+        return false;
+    if ( sv_file_exists ( dst_file ) )
+        sv_ensure_writable_tree ( dst_file );
+
+    char tmp_file[ SV_MAX_PATH + 32 ];
+    snprintf ( tmp_file, sizeof ( tmp_file ), "%s.sv_tmp_%lu", dst_file, (unsigned long) GetCurrentProcessId () );
+    if ( !sv_copy_file ( src_file, tmp_file ) )
+        return false;
+    if ( move_path ( tmp_file, dst_file, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ) )
+        return true;
+    sv_remove_tree ( tmp_file );
+    return sv_copy_file ( src_file, dst_file );
+}
+
+typedef struct WildcardCleanupRule
+{
+    char parent_dir[ SV_MAX_PATH ];
+    char pattern[ SV_MAX_NAME ];
+} WildcardCleanupRule;
+
+static void add_wildcard_rule (
+    WildcardCleanupRule* rules,
+    size_t*              rule_cnt,
+    size_t               max_rules,
+    const char*          parent_dir,
+    const char*          pattern
+)
+{
+    if ( !parent_dir || !parent_dir[ 0 ] || !pattern || !pattern[ 0 ] || strcmp ( pattern, "**" ) == 0 )
+        return;
+    if ( !strchr ( pattern, '*' ) && !strchr ( pattern, '?' ) )
+        return;
+    for ( size_t i = 0; i < *rule_cnt; ++i )
+    {
+        if ( sv_strcasecmp ( rules[ i ].parent_dir, parent_dir ) == 0
+             && sv_strcasecmp ( rules[ i ].pattern, pattern ) == 0 )
+        {
+            return;
+        }
+    }
+    if ( *rule_cnt < max_rules )
+    {
+        sv_strlcpy ( rules[ *rule_cnt ].parent_dir, parent_dir, sizeof ( rules[ *rule_cnt ].parent_dir ) );
+        sv_strlcpy ( rules[ *rule_cnt ].pattern, pattern, sizeof ( rules[ *rule_cnt ].pattern ) );
+        ( *rule_cnt )++;
+    }
+}
+
+static void prune_prerestore_snapshots ( const char* game_snap_root, int keep_max )
+{
+    if ( keep_max <= 0 || !sv_dir_exists ( game_snap_root ) )
+        return;
+    char pat[ SV_MAX_PATH ];
+    sv_path_join ( pat, sizeof ( pat ), game_snap_root, "*" );
+    wchar_t* wp = sv_utf8_to_wide ( pat );
+    if ( !wp )
+        return;
+    WIN32_FIND_DATAW fd;
+    HANDLE           h = FindFirstFileW ( wp, &fd );
+    free ( wp );
+    if ( h == INVALID_HANDLE_VALUE )
+        return;
+
+    SvStrList snaps;
+    sv_strlist_init ( &snaps );
+    do
+    {
+        if ( wcscmp ( fd.cFileName, L"." ) == 0 || wcscmp ( fd.cFileName, L".." ) == 0 )
+            continue;
+        if ( !( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) )
+            continue;
+        char name[ 64 ];
+        sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
+        if ( name[ 0 ] && name[ 0 ] != '.' )
+            sv_strlist_push ( &snaps, name );
+    }
+    while ( FindNextFileW ( h, &fd ) );
+    FindClose ( h );
+
+    if ( (int) snaps.count > keep_max )
+    {
+        qsort ( snaps.items, snaps.count, sizeof ( char* ), cmp_str_asc );
+        size_t del_cnt = snaps.count - (size_t) keep_max;
+        for ( size_t i = 0; i < del_cnt; ++i )
+        {
+            char sdir[ SV_MAX_PATH ];
+            sv_path_join ( sdir, sizeof ( sdir ), game_snap_root, snaps.items[ i ] );
+            sv_remove_tree ( sdir );
+        }
+    }
+    sv_strlist_free ( &snaps );
+}
+
+static void create_prerestore_safety_snapshot (
+    const SvBackupVersion*     ver,
+    const bool                 path_active[ 64 ],
+    const char                 resolved_dsts[ 64 ][ SV_MAX_PATH ],
+    const WildcardCleanupRule* wc_rules,
+    size_t                     wc_cnt,
+    bool                       is_custom
+)
+{
+    bool any_live = false;
+    for ( size_t i = 0; i < ver->path_count && !any_live; ++i )
+    {
+        if ( !path_active[ i ] )
+            continue;
+        const SvBackupPathMeta* m = &ver->paths[ i ];
+        if ( m->type == SV_PATH_REG )
+        {
+            any_live = sv_reg_key_exists ( resolved_dsts[ i ] );
+        }
+        else if ( m->type == SV_PATH_DIR )
+        {
+            uint64_t fl = 0;
+            if ( is_custom )
+                sv_walk_stats ( resolved_dsts[ i ], false, nullptr, nullptr, &fl );
+            else
+                sv_walk_stats_gameplay ( resolved_dsts[ i ], nullptr, nullptr, &fl );
+            any_live = ( fl > 0 );
+        }
+        else
+        {
+            any_live = sv_file_exists ( resolved_dsts[ i ] );
+        }
+    }
+    for ( size_t r = 0; r < wc_cnt && !any_live; ++r )
+    {
+        if ( sv_dir_exists ( wc_rules[ r ].parent_dir ) )
+            any_live = true;
+    }
+    if ( !any_live )
+        return;
+
+    char appdata[ SV_MAX_PATH ], pre_root[ SV_MAX_PATH ], safe_id[ SV_MAX_ID ], game_snap_root[ SV_MAX_PATH ];
+    sv_get_appdata_dir ( appdata, sizeof ( appdata ) );
+    sv_path_join ( pre_root, sizeof ( pre_root ), appdata, "PreRestore" );
+    sanitize_folder_id ( ver->game_id, safe_id, sizeof ( safe_id ) );
+    sv_path_join ( game_snap_root, sizeof ( game_snap_root ), pre_root, safe_id );
+    sv_ensure_dir ( game_snap_root );
+
+    char ts[ 32 ], snap_id[ 48 ], snap_dir[ SV_MAX_PATH ];
+    sv_format_version_now ( ts, sizeof ( ts ) );
+    bool created_dir = false;
+    for ( int suf = 1; suf <= 99; ++suf )
+    {
+        if ( suf == 1 )
+            sv_strlcpy ( snap_id, ts, sizeof ( snap_id ) );
+        else
+            snprintf ( snap_id, sizeof ( snap_id ), "%s_%d", ts, suf );
+        sv_path_join ( snap_dir, sizeof ( snap_dir ), game_snap_root, snap_id );
+        if ( !sv_path_exists ( snap_dir ) && sv_ensure_dir ( snap_dir ) )
+        {
+            created_dir = true;
+            break;
+        }
+    }
+    if ( !created_dir )
+        return;
+
+    uint64_t saved_items = 0;
+    for ( size_t i = 0; i < ver->path_count; ++i )
+    {
+        if ( !path_active[ i ] )
+            continue;
+        const SvBackupPathMeta* m = &ver->paths[ i ];
+        char                    pdir[ SV_MAX_PATH ];
+        sv_path_join ( pdir, sizeof ( pdir ), snap_dir, m->folder_name[ 0 ] ? m->folder_name : "path1" );
+        if ( m->type == SV_PATH_REG )
+        {
+            if ( sv_reg_key_exists ( resolved_dsts[ i ] ) )
+            {
+                char reg_dst[ SV_MAX_PATH ];
+                sv_path_join ( reg_dst, sizeof ( reg_dst ), pdir, "registry_backup.reg" );
+                if ( sv_reg_export_file ( resolved_dsts[ i ], reg_dst ) )
+                    saved_items += 1;
+            }
+        }
+        else if ( m->type == SV_PATH_DIR )
+        {
+            if ( sv_dir_exists ( resolved_dsts[ i ] ) )
+            {
+                if ( is_custom )
+                {
+                    if ( sv_copy_tree ( resolved_dsts[ i ], pdir ) )
+                        saved_items += 1;
+                }
+                else
+                {
+                    uint64_t cnt = 0;
+                    sv_copy_tree_gameplay ( resolved_dsts[ i ], pdir, &cnt );
+                    if ( cnt == 0 )
+                        sv_remove_tree ( pdir );
+                    saved_items += cnt;
+                }
+            }
+        }
+        else
+        {
+            if ( sv_file_exists ( resolved_dsts[ i ] ) )
+            {
+                char dst_f[ SV_MAX_PATH ];
+                sv_path_join ( dst_f, sizeof ( dst_f ), pdir, sv_path_basename ( resolved_dsts[ i ] ) );
+                if ( sv_copy_file ( resolved_dsts[ i ], dst_f ) )
+                    saved_items += 1;
+            }
+        }
+    }
+
+    // Also snapshot any extra wildcard-matching live gameplay files before cleanup
+    for ( size_t r = 0; r < wc_cnt; ++r )
+    {
+        char pat[ SV_MAX_PATH ];
+        sv_path_join ( pat, sizeof ( pat ), wc_rules[ r ].parent_dir, "*" );
+        wchar_t* wp = sv_utf8_to_wide ( pat );
+        if ( !wp )
+            continue;
+        WIN32_FIND_DATAW fd;
+        HANDLE           h = FindFirstFileW ( wp, &fd );
+        free ( wp );
+        if ( h == INVALID_HANDLE_VALUE )
+            continue;
+        char wdir[ SV_MAX_PATH ];
+        snprintf ( wdir, sizeof ( wdir ), "%s\\wildcard%zu", snap_dir, r + 1 );
+        do
+        {
+            if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+                continue;
+            char fname[ SV_MAX_NAME ];
+            sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
+            if ( !is_custom && sv_is_non_save_filename ( fname ) )
+                continue;
+            if ( sv_glob_match_ci ( wc_rules[ r ].pattern, fname ) )
+            {
+                char sfile[ SV_MAX_PATH ], dfile[ SV_MAX_PATH ];
+                sv_path_join ( sfile, sizeof ( sfile ), wc_rules[ r ].parent_dir, fname );
+                sv_path_join ( dfile, sizeof ( dfile ), wdir, fname );
+                if ( sv_copy_file ( sfile, dfile ) )
+                    saved_items += 1;
+            }
+        }
+        while ( FindNextFileW ( h, &fd ) );
+        FindClose ( h );
+    }
+
+    if ( saved_items == 0 )
+    {
+        sv_remove_tree ( snap_dir );
+        return;
+    }
+    prune_prerestore_snapshots ( game_snap_root, 3 );
 }
 
 SvStatus sv_restore_game (
@@ -1644,7 +2638,6 @@ SvStatus sv_restore_game (
     size_t                 err_cap
 )
 {
-    (void) cfg;
     if ( out_local_newer_conflict )
         *out_local_newer_conflict = false;
     if ( !ver || ver->path_count == 0 )
@@ -1653,8 +2646,6 @@ SvStatus sv_restore_game (
             sv_strlcpy ( err_buf, "Backup contains no restorable paths.", err_cap );
         return SV_ERR_INVALID;
     }
-
-    char resolved_dsts[ 64 ][ SV_MAX_PATH ];
     if ( ver->path_count > 64 )
     {
         if ( err_buf )
@@ -1662,29 +2653,149 @@ SvStatus sv_restore_game (
         return SV_ERR_INVALID;
     }
 
-    uint64_t max_src_mt = 0, max_dst_mt = 0;
+    // 1. Live running-process guard
+    char running_exe[ SV_MAX_NAME ] = "";
+    if ( sv_is_game_running ( cfg, launcher, ver->game_id, running_exe, sizeof ( running_exe ) ) )
+    {
+        if ( err_buf )
+        {
+            snprintf ( err_buf, err_cap, "游戏正在运行中 (%s)，请先关闭游戏再还原存档", running_exe );
+        }
+        SV_LOG_WARN ( "还原", "还原阻止 [%s]: 游戏正在运行 (%s)", ver->game_id, running_exe );
+        return SV_ERR_BUSY;
+    }
+
+    // 2. Legacy pure-config filtering & restorable gameplay count
+    bool     is_custom         = is_custom_game_id_ci ( ver->game_id );
+    bool     path_active[ 64 ] = { 0 };
+    char     src_files[ 64 ][ SV_MAX_PATH ];
+    uint64_t restorable_gameplay_items = 0;
+
+    memset ( src_files, 0, sizeof ( src_files ) );
     for ( size_t i = 0; i < ver->path_count; ++i )
     {
         const SvBackupPathMeta* m = &ver->paths[ i ];
-        if ( !sv_resolve_restore_path (
-                 m->template_str,
-                 m->install_folder,
+        if ( !is_custom && m->type != SV_PATH_REG && sv_is_pure_config_template ( m->template_str ) )
+            continue;
+
+        char src[ SV_MAX_PATH ];
+        sv_path_join ( src, sizeof ( src ), ver->full_path, m->folder_name );
+        if ( m->type == SV_PATH_REG )
+        {
+            char reg_src[ SV_MAX_PATH ];
+            sv_path_join ( reg_src, sizeof ( reg_src ), src, "registry_backup.reg" );
+            if ( sv_file_exists ( reg_src ) )
+            {
+                sv_strlcpy ( src_files[ i ], reg_src, sizeof ( src_files[ i ] ) );
+                path_active[ i ] = true;
+                restorable_gameplay_items += 1;
+            }
+        }
+        else if ( m->type == SV_PATH_DIR )
+        {
+            if ( !sv_dir_exists ( src ) )
+                continue;
+            uint64_t fl = 0;
+            if ( is_custom )
+                sv_walk_stats ( src, true, nullptr, nullptr, &fl );
+            else
+                sv_walk_stats_gameplay ( src, nullptr, nullptr, &fl );
+            if ( is_custom || fl > 0 )
+            {
+                path_active[ i ] = true;
+                restorable_gameplay_items += ( fl > 0 ? fl : 1 );
+            }
+        }
+        else
+        {
+            const char* pref_bn = sv_path_basename ( m->template_str );
+            if ( find_backed_up_single_file ( src, pref_bn, src_files[ i ], sizeof ( src_files[ i ] ) ) )
+            {
+                if ( !is_custom && sv_is_non_save_filename ( sv_path_basename ( src_files[ i ] ) ) )
+                    continue;
+                path_active[ i ] = true;
+                restorable_gameplay_items += 1;
+            }
+        }
+    }
+
+    if ( !is_custom && restorable_gameplay_items == 0 )
+    {
+        if ( err_buf )
+        {
+            sv_strlcpy ( err_buf, "该历史备份仅包含游戏设置文件，无游玩进度数据，已阻止覆盖当前存档", err_cap );
+        }
+        SV_LOG_WARN ( "还原", "已拒绝纯设置备份还原 [%s] 版本=%s", ver->game_id, ver->version_id );
+        return SV_ERR_NOT_FOUND;
+    }
+
+    // 3. Smart target path resolution + timestamp conflict check
+    char                resolved_dsts[ 64 ][ SV_MAX_PATH ];
+    WildcardCleanupRule wc_rules[ 64 ];
+    size_t              wc_cnt     = 0;
+    uint64_t            max_src_mt = 0, max_dst_mt = 0;
+    memset ( resolved_dsts, 0, sizeof ( resolved_dsts ) );
+
+    for ( size_t i = 0; i < ver->path_count; ++i )
+    {
+        if ( !path_active[ i ] )
+            continue;
+        const SvBackupPathMeta* m = &ver->paths[ i ];
+        if ( !resolve_restore_target (
+                 cfg,
                  launcher,
+                 ver,
+                 m,
                  resolved_dsts[ i ],
-                 sizeof ( resolved_dsts[ i ] )
+                 sizeof ( resolved_dsts[ i ] ),
+                 err_buf,
+                 err_cap
              ) )
         {
-            if ( err_buf )
-                snprintf ( err_buf, err_cap, "Cannot resolve restore path: %s", m->template_str );
             return SV_ERR_NOT_FOUND;
+        }
+        if ( m->type == SV_PATH_FILE )
+        {
+            const char* dst_bn = sv_path_basename ( resolved_dsts[ i ] );
+            if ( strchr ( dst_bn, '*' ) || strchr ( dst_bn, '?' ) )
+            {
+                char pdir[ SV_MAX_PATH ], pattern[ SV_MAX_NAME ];
+                sv_strlcpy ( pattern, dst_bn, sizeof ( pattern ) );
+                sv_path_dirname ( pdir, sizeof ( pdir ), resolved_dsts[ i ] );
+                add_wildcard_rule ( wc_rules, &wc_cnt, 64, pdir, pattern );
+                sv_path_join (
+                    resolved_dsts[ i ],
+                    sizeof ( resolved_dsts[ i ] ),
+                    pdir,
+                    sv_path_basename ( src_files[ i ] )
+                );
+            }
+            else if ( m->source_template[ 0 ] )
+            {
+                const char* pat_bn = sv_path_basename ( m->source_template );
+                if ( strchr ( pat_bn, '*' ) || strchr ( pat_bn, '?' ) )
+                {
+                    char pdir[ SV_MAX_PATH ];
+                    sv_path_dirname ( pdir, sizeof ( pdir ), resolved_dsts[ i ] );
+                    add_wildcard_rule ( wc_rules, &wc_cnt, 64, pdir, pat_bn );
+                }
+            }
         }
         if ( m->type != SV_PATH_REG )
         {
             char src[ SV_MAX_PATH ];
             sv_path_join ( src, sizeof ( src ), ver->full_path, m->folder_name );
             uint64_t smt = 0, dmt = 0;
-            sv_walk_stats ( src, true, nullptr, &smt, nullptr );
-            sv_walk_stats ( resolved_dsts[ i ], false, nullptr, &dmt, nullptr );
+            if ( is_custom )
+            {
+                sv_walk_stats ( src, true, nullptr, &smt, nullptr );
+                sv_walk_stats ( resolved_dsts[ i ], false, nullptr, &dmt, nullptr );
+            }
+            else
+            {
+                sv_walk_stats_gameplay ( src, nullptr, &smt, nullptr );
+                sv_walk_stats_gameplay ( resolved_dsts[ i ], nullptr, &dmt, nullptr );
+            }
             if ( smt > max_src_mt )
                 max_src_mt = smt;
             if ( dmt > max_dst_mt )
@@ -1708,48 +2819,152 @@ SvStatus sv_restore_game (
         return SV_ERR_CONFLICT;
     }
 
+    // Also recover wildcard SV_PATH_FILE patterns from SvGameDb for legacy backups without source_template
+    if ( !is_custom )
+    {
+        bool any_file_without_wc = false;
+        for ( size_t i = 0; i < ver->path_count; ++i )
+        {
+            if ( path_active[ i ] && ver->paths[ i ].type == SV_PATH_FILE && !ver->paths[ i ].source_template[ 0 ] )
+            {
+                any_file_without_wc = true;
+                break;
+            }
+        }
+        if ( any_file_without_wc )
+        {
+            SvGameDb db;
+            sv_gamedb_init ( &db );
+            if ( sv_gamedb_load ( &db, cfg ? cfg->db_path : nullptr ) )
+            {
+                char steam_id[ 32 ] = "";
+                parse_steam_digits_from_id ( ver->game_id, steam_id, sizeof ( steam_id ) );
+                for ( size_t k = 0; k < db.count; ++k )
+                {
+                    const SvGameEntry* e = &db.entries[ k ];
+                    if ( !same_game_id_normalized ( e->id, ver->game_id )
+                         && !( steam_id[ 0 ] && strcmp ( e->steam_id, steam_id ) == 0 ) )
+                    {
+                        continue;
+                    }
+                    for ( size_t t = 0; t < e->win_templates.count; ++t )
+                    {
+                        const char* db_tpl = e->win_templates.items[ t ];
+                        const char* pat_bn = sv_path_basename ( db_tpl );
+                        if ( !strchr ( pat_bn, '*' ) && !strchr ( pat_bn, '?' ) )
+                            continue;
+                        for ( size_t i = 0; i < ver->path_count; ++i )
+                        {
+                            if ( !path_active[ i ] || ver->paths[ i ].type != SV_PATH_FILE )
+                                continue;
+                            const char* fbn = sv_path_basename ( resolved_dsts[ i ] );
+                            if ( sv_glob_match_ci ( pat_bn, fbn ) )
+                            {
+                                char pdir[ SV_MAX_PATH ];
+                                sv_path_dirname ( pdir, sizeof ( pdir ), resolved_dsts[ i ] );
+                                add_wildcard_rule ( wc_rules, &wc_cnt, 64, pdir, pat_bn );
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            sv_gamedb_free ( &db );
+        }
+    }
+
+    // 4. Pre-restore safety snapshot (%APPDATA%\GameSaver\PreRestore\<safe_game_id>\<ts>\path<i>, max 3)
+    create_prerestore_safety_snapshot ( ver, path_active, resolved_dsts, wc_rules, wc_cnt, is_custom );
+
+    // 5. Transactional full-replacement restore
+    SvStrList restored_files;
+    sv_strlist_init ( &restored_files );
+
     for ( size_t i = 0; i < ver->path_count; ++i )
     {
+        if ( !path_active[ i ] )
+            continue;
         const SvBackupPathMeta* m = &ver->paths[ i ];
         char                    src[ SV_MAX_PATH ];
         sv_path_join ( src, sizeof ( src ), ver->full_path, m->folder_name );
         if ( m->type == SV_PATH_REG )
         {
-            char reg_src[ SV_MAX_PATH ];
-            sv_path_join ( reg_src, sizeof ( reg_src ), src, "registry_backup.reg" );
-            if ( !sv_reg_import_file ( reg_src ) )
+            if ( !sv_reg_import_file ( src_files[ i ] ) )
             {
                 if ( err_buf )
                     sv_strlcpy ( err_buf, "Failed to import registry backup.", err_cap );
-                SV_LOG_ERR ( "还原", "注册表恢复失败 [%s]: %s", ver->game_id, reg_src );
+                SV_LOG_ERR ( "还原", "注册表恢复失败 [%s]: %s", ver->game_id, src_files[ i ] );
+                sv_strlist_free ( &restored_files );
                 return SV_ERR_IO;
             }
         }
         else if ( m->type == SV_PATH_DIR )
         {
-            sv_ensure_writable_tree ( resolved_dsts[ i ] );
-            if ( !sv_copy_tree ( src, resolved_dsts[ i ] ) )
+            if ( !restore_dir_full_replacement ( src, resolved_dsts[ i ], is_custom ) )
             {
                 if ( err_buf )
                     snprintf ( err_buf, err_cap, "Failed to restore folder: %s", resolved_dsts[ i ] );
                 SV_LOG_ERR ( "还原", "目录恢复失败 [%s]: %s", ver->game_id, resolved_dsts[ i ] );
+                sv_strlist_free ( &restored_files );
                 return SV_ERR_IO;
             }
         }
         else
         {
-            char src_file[ SV_MAX_PATH ];
-            sv_path_join ( src_file, sizeof ( src_file ), src, sv_path_basename ( resolved_dsts[ i ] ) );
-            sv_ensure_writable_tree ( resolved_dsts[ i ] );
-            if ( !sv_copy_file ( src_file, resolved_dsts[ i ] ) )
+            if ( !restore_file_atomic ( src_files[ i ], resolved_dsts[ i ] ) )
             {
                 if ( err_buf )
                     snprintf ( err_buf, err_cap, "Failed to restore file: %s", resolved_dsts[ i ] );
                 SV_LOG_ERR ( "还原", "文件恢复失败 [%s]: %s", ver->game_id, resolved_dsts[ i ] );
+                sv_strlist_free ( &restored_files );
                 return SV_ERR_IO;
             }
+            sv_strlist_push_unique_ci ( &restored_files, resolved_dsts[ i ] );
         }
     }
+
+    // 6. Wildcard SV_PATH_FILE extra gameplay file cleanup
+    if ( !is_custom && wc_cnt > 0 )
+    {
+        for ( size_t r = 0; r < wc_cnt; ++r )
+        {
+            char pat[ SV_MAX_PATH ];
+            sv_path_join ( pat, sizeof ( pat ), wc_rules[ r ].parent_dir, "*" );
+            wchar_t* wp = sv_utf8_to_wide ( pat );
+            if ( !wp )
+                continue;
+            WIN32_FIND_DATAW fd;
+            HANDLE           h = FindFirstFileW ( wp, &fd );
+            free ( wp );
+            if ( h == INVALID_HANDLE_VALUE )
+                continue;
+            do
+            {
+                if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
+                    continue;
+                char fname[ SV_MAX_NAME ], full[ SV_MAX_PATH ];
+                sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
+                if ( sv_is_non_save_filename ( fname ) )
+                    continue;
+                if ( !sv_glob_match_ci ( wc_rules[ r ].pattern, fname ) )
+                    continue;
+                sv_path_join ( full, sizeof ( full ), wc_rules[ r ].parent_dir, fname );
+                if ( sv_strlist_contains_ci ( &restored_files, full ) )
+                    continue;
+                wchar_t* wf = sv_utf8_to_wide ( full );
+                if ( wf )
+                {
+                    SetFileAttributesW ( wf, FILE_ATTRIBUTE_NORMAL );
+                    DeleteFileW ( wf );
+                    free ( wf );
+                }
+            }
+            while ( FindNextFileW ( h, &fd ) );
+            FindClose ( h );
+        }
+    }
+
+    sv_strlist_free ( &restored_files );
     SV_LOG_INFO (
         "还原",
         "还原成功 [%s] 版本=%s",

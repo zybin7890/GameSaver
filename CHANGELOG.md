@@ -2,6 +2,39 @@
 
 本文件记录 Game Saver 各正式版本的主要改动。下载安装包请前往 [GitHub Releases](https://github.com/zybin7890/GameSaver/releases)。
 
+## v1.2.0 (2026-12-27)
+
+### 纯净存档过滤
+
+- **按 Ludusavi 标签区分存档与配置**：导入清单时识别 `tags: [save]` / `tags: [config]`，丢弃纯配置、缓存与日志条目；修复 `when: [{ store: ... }]` 不含 `os:` 时启动项被误删的问题，保留 `PBZ.exe`、`SB.exe` 等真实游戏可执行文件。
+- **读取旧数据库时同样过滤**：新增 `sv_is_pure_config_template`、`sv_is_non_save_filename`、`sv_is_non_save_child`，在加载与克隆游戏条目时剔除 `Saved\Config`、`Config\Windows`、`CrashReportClient`、`Logs`、`shadercache`、`hardwaresettings` 及 `GameUserSettings.ini`、`Engine.ini`、`options.xml`、`settings.ini` 等配置/缓存文件，同时保留 `SystemData.dat`、`profile.dat`、`SavesContainer.sav` 等真实玩法存档与角色档案。
+- **修正游戏存档路径**：《城市：天际线 II》改为只备份 `Saves`（含 `Maps`）而不再扫描含 `.cache`、`Logs`、`Player.log` 的根目录；移除《杀戮尖塔》的 `preferences` 配置模板；`<root>/userdata/` 正确映射为 `{{p|steam}}/userdata/`。
+- **重建内置游戏数据库**：基于最新 Ludusavi 清单重新生成 `games_db.svdb`，过滤纯网游与工具条目后保留约 2 万条记录，并补全 Steam 商店、Wikidata 与中文维基百科的官方简体中文名称（无机器翻译）。
+
+### 智能安装路径发现与进程学习
+
+- **多磁盘游戏目录扫描**：自动扫描所有固定磁盘的 `GamesLibrary`、`Games`、`PC Games` 目录及其库父目录，枚举直接子文件夹作为候选安装目录，不再只依赖配置里可能过时的旧路径。
+- **按游戏条目解析真实安装位置**：新增 `sv_launcher_find_install_for_entry`，为 `{{p|game}}` 模板优先定位实际存在的游戏目录，修正《影之刃零》等游戏因旧路径 `Phantom Blade Zero` 失效而只备份到配置的问题。
+- **后台进程学习与辅助进程过滤**：后台守护通过 `QueryFullProcessImageNameW` 读取运行中游戏进程及其父进程链，仅在命中安装根目录或 `{{p|game}}` 模板时自动学习安装目录并写回配置；`sv_is_ignored_helper_exe` 过滤卸载器、崩溃处理器、启动器、反作弊安装器，以及 `python.exe`、`pythonw.exe`、`node.exe` 等通用解释器，避免宿主脚本进程被误判为游戏。
+- **合并目录内可执行文件并纠正错误目标**：发现游戏目录时合并其中的真实游戏可执行文件，默认启动项排除辅助进程；《剑星》不再跟踪 `crs-handler.exe` 崩溃报告器。
+
+### 备份与还原可靠性
+
+- **游戏运行中禁止备份**：新增 `sv_is_game_running` 检查，游戏仍在运行时备份直接返回 `SV_ERR_BUSY`，避免把写了一半的存档或仅配置状态当作有效版本。
+- **只备份玩法存档并拒绝空/纯配置备份**：备份前按玩法文件计算内容指纹，仅复制玩法存档与必要元数据；实际玩法文件为 0 时中止备份，纯配置文件不再生成新版本或淘汰真实存档。
+- **还原前自动快照与原子全量替换**：还原前把当前存档目录快照到 `PreRestore\<game_id>\<时间>_before_restore`；还原时先写入临时目录再原子替换目标文件夹，清除目标中较新的旧文件并保留非玩法配置，修复新旧存档混合问题，同时清理通配符模板留下的残留。
+- **按版本 ID 锁定还原目标**：新增 `version_id` 追踪与 `find_version_idx_by_id`；确认还原后若备份列表刷新导致所选版本变化，则中止并提示「所选备份版本已变更，请重新选择」，避免还原到错误版本。
+
+### 界面
+
+- **游戏库直接还原入口**：游戏库卡片与「详细操作」新增还原按钮并显示可还原版本数量，可直接还原最近版本或进入该游戏的版本与还原页；还原确认对话框在本地存档时间较新时以警告图标提示冲突并默认选中「否」。
+- **版本选择保持稳定**：备份列表自动刷新后按 `version_id` 恢复选中项，不再因列表重排跳到其它版本。
+
+### 工程与测试
+
+- **Windows 单元测试**：单元测试套件扩充至 **322 项全部通过**（新增 v1.2.0 纯净存档过滤、智能路径发现、原子还原、版本锁定等覆盖）。
+- **版本号同步**：Windows 与 Linux 源码、Debian 打包脚本统一升至 1.2.0。
+
 ## v1.1.3 (2026-12-26)
 
 ### 云同步与完整性校验

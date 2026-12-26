@@ -48,6 +48,14 @@ bool sv_set_backup_pin ( SvBackupVersion* ver, bool is_permanent );
 bool sv_set_backup_note ( SvBackupVersion* ver, const char* note );
 bool sv_delete_backup_version ( const SvBackupVersion* ver );
 
+bool sv_is_game_running (
+    const SvConfig*       cfg,
+    const SvLauncherInfo* launcher,
+    const char*           game_id,
+    char*                 out_exe,
+    size_t                out_cap
+);
+
 bool sv_restore_check_conflict ( const SvConfig* cfg, const SvLauncherInfo* launcher, const SvBackupVersion* ver );
 
 SvStatus sv_restore_game (

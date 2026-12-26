@@ -22,7 +22,7 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.1.3"
+#define SV_APP_VERSION "1.2.0"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION
@@ -44,6 +44,7 @@ typedef enum SvStatus
     SV_ERR_CONFLICT  = -7,
     SV_ERR_CANCELLED = -8,
     SV_ERR_QUOTA     = -9,
+    SV_ERR_BUSY      = -10,
 } SvStatus;
 
 typedef enum SvPathType
@@ -208,6 +209,7 @@ typedef struct SvBackupPathMeta
 {
     char       folder_name[ 64 ]; // "path1", "path2"
     char       template_str[ SV_MAX_PATH ];
+    char       source_template[ SV_MAX_PATH ]; // Original template before wildcard expansion (optional)
     char       install_folder[ SV_MAX_NAME ];
     SvPathType type;
 } SvBackupPathMeta;

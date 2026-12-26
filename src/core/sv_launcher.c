@@ -1141,6 +1141,88 @@ static void index_registered_installs ( SvLauncherInfo* info )
     }
 }
 
+static bool is_skipped_library_container ( const char* name )
+{
+    if ( !name || !name[ 0 ] )
+        return true;
+    static const char* const containers[] = {
+        "SteamLibrary",
+        "EpicLibrary",
+        "EaLibrary",
+        "UplayLibrary",
+        "RstarLibrary",
+        "XboxLibrary",
+        "saved",
+    };
+    for ( size_t i = 0; i < sizeof ( containers ) / sizeof ( containers[ 0 ] ); ++i )
+    {
+        if ( sv_strcasecmp ( name, containers[ i ] ) == 0 )
+            return true;
+    }
+    return false;
+}
+
+static void add_install_root_clean ( SvLauncherInfo* info, const char* dir_in )
+{
+    if ( !info || !dir_in || !dir_in[ 0 ] )
+        return;
+    char norm[ SV_MAX_PATH ];
+    sv_strlcpy ( norm, dir_in, sizeof ( norm ) );
+    sv_path_normalize_win ( norm );
+    size_t nl = strlen ( norm );
+    while ( nl > 3 && norm[ nl - 1 ] == '\\' )
+        norm[ --nl ] = '\0';
+    if ( sv_dir_exists ( norm ) )
+    {
+        sv_strlist_push_unique_ci ( &info->install_roots, norm );
+    }
+}
+
+static void detect_custom_games_library_roots ( SvLauncherInfo* info )
+{
+    // 1. Scan fixed drives for <Drive>:\GamesLibrary, <Drive>:\Games, <Drive>:\PC Games
+    DWORD drives = GetLogicalDrives ();
+    for ( int d = 2; d < 26; ++d )
+    {
+        if ( !( drives & ( 1u << d ) ) )
+            continue;
+        char root[ 8 ];
+        snprintf ( root, sizeof ( root ), "%c:\\", 'A' + d );
+        if ( GetDriveTypeA ( root ) != DRIVE_FIXED )
+            continue;
+        static const char* const custom_roots[] = { "GamesLibrary", "Games", "PC Games" };
+        for ( size_t r = 0; r < sizeof ( custom_roots ) / sizeof ( custom_roots[ 0 ] ); ++r )
+        {
+            char cand[ SV_MAX_PATH ];
+            sv_path_join ( cand, sizeof ( cand ), root, custom_roots[ r ] );
+            add_install_root_clean ( info, cand );
+        }
+    }
+
+    // 2. Whenever a detected library root's parent/ancestor folder is named GamesLibrary or Games
+    // (e.g. E:\GamesLibrary\SteamLibrary\steamapps\common -> E:\GamesLibrary), add that ancestor too.
+    size_t orig_count = info->install_roots.count;
+    for ( size_t i = 0; i < orig_count; ++i )
+    {
+        char cur[ SV_MAX_PATH ];
+        sv_strlcpy ( cur, info->install_roots.items[ i ], sizeof ( cur ) );
+        for ( int step = 0; step < 6; ++step )
+        {
+            char parent[ SV_MAX_PATH ];
+            sv_path_dirname ( parent, sizeof ( parent ), cur );
+            if ( !parent[ 0 ] || strcmp ( parent, cur ) == 0 || strlen ( parent ) <= 3 )
+                break;
+            const char* bn = sv_path_basename ( parent );
+            if ( sv_strcasecmp ( bn, "GamesLibrary" ) == 0 || sv_strcasecmp ( bn, "Games" ) == 0
+                 || sv_strcasecmp ( bn, "PC Games" ) == 0 )
+            {
+                add_install_root_clean ( info, parent );
+            }
+            sv_strlcpy ( cur, parent, sizeof ( cur ) );
+        }
+    }
+}
+
 void sv_launcher_detect ( SvLauncherInfo* info )
 {
     if ( !info )
@@ -1183,6 +1265,7 @@ void sv_launcher_detect ( SvLauncherInfo* info )
     detect_ubisoft ( info, localappdata );
     detect_epic ( info, localappdata, programdata );
     detect_ea_gog_bnet_xbox_rstar ( info, localappdata, appdata, programdata, userprofile );
+    detect_custom_games_library_roots ( info );
 
     // Pre-enumerate subdirectories of install_roots once (O(1) per game lookup later)
     for ( size_t i = 0; i < info->install_roots.count; ++i )
@@ -1205,8 +1288,10 @@ void sv_launcher_detect ( SvLauncherInfo* info )
                 continue;
             char fname[ SV_MAX_NAME ], full[ SV_MAX_PATH ];
             sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
+            if ( is_skipped_library_container ( fname ) )
+                continue;
             sv_path_join ( full, sizeof ( full ), info->install_roots.items[ i ], fname );
-            if ( !sv_strlist_contains_ci ( &info->installed_folders, fname ) )
+            if ( !sv_strlist_contains_ci ( &info->installed_paths, full ) )
             {
                 sv_strlist_push ( &info->installed_folders, fname );
                 sv_strlist_push ( &info->installed_paths, full );
@@ -1236,7 +1321,8 @@ void sv_launcher_detect ( SvLauncherInfo* info )
                 sv_path_dirname ( parent, sizeof ( parent ), dir );
                 bn = sv_path_basename ( parent );
             }
-            if ( bn[ 0 ] && !sv_strlist_contains_ci ( &info->installed_folders, bn ) )
+            if ( bn[ 0 ] && !is_skipped_library_container ( bn )
+                 && !sv_strlist_contains_ci ( &info->installed_paths, dir ) )
             {
                 sv_strlist_push ( &info->installed_folders, bn );
                 sv_strlist_push ( &info->installed_paths, dir );
@@ -1399,28 +1485,230 @@ bool sv_launcher_find_install (
     return false;
 }
 
-static bool is_ignored_helper_exe ( const char* exe_name )
+static bool is_generic_game_subpath_seg1 ( const char* seg )
 {
+    static const char* const generic[] = {
+        "save",
+        "saves",
+        "saved",
+        "savedata",
+        "data",
+        "userdata",
+        "profiles",
+        "profile",
+        "config",
+        "settings",
+        "binaries",
+        "engine",
+        "game",
+        "common",
+        "steam",
+        "win64",
+        "x64",
+        "bin",
+        "mods",
+        "logs",
+        "cache",
+        "dlc",
+        "content",
+        "user",
+        "users",
+        "local",
+        "remote",
+        "preferences",
+    };
+    for ( size_t i = 0; i < sizeof ( generic ) / sizeof ( generic[ 0 ] ); ++i )
+    {
+        if ( sv_strcasecmp ( seg, generic[ i ] ) == 0 )
+            return true;
+    }
+    return false;
+}
+
+static bool extract_probe_seg1 ( const char* tpl, char* out_seg1, size_t cap )
+{
+    if ( !tpl || !out_seg1 || cap == 0 )
+        return false;
+    out_seg1[ 0 ] = '\0';
+    const char* p = nullptr;
+    if ( sv_strncasecmp ( tpl, "{{p|game}}", 10 ) == 0 )
+        p = tpl + 10;
+    else if ( sv_strncasecmp ( tpl, "<base>", 6 ) == 0 )
+        p = tpl + 6;
+    else if ( sv_strncasecmp ( tpl, "<game>", 6 ) == 0 )
+        p = tpl + 6;
+    else
+        return false;
+
+    if ( *p != '\\' && *p != '/' )
+        return false;
+    while ( *p == '\\' || *p == '/' )
+        ++p;
+    const char* slash = p;
+    while ( *slash && *slash != '\\' && *slash != '/' )
+        ++slash;
+    // Require {{p|game}}\<seg1>\... so <seg1> is a subdirectory rather than a root filename
+    if ( *slash != '\\' && *slash != '/' )
+        return false;
+    size_t len = (size_t) ( slash - p );
+    if ( len < 3 || len >= cap )
+        return false;
+    for ( size_t i = 0; i < len; ++i )
+    {
+        char c = p[ i ];
+        if ( c == '*' || c == '?' || c == '<' || c == '>' || c == '{' || c == '}' || c == ':' )
+            return false;
+    }
+    memcpy ( out_seg1, p, len );
+    out_seg1[ len ] = '\0';
+    if ( is_generic_game_subpath_seg1 ( out_seg1 ) )
+    {
+        out_seg1[ 0 ] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool sv_launcher_find_install_for_entry (
+    const SvLauncherInfo* info,
+    const char*           install_folder,
+    const char*           steam_id,
+    const SvStrList*      win_templates,
+    char*                 out_path,
+    size_t                out_cap
+)
+{
+    if ( !info || !out_path || out_cap == 0 )
+        return false;
+    if ( sv_launcher_find_install ( info, install_folder, steam_id, out_path, out_cap ) )
+        return true;
+    if ( !win_templates || win_templates->count == 0 )
+        return false;
+
+    for ( size_t t = 0; t < win_templates->count; ++t )
+    {
+        char seg1[ SV_MAX_NAME ];
+        if ( !extract_probe_seg1 ( win_templates->items[ t ], seg1, sizeof ( seg1 ) ) )
+            continue;
+
+        for ( size_t i = 0; i < info->installed_paths.count; ++i )
+        {
+            const char* cand_dir = info->installed_paths.items[ i ];
+            if ( !cand_dir || !cand_dir[ 0 ] )
+                continue;
+            char probe[ SV_MAX_PATH ];
+            sv_path_join ( probe, sizeof ( probe ), cand_dir, seg1 );
+            if ( sv_dir_exists ( probe ) && sv_dir_exists ( cand_dir ) )
+            {
+                sv_strlcpy ( out_path, cand_dir, out_cap );
+                return true;
+            }
+        }
+
+        // Fallback when install_roots was populated manually (e.g. unit tests) without pre-enumerating installed_paths
+        for ( size_t r = 0; r < info->install_roots.count; ++r )
+        {
+            const char* root_dir = info->install_roots.items[ r ];
+            if ( !root_dir || !sv_dir_exists ( root_dir ) )
+                continue;
+            char pat[ SV_MAX_PATH ];
+            sv_path_join ( pat, sizeof ( pat ), root_dir, "*" );
+            wchar_t* wp = sv_utf8_to_wide ( pat );
+            if ( !wp )
+                continue;
+            WIN32_FIND_DATAW fd;
+            HANDLE           h = FindFirstFileW ( wp, &fd );
+            free ( wp );
+            if ( h == INVALID_HANDLE_VALUE )
+                continue;
+            bool found = false;
+            do
+            {
+                if ( wcscmp ( fd.cFileName, L"." ) == 0 || wcscmp ( fd.cFileName, L".." ) == 0 )
+                    continue;
+                if ( !( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) )
+                    continue;
+                char fname[ SV_MAX_NAME ], full[ SV_MAX_PATH ], probe[ SV_MAX_PATH ];
+                sv_wide_to_utf8_buf ( fd.cFileName, fname, sizeof ( fname ) );
+                if ( is_skipped_library_container ( fname ) )
+                    continue;
+                sv_path_join ( full, sizeof ( full ), root_dir, fname );
+                sv_path_join ( probe, sizeof ( probe ), full, seg1 );
+                if ( sv_dir_exists ( probe ) )
+                {
+                    sv_strlcpy ( out_path, full, out_cap );
+                    found = true;
+                    break;
+                }
+            }
+            while ( FindNextFileW ( h, &fd ) );
+            FindClose ( h );
+            if ( found )
+                return true;
+        }
+    }
+    return false;
+}
+
+bool sv_is_ignored_helper_exe ( const char* exe_name )
+{
+    if ( !exe_name || !exe_name[ 0 ] )
+        return false;
+    const char*              bn        = sv_path_basename ( exe_name );
     static const char* const ignored[] = {
         "unins000.exe",
         "uninstall.exe",
-        "unitycrashhandler32.exe",
-        "unitycrashhandler64.exe",
-        "crashpad_handler.exe",
-        "crashreportclient.exe",
-        "ueprereqsetup_x64.exe",
-        "vc_redist.x64.exe",
-        "vc_redist.x86.exe",
-        "dxsetup.exe",
+        "unitycrashhandler",
+        "crashpad_handler",
+        "crashreport",
+        "crs-handler",
+        "crs-uploader",
+        "crashhandler",
+        "crashsender",
+        "bugsplat",
+        "ueprereqsetup",
+        "vc_redist",
+        "dxsetup",
         "dotnetfx",
         "easyanticheat",
+        "eaanticheat",
         "battleye",
         "bedaisy",
-        "launcher.exe"
+        "gamelaunchhelper.exe",
+        "start_protected_game.exe",
+        "dowser.exe",
+        "launcher.exe",
+        // Generic runtime binaries: many games bundle or launch a stock interpreter
+        // (Ren'Py ships/launches python.exe), and other programs on the machine run
+        // the same filename. Matching them by basename creates false "game started"
+        // detections and bogus install-directory learning.
+        "python.exe",
+        "pythonw.exe",
+        "node.exe",
     };
     for ( size_t i = 0; i < sizeof ( ignored ) / sizeof ( ignored[ 0 ] ); ++i )
     {
-        if ( sv_strcasestr ( exe_name, ignored[ i ] ) != nullptr )
+        if ( sv_strcasestr ( bn, ignored[ i ] ) != nullptr )
+            return true;
+    }
+    return false;
+}
+
+static bool is_skipped_exe_scan_subdir ( const char* name )
+{
+    static const char* const skip[] = {
+        "Engine",
+        "_CommonRedist",
+        "DirectX",
+        "Redist",
+        "Installers",
+        "CrashReportClient",
+        "EasyAntiCheat",
+        "BattlEye",
+    };
+    for ( size_t i = 0; i < sizeof ( skip ) / sizeof ( skip[ 0 ] ); ++i )
+    {
+        if ( sv_strcasecmp ( name, skip[ i ] ) == 0 )
             return true;
     }
     return false;
@@ -1428,7 +1716,7 @@ static bool is_ignored_helper_exe ( const char* exe_name )
 
 static void scan_exes_depth ( const char* dir, int depth, SvStrList* out_exes )
 {
-    if ( depth > 2 || out_exes->count >= 8 )
+    if ( depth > 3 || out_exes->count >= 24 )
         return;
     char pat[ SV_MAX_PATH ];
     sv_path_join ( pat, sizeof ( pat ), dir, "*" );
@@ -1448,7 +1736,7 @@ static void scan_exes_depth ( const char* dir, int depth, SvStrList* out_exes )
         sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
         if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
         {
-            if ( depth < 2 && sv_strcasecmp ( name, "Engine" ) != 0 && sv_strcasecmp ( name, "_CommonRedist" ) != 0 )
+            if ( depth < 3 && !is_skipped_exe_scan_subdir ( name ) )
             {
                 char sub[ SV_MAX_PATH ];
                 sv_path_join ( sub, sizeof ( sub ), dir, name );
@@ -1458,7 +1746,7 @@ static void scan_exes_depth ( const char* dir, int depth, SvStrList* out_exes )
         else
         {
             size_t len = strlen ( name );
-            if ( len > 4 && sv_strcasecmp ( name + len - 4, ".exe" ) == 0 && !is_ignored_helper_exe ( name ) )
+            if ( len > 4 && sv_strcasecmp ( name + len - 4, ".exe" ) == 0 && !sv_is_ignored_helper_exe ( name ) )
             {
                 sv_strlist_push_unique_ci ( out_exes, name );
             }

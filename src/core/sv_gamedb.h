@@ -18,6 +18,14 @@ bool sv_gamedb_save ( const SvGameDb* db, const char* svdb_path );
 // Parses Ludusavi/PCGamingWiki manifest.yaml into SvGameDb and saves svdb_path.
 bool sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const char* out_svdb_path );
 
+// Pure gameplay save vs config/log/cache filtering helpers.
+bool sv_is_pure_config_template ( const char* tpl_or_path );
+bool sv_is_non_save_filename ( const char* filename );
+bool sv_is_non_save_child ( const char* rel_path );
+void sv_walk_stats_gameplay ( const char* path, uint64_t* out_size, uint64_t* out_mtime_ms, uint64_t* out_files );
+bool sv_copy_tree_gameplay ( const char* src_dir, const char* dst_dir, uint64_t* out_copied_files );
+bool sv_validate_game_install_dir ( const char* dir, const SvStrList* win_templates, const SvStrList* exe_names );
+
 // Resolves a single template (file/dir or registry) into concrete existing paths on this machine.
 void sv_resolve_template_paths (
     const char*           templated_path,
@@ -33,6 +41,15 @@ void sv_resolve_template_paths (
 bool sv_resolve_restore_path (
     const char*           templated_path,
     const char*           install_folder,
+    const SvLauncherInfo* launcher,
+    char*                 out_path,
+    size_t                out_cap
+);
+
+// Resolves a template for restore using a pre-resolved install_path (when non-empty).
+bool sv_resolve_restore_path_with_install (
+    const char*           templated_path,
+    const char*           install_path,
     const SvLauncherInfo* launcher,
     char*                 out_path,
     size_t                out_cap

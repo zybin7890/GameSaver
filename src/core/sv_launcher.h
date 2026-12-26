@@ -15,6 +15,19 @@ bool sv_launcher_find_install (
     size_t                out_cap
 );
 
+// Looks up an installed game folder with fallback {{p|game}}\<seg1> subpath probing across installed game directories.
+bool sv_launcher_find_install_for_entry (
+    const SvLauncherInfo* info,
+    const char*           install_folder,
+    const char*           steam_id,
+    const SvStrList*      win_templates,
+    char*                 out_path,
+    size_t                out_cap
+);
+
+// True if exe_name is a known crash reporter, uninstaller, redistributable, anti-cheat stub, or launcher helper.
+bool sv_is_ignored_helper_exe ( const char* exe_name );
+
 // Discovers likely game executables inside an install folder (ignoring crash handlers / uninstallers /
 // redistributables).
 void sv_discover_game_exes ( const char* install_dir, SvStrList* out_exes );

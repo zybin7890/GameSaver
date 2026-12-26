@@ -14,7 +14,7 @@
 static_assert ( sizeof ( void* ) == 8, "GameSaver requires 64-bit pointers" );
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.1.3"
+#define SV_APP_VERSION "1.2.0"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION

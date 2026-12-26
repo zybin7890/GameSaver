@@ -4330,6 +4330,489 @@ static void test_userdata_bilingual_installed_and_3cloud_parallel ( const char* 
     sv_launcher_free ( &li );
 }
 
+static void test_v120_pure_saves_smart_discovery_and_exact_restore ( const char* root )
+{
+    printf ( "--- test_v120_pure_saves_smart_discovery_and_exact_restore ---\n" );
+    char troot[ SV_MAX_PATH ];
+    sv_path_join ( troot, sizeof ( troot ), root, "V120Suite" );
+    sv_ensure_dir ( troot );
+
+    // 1. sv_gamedb_import_manifest_yaml: tags:[save] vs tags:[config], <root>/userdata/..., launch when store:steam,
+    // helper filter
+    const char* yaml_v120 = "---\n"
+                            "\"007 First Light\":\n"
+                            "  files:\n"
+                            "    \"<root>/userdata/<storeUserId>/3768760\":\n"
+                            "      tags:\n"
+                            "        - config\n"
+                            "        - save\n"
+                            "      when:\n"
+                            "        - store: steam\n"
+                            "        - os: windows\n"
+                            "          store: steam\n"
+                            "    \"<winDocuments>/007 First Light/GameUserSettings.ini\":\n"
+                            "      tags:\n"
+                            "        - config\n"
+                            "      when:\n"
+                            "        - os: windows\n"
+                            "    \"<winDocuments>/007 First Light/Saves\":\n"
+                            "      tags:\n"
+                            "        - save\n"
+                            "      when:\n"
+                            "        - os: windows\n"
+                            "  installDir:\n"
+                            "    007 First Light: {}\n"
+                            "  launch:\n"
+                            "    \"<base>/Retail/007FirstLight.exe\":\n"
+                            "      - when:\n"
+                            "          - store: steam\n"
+                            "    \"<base>/crs-handler.exe\":\n"
+                            "      - when:\n"
+                            "          - os: windows\n"
+                            "  registry:\n"
+                            "    HKEY_CURRENT_USER/Software/IO Interactive/007 First Light/Settings:\n"
+                            "      tags:\n"
+                            "        - config\n"
+                            "    HKEY_CURRENT_USER/Software/IO Interactive/007 First Light/Progress:\n"
+                            "      tags:\n"
+                            "        - save\n"
+                            "  steam:\n"
+                            "    id: 3768760\n";
+
+    char ypath[ SV_MAX_PATH ], dbpath[ SV_MAX_PATH ];
+    sv_path_join ( ypath, sizeof ( ypath ), troot, "v120.yaml" );
+    sv_path_join ( dbpath, sizeof ( dbpath ), troot, "v120.svdb" );
+    sv_write_entire_file ( ypath, yaml_v120, strlen ( yaml_v120 ) );
+
+    SvGameDb ydb;
+    sv_gamedb_init ( &ydb );
+    CHECK ( sv_gamedb_import_manifest_yaml ( &ydb, ypath, dbpath ) && ydb.count == 1, "v1.2.0 YAML import succeeded" );
+    if ( ydb.count == 1 )
+    {
+        const SvGameEntry* ge = &ydb.entries[ 0 ];
+        CHECK (
+            ge->win_templates.count == 2
+                && strcmp ( ge->win_templates.items[ 0 ], "{{p|steam}}\\userdata\\{{p|uid}}\\3768760" ) == 0
+                && strcmp ( ge->win_templates.items[ 1 ], "{{p|userprofile/documents}}\\007 First Light\\Saves" ) == 0,
+            "YAML drops tags:[config], converts <root>/userdata -> {{p|steam}}, preserves / inside {{p|...}}"
+        );
+        CHECK (
+            ge->reg_templates.count == 1 && strstr ( ge->reg_templates.items[ 0 ], "Progress" ) != nullptr,
+            "YAML drops tags:[config] registry key and keeps tags:[save] registry key"
+        );
+        CHECK (
+            ge->exe_names.count == 1 && strcmp ( ge->exe_names.items[ 0 ], "007FirstLight.exe" ) == 0,
+            "YAML keeps launch .exe when when: has only store:steam and drops crs-handler.exe"
+        );
+    }
+    sv_gamedb_free ( &ydb );
+
+    // Verify real gameplay meta filenames are NOT excluded
+    CHECK ( !sv_is_non_save_filename ( "SystemData.dat" ), "SystemData.dat kept" );
+    CHECK ( !sv_is_non_save_filename ( "profile.jkr" ), "profile.jkr kept" );
+    CHECK ( !sv_is_non_save_filename ( "ff7rebirthcommon.sav" ), "ff7rebirthcommon.sav kept" );
+    CHECK ( !sv_is_non_save_filename ( "continue_game.json" ), "continue_game.json kept" );
+    CHECK ( sv_is_non_save_filename ( "StellarBladeSetting.sav" ), "StellarBladeSetting.sav filtered" );
+    CHECK ( sv_is_non_save_child ( "Config\\Windows\\GameUserSettings.ini" ), "Config subtree filtered" );
+
+    // 2. Config-only directory -> NOT detected by sv_scan_games, rejected by sv_backup_game_ex2
+    char cfg_only_dir[ SV_MAX_PATH ], f_ini[ SV_MAX_PATH ], f_vdf[ SV_MAX_PATH ];
+    sv_path_join ( cfg_only_dir, sizeof ( cfg_only_dir ), troot, "CfgOnlyGame\\Saved" );
+    sv_ensure_dir ( cfg_only_dir );
+    sv_path_join ( f_ini, sizeof ( f_ini ), cfg_only_dir, "GameSetting.ini" );
+    sv_path_join ( f_vdf, sizeof ( f_vdf ), cfg_only_dir, "steam_autocloud.vdf" );
+    sv_write_entire_file ( f_ini, "[Scalability]\nRes=1080p\n", 24 );
+    sv_write_entire_file ( f_vdf, "\"autocloud\" {}", 14 );
+
+    SvConfig cfg;
+    sv_config_defaults ( &cfg );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), troot, "Backups" );
+    cfg.max_backups = 1;
+
+    SvLauncherInfo li;
+    sv_launcher_init ( &li );
+    sv_strlist_push ( &li.install_roots, troot );
+
+    SvGameDb    cdb = { 0 };
+    SvGameEntry ce  = { 0 };
+    sv_strlist_init ( &ce.win_templates );
+    sv_strlist_init ( &ce.reg_templates );
+    sv_strlist_init ( &ce.exe_names );
+    sv_strlcpy ( ce.id, "steam_777001", sizeof ( ce.id ) );
+    sv_strlcpy ( ce.title, "Config Only Game", sizeof ( ce.title ) );
+    sv_strlcpy ( ce.install_folder, "CfgOnlyGame", sizeof ( ce.install_folder ) );
+    sv_strlcpy ( ce.steam_id, "777001", sizeof ( ce.steam_id ) );
+    sv_strlist_push ( &ce.win_templates, "{{p|game}}\\Saved" );
+    cdb.entries = &ce;
+    cdb.count   = 1;
+
+    SvDetectedGame* det     = nullptr;
+    size_t          det_cnt = 0;
+    sv_scan_games ( &cdb, &li, &cfg, nullptr, 0, false, &det, &det_cnt );
+    CHECK (
+        det_cnt == 0,
+        "Config-only directory (GameSetting.ini + steam_autocloud.vdf) is NOT detected by sv_scan_games"
+    );
+    sv_detected_games_free ( det, det_cnt );
+
+    SvDetectedGame manual_cfg_dg = { 0 };
+    sv_strlcpy ( manual_cfg_dg.entry.id, "steam_777001", sizeof ( manual_cfg_dg.entry.id ) );
+    sv_strlcpy ( manual_cfg_dg.entry.title, "Config Only Game", sizeof ( manual_cfg_dg.entry.title ) );
+    SvResolvedPath cfg_rp = { 0 };
+    sv_strlcpy ( cfg_rp.template_str, "{{p|game}}\\Saved", sizeof ( cfg_rp.template_str ) );
+    sv_strlcpy ( cfg_rp.final_template, "{{p|game}}\\Saved", sizeof ( cfg_rp.final_template ) );
+    sv_strlcpy ( cfg_rp.resolved, cfg_only_dir, sizeof ( cfg_rp.resolved ) );
+    cfg_rp.type              = SV_PATH_DIR;
+    manual_cfg_dg.paths      = &cfg_rp;
+    manual_cfg_dg.path_count = 1;
+    char     ver_buf[ 32 ] = "", err[ 256 ] = "";
+    bool     created = false;
+    SvStatus bst     = sv_backup_game_ex2 (
+        &cfg,
+        &manual_cfg_dg,
+        ver_buf,
+        sizeof ( ver_buf ),
+        nullptr,
+        nullptr,
+        0,
+        1,
+        &created,
+        true,
+        err,
+        sizeof ( err )
+    );
+    CHECK ( bst == SV_ERR_NOT_FOUND && !created, "sv_backup_game_ex2 rejects config-only game with SV_ERR_NOT_FOUND" );
+    sv_game_entry_free ( &ce );
+
+    // 3. Mixed directory (Slot1.sav + Graphic.ini): backup skips Graphic.ini, dedup ignores Graphic.ini edits,
+    //    exact restore deletes newer saves, restores Slot1.sav byte-for-byte, preserves 4K Graphic.ini, creates
+    //    PreRestore!
+    char mix_game[ SV_MAX_PATH ], mix_save[ SV_MAX_PATH ], f_slot1[ SV_MAX_PATH ], f_gfx[ SV_MAX_PATH ];
+    sv_path_join ( mix_game, sizeof ( mix_game ), troot, "MixedGame" );
+    sv_path_join ( mix_save, sizeof ( mix_save ), mix_game, "SaveGames" );
+    sv_ensure_dir ( mix_save );
+    sv_path_join ( f_slot1, sizeof ( f_slot1 ), mix_save, "Slot1.sav" );
+    sv_path_join ( f_gfx, sizeof ( f_gfx ), mix_save, "Graphic.ini" );
+    sv_write_entire_file ( f_slot1, "CHAPTER_1_BOSS_CLEAR", 20 );
+    sv_write_entire_file ( f_gfx, "Resolution=1920x1080", 20 );
+
+    SvDetectedGame mix_dg = { 0 };
+    sv_strlcpy ( mix_dg.entry.id, "steam_777002", sizeof ( mix_dg.entry.id ) );
+    sv_strlcpy ( mix_dg.entry.title, "Mixed Save Game", sizeof ( mix_dg.entry.title ) );
+    sv_strlcpy ( mix_dg.entry.install_folder, "MixedGame", sizeof ( mix_dg.entry.install_folder ) );
+    sv_strlcpy ( mix_dg.entry.install_path, mix_game, sizeof ( mix_dg.entry.install_path ) );
+    SvResolvedPath mix_rp = { 0 };
+    sv_strlcpy ( mix_rp.template_str, "{{p|game}}\\SaveGames", sizeof ( mix_rp.template_str ) );
+    sv_strlcpy ( mix_rp.final_template, "{{p|game}}\\SaveGames", sizeof ( mix_rp.final_template ) );
+    sv_strlcpy ( mix_rp.resolved, mix_save, sizeof ( mix_rp.resolved ) );
+    mix_rp.type       = SV_PATH_DIR;
+    mix_dg.paths      = &mix_rp;
+    mix_dg.path_count = 1;
+    cfg.max_backups   = 5;
+
+    char v1[ 32 ] = "";
+    created       = false;
+    CHECK (
+        sv_backup_game_ex2 (
+            &cfg,
+            &mix_dg,
+            v1,
+            sizeof ( v1 ),
+            nullptr,
+            nullptr,
+            0,
+            1,
+            &created,
+            true,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && created,
+        "Mixed directory backup v1 succeeded"
+    );
+    char backed_gfx[ SV_MAX_PATH ], backed_slot1[ SV_MAX_PATH ];
+    snprintf ( backed_gfx, sizeof ( backed_gfx ), "%s\\steam_777002\\%s\\path1\\Graphic.ini", cfg.backup_dir, v1 );
+    snprintf ( backed_slot1, sizeof ( backed_slot1 ), "%s\\steam_777002\\%s\\path1\\Slot1.sav", cfg.backup_dir, v1 );
+    CHECK ( sv_file_exists ( backed_slot1 ) && !sv_file_exists ( backed_gfx ), "Backup v1 excludes Graphic.ini" );
+
+    // Modifying ONLY Graphic.ini must trigger dedup skip
+    sv_write_entire_file ( f_gfx, "Resolution=2560x1440", 20 );
+    char v_dup[ 32 ] = "";
+    created          = true;
+    CHECK (
+        sv_backup_game_ex2 (
+            &cfg,
+            &mix_dg,
+            v_dup,
+            sizeof ( v_dup ),
+            nullptr,
+            nullptr,
+            0,
+            1,
+            &created,
+            true,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && !created,
+        "Modifying only Graphic.ini triggers dedup skip"
+    );
+
+    // Mutate Slot1.sav, add Slot2_newer.sav + 1RealTime\20261226-new.sav, change Graphic.ini to 4K, then restore v1!
+    char f_slot2[ SV_MAX_PATH ], rt_dir[ SV_MAX_PATH ], f_rt_new[ SV_MAX_PATH ];
+    sv_path_join ( f_slot2, sizeof ( f_slot2 ), mix_save, "Slot2_newer.sav" );
+    sv_path_join ( rt_dir, sizeof ( rt_dir ), mix_save, "1RealTime" );
+    sv_ensure_dir ( rt_dir );
+    sv_path_join ( f_rt_new, sizeof ( f_rt_new ), rt_dir, "20261226-new.sav" );
+    sv_write_entire_file ( f_slot1, "CORRUPTED_LATER_SAVE", 20 );
+    sv_write_entire_file ( f_slot2, "NEWER_EXTRA_SLOT2", 17 );
+    sv_write_entire_file ( f_rt_new, "NEWER_REALTIME_AUTOSAVE", 23 );
+    sv_write_entire_file ( f_gfx, "Resolution=3840x2160_4K", 23 );
+
+    SvBackupGameGroup* groups = nullptr;
+    size_t             gcnt   = 0;
+    CHECK (
+        sv_list_backups ( &cfg, &groups, &gcnt ) && gcnt == 1 && groups[ 0 ].version_count == 1,
+        "Listed v1 backup"
+    );
+    if ( gcnt == 1 )
+    {
+        bool conflict = false;
+        CHECK (
+            sv_restore_game ( &cfg, &li, &groups[ 0 ].versions[ 0 ], true, &conflict, err, sizeof ( err ) ) == SV_OK,
+            "Full-replacement restore of v1 succeeded"
+        );
+        CHECK (
+            !sv_file_exists ( f_slot2 ) && !sv_file_exists ( f_rt_new ),
+            "Full-replacement restore removed Slot2_newer.sav and 1RealTime\\20261226-new.sav"
+        );
+        char*  rbuf = nullptr;
+        size_t rlen = 0;
+        CHECK (
+            sv_read_entire_file ( f_slot1, &rbuf, &rlen ) && rlen == 20
+                && memcmp ( rbuf, "CHAPTER_1_BOSS_CLEAR", 20 ) == 0,
+            "Slot1.sav restored byte-for-byte"
+        );
+        free ( rbuf );
+        rbuf = nullptr;
+        CHECK (
+            sv_read_entire_file ( f_gfx, &rbuf, &rlen ) && rlen == 23
+                && memcmp ( rbuf, "Resolution=3840x2160_4K", 23 ) == 0,
+            "4K Graphic.ini preserved across full-replacement restore"
+        );
+        free ( rbuf );
+
+        char appdata[ SV_MAX_PATH ], pre_game[ SV_MAX_PATH ];
+        sv_get_appdata_dir ( appdata, sizeof ( appdata ) );
+        sv_path_join ( pre_game, sizeof ( pre_game ), appdata, "PreRestore\\steam_777002" );
+        uint64_t pre_sz = 0, pre_files = 0;
+        sv_walk_stats ( pre_game, false, &pre_sz, nullptr, &pre_files );
+        CHECK (
+            sv_dir_exists ( pre_game ) && pre_files >= 3,
+            "PreRestore snapshot captured live gameplay files before restore"
+        );
+    }
+    sv_backup_groups_free ( groups, gcnt );
+
+    // Wildcard SV_PATH_FILE full replacement (e.g. Manor Lords *.sav)
+    char wc_dir[ SV_MAX_PATH ], wc_s1[ SV_MAX_PATH ], wc_s2[ SV_MAX_PATH ], wc_set[ SV_MAX_PATH ];
+    sv_path_join ( wc_dir, sizeof ( wc_dir ), troot, "ManorSaves" );
+    sv_ensure_dir ( wc_dir );
+    sv_path_join ( wc_s1, sizeof ( wc_s1 ), wc_dir, "manor_1.sav" );
+    sv_path_join ( wc_s2, sizeof ( wc_s2 ), wc_dir, "manor_2.sav" );
+    sv_path_join ( wc_set, sizeof ( wc_set ), wc_dir, "StellarBladeSetting.sav" );
+    sv_write_entire_file ( wc_s1, "MANOR_V1", 8 );
+    sv_write_entire_file ( wc_set, "SETTINGS_KEEP", 13 );
+
+    char wc_tpl[ SV_MAX_PATH ];
+    snprintf ( wc_tpl, sizeof ( wc_tpl ), "%s\\*.sav", wc_dir );
+    SvResolvedPath* wc_rps = nullptr;
+    size_t          wc_rc  = 0;
+    sv_resolve_template_paths ( wc_tpl, false, "", &li, false, &wc_rps, &wc_rc );
+    CHECK ( wc_rc == 1, "Wildcard *.sav resolve ignores StellarBladeSetting.sav and picks manor_1.sav" );
+    if ( wc_rc == 1 )
+    {
+        SvDetectedGame wc_dg = { 0 };
+        sv_strlcpy ( wc_dg.entry.id, "steam_1363080", sizeof ( wc_dg.entry.id ) );
+        sv_strlcpy ( wc_dg.entry.title, "Manor Lords", sizeof ( wc_dg.entry.title ) );
+        wc_dg.paths      = wc_rps;
+        wc_dg.path_count = wc_rc;
+        char wcv[ 32 ]   = "";
+        CHECK (
+            sv_backup_game_ex2 (
+                &cfg,
+                &wc_dg,
+                wcv,
+                sizeof ( wcv ),
+                nullptr,
+                nullptr,
+                0,
+                1,
+                &created,
+                true,
+                err,
+                sizeof ( err )
+            ) == SV_OK,
+            "Wildcard *.sav backup succeeded"
+        );
+        sv_write_entire_file ( wc_s2, "EXTRA_NEWER_SAVE", 16 );
+        CHECK ( sv_list_backups ( &cfg, &groups, &gcnt ), "List backups for wildcard game" );
+        for ( size_t g = 0; g < gcnt; ++g )
+        {
+            if ( strcmp ( groups[ g ].game_id, "steam_1363080" ) == 0 && groups[ g ].version_count > 0 )
+            {
+                bool conflict = false;
+                CHECK (
+                    sv_restore_game ( &cfg, &li, &groups[ g ].versions[ 0 ], true, &conflict, err, sizeof ( err ) )
+                        == SV_OK,
+                    "Wildcard *.sav restore succeeded"
+                );
+            }
+        }
+        sv_backup_groups_free ( groups, gcnt );
+        CHECK (
+            sv_file_exists ( wc_s1 ) && !sv_file_exists ( wc_s2 ) && sv_file_exists ( wc_set ),
+            "Wildcard *.sav restore deleted extra manor_2.sav and preserved StellarBladeSetting.sav"
+        );
+    }
+    free ( wc_rps );
+
+    // 4. Renamed install folder (Phantom.Blade0 containing ProjectPBZ\Saved\SaveGames\... with DB
+    // install_folder="Phantom Blade Zero" + stale override)
+    char glib[ SV_MAX_PATH ], pbz_real[ SV_MAX_PATH ], pbz_stale[ SV_MAX_PATH ], pbz_save_dir[ SV_MAX_PATH ],
+        pbz_sav[ SV_MAX_PATH ];
+    sv_path_join ( glib, sizeof ( glib ), troot, "GamesLibrary" );
+    sv_path_join ( pbz_real, sizeof ( pbz_real ), glib, "Phantom.Blade0" );
+    sv_path_join ( pbz_stale, sizeof ( pbz_stale ), glib, "Phantom Blade Zero" );
+    sv_path_join (
+        pbz_save_dir,
+        sizeof ( pbz_save_dir ),
+        pbz_real,
+        "ProjectPBZ\\Saved\\SaveGames\\Steam\\76561197960285355\\1RealTime"
+    );
+    sv_ensure_dir ( pbz_save_dir );
+    sv_path_join ( pbz_sav, sizeof ( pbz_sav ), pbz_save_dir, "20261226-01.sav" );
+    sv_write_entire_file ( pbz_sav, "PBZ_REAL_GAMEPLAY_SAVE_7MB", 26 );
+
+    SvLauncherInfo pbz_li;
+    sv_launcher_init ( &pbz_li );
+    sv_strlist_push ( &pbz_li.install_roots, glib );
+    sv_strlist_push ( &pbz_li.installed_folders, "Phantom.Blade0" );
+    sv_strlist_push ( &pbz_li.installed_paths, pbz_real );
+
+    // Put stale non-existent override in cfg to verify smart fallback
+    sv_strlist_push ( &cfg.install_override_ids, "steam_4115450" );
+    sv_strlist_push ( &cfg.install_override_paths, pbz_stale );
+
+    SvGameEntry pbz_e = { 0 };
+    sv_strlist_init ( &pbz_e.win_templates );
+    sv_strlist_init ( &pbz_e.reg_templates );
+    sv_strlist_init ( &pbz_e.exe_names );
+    sv_strlcpy ( pbz_e.id, "steam_4115450", sizeof ( pbz_e.id ) );
+    sv_strlcpy ( pbz_e.title, "Phantom Blade Zero", sizeof ( pbz_e.title ) );
+    sv_strlcpy ( pbz_e.zh_cn, "影之刃零", sizeof ( pbz_e.zh_cn ) );
+    sv_strlcpy ( pbz_e.install_folder, "Phantom Blade Zero", sizeof ( pbz_e.install_folder ) );
+    sv_strlcpy ( pbz_e.steam_id, "4115450", sizeof ( pbz_e.steam_id ) );
+    sv_strlist_push ( &pbz_e.win_templates, "{{p|game}}\\ProjectPBZ\\Saved\\SaveGames\\Steam\\{{p|uid}}" );
+    SvGameDb pbz_db = { .entries = &pbz_e, .count = 1 };
+
+    det     = nullptr;
+    det_cnt = 0;
+    sv_scan_games ( &pbz_db, &pbz_li, &cfg, nullptr, 0, false, &det, &det_cnt );
+    CHECK (
+        det_cnt == 1 && sv_strcasecmp ( det[ 0 ].entry.install_path, pbz_real ) == 0,
+        "Renamed folder Phantom.Blade0 auto-resolved via {{p|game}}\\ProjectPBZ subpath probe despite stale override"
+    );
+    if ( det_cnt == 1 )
+    {
+        char pbz_ver[ 32 ] = "";
+        CHECK (
+            sv_backup_game_ex2 (
+                &cfg,
+                &det[ 0 ],
+                pbz_ver,
+                sizeof ( pbz_ver ),
+                nullptr,
+                nullptr,
+                0,
+                1,
+                &created,
+                true,
+                err,
+                sizeof ( err )
+            ) == SV_OK
+                && created,
+            "Phantom.Blade0 backup succeeded"
+        );
+        char extra_pbz[ SV_MAX_PATH ];
+        sv_path_join ( extra_pbz, sizeof ( extra_pbz ), pbz_save_dir, "20261226-02-newer.sav" );
+        sv_write_entire_file ( extra_pbz, "NEWER_PBZ_SAVE", 14 );
+        sv_write_entire_file ( pbz_sav, "OVERWRITTEN_PBZ", 15 );
+
+        CHECK ( sv_list_backups ( &cfg, &groups, &gcnt ), "List backups for Phantom Blade Zero" );
+        for ( size_t g = 0; g < gcnt; ++g )
+        {
+            if ( strcmp ( groups[ g ].game_id, "steam_4115450" ) == 0 && groups[ g ].version_count > 0 )
+            {
+                bool conflict = false;
+                CHECK (
+                    sv_restore_game ( &cfg, &pbz_li, &groups[ g ].versions[ 0 ], true, &conflict, err, sizeof ( err ) )
+                        == SV_OK,
+                    "Phantom.Blade0 restore auto-resolved renamed folder despite DB install_folder='Phantom Blade Zero'"
+                );
+            }
+        }
+        sv_backup_groups_free ( groups, gcnt );
+        char*  rbuf = nullptr;
+        size_t rlen = 0;
+        CHECK (
+            !sv_file_exists ( extra_pbz ) && sv_read_entire_file ( pbz_sav, &rbuf, &rlen ) && rlen == 26
+                && memcmp ( rbuf, "PBZ_REAL_GAMEPLAY_SAVE_7MB", 26 ) == 0,
+            "Phantom.Blade0 restore cleaned newer timestamped save and restored original .sav byte-for-byte"
+        );
+        free ( rbuf );
+    }
+    sv_detected_games_free ( det, det_cnt );
+    sv_game_entry_free ( &pbz_e );
+    sv_launcher_free ( &pbz_li );
+
+    // 5. Legacy config-only backup (path1\GameUserSettings.ini) rejected on restore without touching live saves
+    char leg_vdir[ SV_MAX_PATH ], leg_p1[ SV_MAX_PATH ], leg_ini[ SV_MAX_PATH ];
+    sv_path_join ( leg_vdir, sizeof ( leg_vdir ), cfg.backup_dir, "steam_4115450\\2026-12-25_01-00-00" );
+    sv_path_join ( leg_p1, sizeof ( leg_p1 ), leg_vdir, "path1" );
+    sv_ensure_dir ( leg_p1 );
+    sv_path_join ( leg_ini, sizeof ( leg_ini ), leg_p1, "GameUserSettings.ini" );
+    sv_write_entire_file ( leg_ini, "[ScalabilityGroups]", 19 );
+
+    SvBackupPathMeta leg_meta = { 0 };
+    sv_strlcpy ( leg_meta.folder_name, "path1", sizeof ( leg_meta.folder_name ) );
+    sv_strlcpy (
+        leg_meta.template_str,
+        "{{p|localappdata}}\\ProjectPBZ\\Saved\\Config\\Windows",
+        sizeof ( leg_meta.template_str )
+    );
+    sv_strlcpy ( leg_meta.install_folder, "Phantom Blade Zero", sizeof ( leg_meta.install_folder ) );
+    leg_meta.type           = SV_PATH_DIR;
+    SvBackupVersion leg_ver = { 0 };
+    sv_strlcpy ( leg_ver.game_id, "steam_4115450", sizeof ( leg_ver.game_id ) );
+    sv_strlcpy ( leg_ver.game_title, "影之刃零", sizeof ( leg_ver.game_title ) );
+    sv_strlcpy ( leg_ver.version_id, "2026-12-25_01-00-00", sizeof ( leg_ver.version_id ) );
+    sv_strlcpy ( leg_ver.full_path, leg_vdir, sizeof ( leg_ver.full_path ) );
+    leg_ver.paths      = &leg_meta;
+    leg_ver.path_count = 1;
+
+    bool     conflict = false;
+    SvStatus rst      = sv_restore_game ( &cfg, &li, &leg_ver, true, &conflict, err, sizeof ( err ) );
+    CHECK (
+        rst != SV_OK && strstr ( err, "仅包含游戏设置文件" ) != nullptr && sv_file_exists ( pbz_sav ),
+        "Legacy config-only backup (path1\\GameUserSettings.ini) is rejected on restore without touching live saves"
+    );
+
+    sv_strlist_free ( &cfg.install_override_ids );
+    sv_strlist_free ( &cfg.install_override_paths );
+    sv_launcher_free ( &li );
+}
+
 int main ( int argc, char** argv )
 {
     setvbuf ( stdout, nullptr, _IONBF, 0 );
@@ -4380,6 +4863,7 @@ int main ( int argc, char** argv )
     test_backup_ex2_noise_and_cloud_auto_route ( root );
     test_v110_rclone_logs_sha256_integrity_i18n ( root );
     test_userdata_bilingual_installed_and_3cloud_parallel ( root );
+    test_v120_pure_saves_smart_discovery_and_exact_restore ( root );
 
     sv_remove_tree ( root );
     printf ( "\nResult: %d passed, %d failed\n", g_pass, g_fail );

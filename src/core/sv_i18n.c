@@ -773,13 +773,20 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "Вход через Google" },
     [STR_CLOUD_WEB_REAUTH_BTN] =
         { "重新网页授权", "Re-authorize Web", "Web 再認証", "웹 재인증", "Reautorizar web", "Переавторизовать" },
-    [STR_CLOUD_GD_WEB_UNAUTH_DESC] = {
-        "点击「谷歌网页授权」在浏览器登录并允许 Game Saver 访问 Google 云端硬盘",
-        "Click 'Google Web Auth' to sign in via browser and grant Google Drive access",
-        "ブラウザで Google にログインしドライブへのアクセスを許可します",
-        "브라우저에서 Google 로그인 후 드라이브 접근을 허용합니다",
-        "Inicia sesión en el navegador para autorizar Google Drive",
-        "Войдите в браузере и разрешите доступ к Google Диску"
+    [STR_CLOUD_GD_WEB_UNAUTH_DESC] =
+        { "点击「谷歌网页授权」在浏览器登录并允许 Game Saver 访问 Google 云端硬盘",
+            "Click 'Google Web Auth' to sign in via browser and grant Google Drive access",
+            "ブラウザで Google にログインしドライブへのアクセスを許可します",
+            "브라우저에서 Google 로그인 후 드라이브 접근을 허용합니다",
+            "Inicia sesión en el navegador para autorizar Google Drive",
+            "Войдите в браузере и разрешите доступ к Google Диску" },
+    [STR_HIST_VER_CHANGED] = {
+        "所选备份版本已变更，请重新选择",
+        "Selected backup version changed, please reselect",
+        "選択したバックアップバージョンが変更されました。再選択してください",
+        "선택한 백업 버전이 변경되었습니다. 다시 선택해 주세요",
+        "La versión de copia seleccionada cambió, vuelve a seleccionarla",
+        "Выбранная версия копии изменилась, выберите заново"
     },
 };
 
