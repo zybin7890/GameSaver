@@ -6,6 +6,7 @@
 #include "sv_http.h"
 #include "sv_launcher.h"
 #include "sv_names.h"
+#include "sv_progress.h"
 
 #include <ctype.h>
 #include <shlobj.h>
@@ -767,12 +768,33 @@ static uint64_t gamedb_filetime_to_unix_ms ( FILETIME ft )
     return ( uli.QuadPart - epoch_diff ) / 10000ULL;
 }
 
+static void count_save_file (
+    const char*      game_id,
+    const char*      rel,
+    uint64_t         size,
+    FILETIME         written,
+    SvGameplayStats* stats
+)
+{
+    SvProgressRole role = sv_progress_role ( game_id, rel );
+    if ( role == SV_PROGRESS_IGNORE || ( game_id && !size && role == SV_PROGRESS_MAIN ) )
+        return;
+    stats->size_bytes += size;
+    stats->files++;
+    if ( role == SV_PROGRESS_MAIN )
+    {
+        stats->main_files++;
+        const uint64_t mt = gamedb_filetime_to_unix_ms ( written );
+        if ( mt > stats->mtime_ms )
+            stats->mtime_ms = mt;
+    }
+}
+
 static void walk_stats_gameplay_dir (
-    const char* cur_dir,
-    size_t      root_len,
-    uint64_t*   size,
-    uint64_t*   mtime_ms,
-    uint64_t*   files
+    const char*      game_id,
+    const char*      cur_dir,
+    size_t           root_len,
+    SvGameplayStats* stats
 )
 {
     char pat[ SV_MAX_PATH ];
@@ -803,25 +825,21 @@ static void walk_stats_gameplay_dir (
             continue;
         if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
         {
-            walk_stats_gameplay_dir ( child, root_len, size, mtime_ms, files );
+            walk_stats_gameplay_dir ( game_id, child, root_len, stats );
         }
         else
         {
             uint64_t fsz = ( (uint64_t) fd.nFileSizeHigh << 32 ) | fd.nFileSizeLow;
-            uint64_t fmt = gamedb_filetime_to_unix_ms ( fd.ftLastWriteTime );
-            *size += fsz;
-            if ( fmt > *mtime_ms )
-                *mtime_ms = fmt;
-            *files += 1;
+            count_save_file ( game_id, rel, fsz, fd.ftLastWriteTime, stats );
         }
     }
     while ( FindNextFileW ( h, &fd ) );
     FindClose ( h );
 }
 
-void sv_walk_stats_gameplay ( const char* path, uint64_t* out_size, uint64_t* out_mtime_ms, uint64_t* out_files )
+SvGameplayStats sv_gameplay_stats ( const char* game_id, const char* path )
 {
-    uint64_t sz = 0, mt = 0, fl = 0;
+    SvGameplayStats stats = { 0 };
     if ( path && path[ 0 ] )
     {
         char norm[ SV_MAX_PATH ];
@@ -838,27 +856,38 @@ void sv_walk_stats_gameplay ( const char* path, uint64_t* out_size, uint64_t* ou
                     size_t rlen = strlen ( norm );
                     while ( rlen > 0 && ( norm[ rlen - 1 ] == '\\' || norm[ rlen - 1 ] == '/' ) )
                         norm[ --rlen ] = '\0';
-                    walk_stats_gameplay_dir ( norm, rlen, &sz, &mt, &fl );
+                    walk_stats_gameplay_dir ( game_id, norm, rlen, &stats );
                 }
                 else if ( !sv_is_non_save_filename ( sv_path_basename ( norm ) ) )
                 {
-                    sz = ( (uint64_t) fad.nFileSizeHigh << 32 ) | fad.nFileSizeLow;
-                    mt = gamedb_filetime_to_unix_ms ( fad.ftLastWriteTime );
-                    fl = 1;
+                    count_save_file (
+                        game_id,
+                        sv_path_basename ( norm ),
+                        ( (uint64_t) fad.nFileSizeHigh << 32 ) | fad.nFileSizeLow,
+                        fad.ftLastWriteTime,
+                        &stats
+                    );
                 }
             }
             free ( w );
         }
     }
+    return stats;
+}
+
+void sv_walk_stats_gameplay ( const char* path, uint64_t* out_size, uint64_t* out_mtime_ms, uint64_t* out_files )
+{
+    SvGameplayStats stats = sv_gameplay_stats ( nullptr, path );
     if ( out_size )
-        *out_size = sz;
+        *out_size = stats.size_bytes;
     if ( out_mtime_ms )
-        *out_mtime_ms = mt;
+        *out_mtime_ms = stats.mtime_ms;
     if ( out_files )
-        *out_files = fl;
+        *out_files = stats.files;
 }
 
 static bool copy_tree_gameplay_rec (
+    const char* game_id,
     const char* cur_src,
     size_t      root_len,
     const char* dst_root,
@@ -895,7 +924,7 @@ static bool copy_tree_gameplay_rec (
             continue;
         if ( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
         {
-            if ( !copy_tree_gameplay_rec ( src_child, root_len, dst_root, copied_files ) )
+            if ( !copy_tree_gameplay_rec ( game_id, src_child, root_len, dst_root, copied_files ) )
             {
                 ok = false;
                 break;
@@ -903,6 +932,10 @@ static bool copy_tree_gameplay_rec (
         }
         else
         {
+            SvProgressRole role = sv_progress_role ( game_id, rel );
+            if ( role == SV_PROGRESS_IGNORE
+                 || ( game_id && role == SV_PROGRESS_MAIN && !fd.nFileSizeHigh && !fd.nFileSizeLow ) )
+                continue;
             char dst_child[ SV_MAX_PATH ];
             sv_path_join ( dst_child, sizeof ( dst_child ), dst_root, rel );
             if ( !sv_copy_file ( src_child, dst_child ) )
@@ -927,6 +960,11 @@ static bool copy_tree_gameplay_rec (
 
 bool sv_copy_tree_gameplay ( const char* src_dir, const char* dst_dir, uint64_t* out_copied_files )
 {
+    return sv_copy_progress_tree ( nullptr, src_dir, dst_dir, out_copied_files );
+}
+
+bool sv_copy_progress_tree ( const char* game_id, const char* src_dir, const char* dst_dir, uint64_t* out_copied_files )
+{
     if ( out_copied_files )
         *out_copied_files = 0;
     if ( !src_dir || !dst_dir || !sv_dir_exists ( src_dir ) )
@@ -939,7 +977,7 @@ bool sv_copy_tree_gameplay ( const char* src_dir, const char* dst_dir, uint64_t*
         norm[ --rlen ] = '\0';
     sv_ensure_dir ( dst_dir );
     uint64_t cnt = 0;
-    bool     ok  = copy_tree_gameplay_rec ( norm, rlen, dst_dir, &cnt );
+    bool     ok  = copy_tree_gameplay_rec ( game_id, norm, rlen, dst_dir, &cnt );
     if ( out_copied_files )
         *out_copied_files = cnt;
     return ok;
@@ -2650,7 +2688,7 @@ static uint32_t rd_le32 ( const uint8_t* p )
 static bool download_gsm_sqlite_via_range ( const char* out_sqlite_path, char* err_buf, size_t err_cap )
 {
     const SvHttpHeader api_hdrs[] = {
-        { "User-Agent", "SaveVault/1.3.0" },
+        { "User-Agent", "SaveVault/1.3.1" },
         { "Accept", "application/json" },
     };
     SvHttpResponse rel_resp = { 0 };
@@ -2707,7 +2745,7 @@ static bool download_gsm_sqlite_via_range ( const char* out_sqlite_path, char* e
         (unsigned long long) ( zip_size - 1 )
     );
     const SvHttpHeader tail_hdrs[] = {
-        { "User-Agent", "SaveVault/1.3.0" },
+        { "User-Agent", "SaveVault/1.3.1" },
         { "Range", range_hdr },
     };
     SvHttpResponse tail_resp = { 0 };
@@ -3427,6 +3465,7 @@ static void build_final_template (
 }
 
 static void resolve_template_paths_internal (
+    const char*           game_id,
     const char*           templated_path,
     bool                  is_registry,
     bool                  gameplay_only,
@@ -3585,7 +3624,11 @@ static void resolve_template_paths_internal (
                 {
                     uint64_t mt = 0, fl = 0;
                     if ( gameplay_only )
-                        sv_walk_stats_gameplay ( all.items[ i ], nullptr, &mt, &fl );
+                    {
+                        SvGameplayStats stats = sv_gameplay_stats ( game_id, all.items[ i ] );
+                        mt                    = stats.mtime_ms;
+                        fl                    = stats.files;
+                    }
                     else
                         sv_walk_stats ( all.items[ i ], true, nullptr, &mt, &fl );
                     if ( gameplay_only && fl == 0 )
@@ -3598,7 +3641,26 @@ static void resolve_template_paths_internal (
                     }
                 }
                 if ( have_any )
-                    sv_strlist_push_unique_ci ( &resolved_list, all.items[ best_i ] );
+                {
+                    // Select the newest account, not just its newest file. Other
+                    // slots and indices matched by the same wildcard must travel too.
+                    const char* leaf = sv_path_basename ( base );
+                    if ( game_id && ( strchr ( leaf, '*' ) || strchr ( leaf, '?' ) )
+                         && sv_file_exists ( all.items[ best_i ] ) )
+                    {
+                        char parent[ SV_MAX_PATH ];
+                        sv_path_dirname ( parent, sizeof ( parent ), all.items[ best_i ] );
+                        for ( size_t j = 0; j < all.count; ++j )
+                        {
+                            char candidate[ SV_MAX_PATH ];
+                            sv_path_dirname ( candidate, sizeof ( candidate ), all.items[ j ] );
+                            if ( sv_strcasecmp ( parent, candidate ) == 0 )
+                                sv_strlist_push_unique_ci ( &resolved_list, all.items[ j ] );
+                        }
+                    }
+                    else
+                        sv_strlist_push_unique_ci ( &resolved_list, all.items[ best_i ] );
+                }
             }
             sv_strlist_free ( &all );
         }
@@ -3614,7 +3676,13 @@ static void resolve_template_paths_internal (
             {
                 uint64_t sz = 0, mt = 0, files = 0;
                 if ( gameplay_only )
-                    sv_walk_stats_gameplay ( resolved_list.items[ i ], &sz, &mt, &files );
+                {
+                    SvGameplayStats stats     = sv_gameplay_stats ( game_id, resolved_list.items[ i ] );
+                    sz                        = stats.size_bytes;
+                    mt                        = stats.mtime_ms;
+                    files                     = stats.files;
+                    arr[ valid ].support_only = stats.main_files == 0;
+                }
                 else
                     sv_walk_stats ( resolved_list.items[ i ], true, &sz, &mt, &files );
                 if ( files == 0 )
@@ -3659,6 +3727,7 @@ void sv_resolve_template_paths (
 )
 {
     resolve_template_paths_internal (
+        nullptr,
         templated_path,
         is_registry,
         true,
@@ -3974,6 +4043,7 @@ static bool clone_entry_and_resolve (
         SvResolvedPath* sub     = nullptr;
         size_t          sub_cnt = 0;
         resolve_template_paths_internal (
+            is_custom_entry ? nullptr : sv_progress_scope ( out->entry.id, wtpl ),
             wtpl,
             false,
             !is_custom_entry,
@@ -3995,11 +4065,16 @@ static bool clone_entry_and_resolve (
             free ( sub );
         }
     }
-    for ( size_t i = 0; i < out->entry.reg_templates.count; ++i )
+    for (
+        size_t i = 0;
+        ( is_custom_entry || !sv_progress_scoped ( out->entry.id ) ) && i < out->entry.reg_templates.count;
+        ++i
+    )
     {
         SvResolvedPath* sub     = nullptr;
         size_t          sub_cnt = 0;
         resolve_template_paths_internal (
+            nullptr,
             out->entry.reg_templates.items[ i ],
             true,
             !is_custom_entry,
@@ -4049,7 +4124,15 @@ static bool clone_entry_and_resolve (
         all_cnt = kept;
     }
 
-    if ( all_cnt == 0 )
+    // A separate index can be useful (e.g. Forza), but is not a save by itself.
+    bool has_main = false;
+    for ( size_t i = 0; i < all_cnt; ++i )
+        if ( !all[ i ].support_only )
+        {
+            has_main = true;
+            break;
+        }
+    if ( !has_main )
     {
         free ( all );
         sv_game_entry_free ( &out->entry );
@@ -4282,11 +4365,11 @@ static void scan_one_steam_userdata_uid (
         char remote[ SV_MAX_PATH ], app_dir[ SV_MAX_PATH ];
         sv_path_join ( app_dir, sizeof ( app_dir ), ud, appid );
         sv_path_join ( remote, sizeof ( remote ), app_dir, "remote" );
-        uint64_t sz = 0, mt = 0, files = 0;
         if ( !sv_dir_exists ( remote ) )
             continue;
-        sv_walk_stats_gameplay ( remote, &sz, &mt, &files );
-        if ( sz == 0 || files == 0 )
+        SvGameplayStats stats = sv_gameplay_stats ( sv_progress_scope ( appid, remote ), remote );
+        uint64_t        sz = stats.size_bytes, mt = stats.mtime_ms;
+        if ( sz == 0 || stats.main_files == 0 )
             continue;
 
         char gid[ SV_MAX_ID ];
@@ -4693,6 +4776,18 @@ void sv_scan_games (
     sv_names_apply ( res, cnt );
     *out_games = res;
     *out_count = cnt;
+}
+
+bool sv_game_has_mixed_progress ( const SvDetectedGame* game )
+{
+    if ( !game || game->entry.is_custom || !sv_progress_scoped ( game->entry.id ) )
+        return false;
+    if ( sv_progress_mixed ( game->entry.id ) )
+        return true;
+    for ( size_t i = 0; i < game->path_count; ++i )
+        if ( !sv_progress_scope ( game->entry.id, game->paths[ i ].template_str ) )
+            return true; // Opaque WGS path.
+    return false;
 }
 
 void sv_detected_games_free ( SvDetectedGame* games, size_t count )

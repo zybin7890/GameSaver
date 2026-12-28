@@ -28,7 +28,18 @@ bool   sv_gamedb_update_multi_source (
 bool sv_is_pure_config_template ( const char* tpl_or_path );
 bool sv_is_non_save_filename ( const char* filename );
 bool sv_is_non_save_child ( const char* rel_path );
-void sv_walk_gameplay_stats ( const char* path, uint64_t* size, uint64_t* mtime, uint64_t* files );
+// A pure companion path is retained only alongside another path with progress.
+typedef struct SvGameplayStats
+{
+    uint64_t size;
+    uint64_t mtime;
+    uint64_t files;
+    uint64_t selected;
+} SvGameplayStats;
+const char*     sv_game_progress_id ( const SvGameEntry* entry );
+bool            sv_game_has_mixed_progress ( const SvDetectedGame* game );
+SvGameplayStats sv_walk_progress_stats ( const char* game_id, const char* path, const char* logical_path );
+void            sv_walk_gameplay_stats ( const char* path, uint64_t* size, uint64_t* mtime, uint64_t* files );
 bool sv_validate_game_install_dir ( const char* dir, const SvStrList* win_templates, const SvStrList* exe_names );
 
 // Resolves a template (including %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, <Steam-folder>,

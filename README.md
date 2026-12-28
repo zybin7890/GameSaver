@@ -6,15 +6,15 @@ Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进�
 
 [项目主页](https://gamesaver.zybin.live/) · [隐私政策](https://gamesaver.zybin.live/privacy.html) · [更新日志](CHANGELOG.md)
 
-## 下载 v1.3.0
+## 下载 v1.3.1
 
 | 你的电脑 | 下载 | 怎么用 |
 | --- | --- | --- |
-| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.3.0/GameSaver-v1.3.0-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
-| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.3.0/GameSaver-v1.3.0-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
-| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.0/gamesaver_1.3.0-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.0-1_amd64.deb` |
+| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/GameSaver-v1.3.1-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
+| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/GameSaver-v1.3.1-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
+| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/gamesaver_1.3.1-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.1-1_amd64.deb` |
 
-Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.3.0/SHA256SUMS.txt) 随版本发布。
+Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/SHA256SUMS.txt) 随版本发布。
 
 从旧版升级前，先等备份或同步完成，在「设置」里退出后台服务，再退出主程序。安装版沿用原目录。便携版请完整解压到原目录，运行一次新版，确认「设置」里的后台服务已启动后再移走旧的 `gamesaver_agent.exe`。新版后台程序叫 `gs.exe`，开机启动项叫 `GameSaver`。
 
@@ -24,11 +24,17 @@ Windows 两个包功能相同。**便携版也会把备份放在用户目录里*
 
 1. 在游戏里存一次档，正常退出。打开「游戏库」，找到游戏，点 **立即备份**。
 2. 点 **详细设置** 查看存档位置、游戏安装目录和自动备份开关。已有备份的游戏可以从这里进入 **版本与还原**，核对版本时间和大小，点「打开位置」查看文件。
-3. 有一份特别想留的进度，点 **固定**。默认每款游戏保留最近 5 个普通版本，固定的另算。
+3. 有一份特别想留的进度，点 **固定**。默认每款游戏保留最近 5 个普通版本，固定的另算。升级后，这次修复的 37 款游戏使用旧规则创建的本机备份也会保留。
 
 以后让后台守护进程运行着，它会在监测到游戏退出后检查存档。内容没变，就不会再多出一份相同的备份。想让它随 Windows 一起启动，在「设置」里打开「开机自启动后台服务」。
 
 **游戏库里找不到？** 先在游戏里手动保存一次，退出后点「重新扫描」。也可以点「更新游戏库」再试一次。如果还是没有，到「自定义游戏」里添加游戏进程和存档路径。只保存在游戏服务器上的角色进度，本机工具无法备份。
+
+## 为什么改了设置，游戏库里的时间没变？
+
+从 v1.3.1 起，[这 37 款游戏](CHANGELOG.md#v131-2026-12-28)按主存档判断进度时间。比如《尼尔：机械纪元》看的是槽位文件。改画质、按键或音量，单独的设置文件留在本机。主档内容变化时，槽位索引、共享数据等需要配套的文件会一起备份。只改索引不会新增版本。自己添加的游戏仍按指定路径备份。
+
+**看到「混合档」时**，进度和偏好可能写在同一份文件里。为了保住完整进度，只要主档内容变了就另存一份，改选项也可能产生新版本。双向同步会把云端版本放入历史，保留本机现有进度。想使用另一份，请到「版本与还原」手动选择。还原混合档也可能同时改变其中的设置。
 
 ## 昨晚的进度被自动存档盖掉了
 
@@ -48,7 +54,7 @@ Windows 会在覆盖前把现有存档另存到 `%APPDATA%\GameSaver\PreRestore`
 | 仅下载 | 把缺少的版本加到本机备份库。不会上传、清理云端版本或覆盖正在玩的进度。要接着玩，请到「版本与还原」选一份还原。 |
 | 双向同步 | 比较存档实际修改时间。本机进度更新就备份并上传，云端进度更新就先保留本机快照，再还原到已识别的存档位置。 |
 
-双向同步会改动本机存档。请先退出游戏，校准两台电脑的时钟。时间相差不超过 2 秒时不会自动覆盖。缺少存档时间的旧备份可以手动还原。建议在一台电脑同步完成后再打开另一台。
+双向同步会改动本机存档。请先退出游戏，校准两台电脑的时钟。时间相差不超过 2 秒时不会自动覆盖。缺少存档时间或使用上述 37 款游戏旧识别规则的版本，需要手动还原。只有设置或配套文件的备份无法覆盖本机进度。建议在一台电脑同步完成后再打开另一台。
 
 「设置」里的 **备份后按所选模式同步** 控制新建备份后的动作。若开启了定时任务，还要在「云同步」里单独查看它的执行方式。
 
@@ -71,7 +77,7 @@ Windows 上可以把上面的路径直接粘到资源管理器地址栏。如果
 
 ## Linux 版
 
-Linux 版有 GTK 3 界面和命令行，能查找 Steam、Proton、Heroic、Lutris、Bottles 和 Wine 环境里的存档。终端里运行 `gamesaver scan` 扫描游戏，`gamesaver list` 查看备份。后台服务为 `gs.service`，程序安装在 `/usr/lib/gamesaver/gs`，保留系统的 `/usr/bin/gs`。依赖和打包步骤见 [Linux 使用说明](https://github.com/zybin7890/GameSaver/blob/v1.3.0/linux/README.md)。
+Linux 版有 GTK 3 界面和命令行，能查找 Steam、Proton、Heroic、Lutris、Bottles 和 Wine 环境里的存档。终端里运行 `gamesaver scan` 扫描游戏，`gamesaver list` 查看备份。后台服务为 `gs.service`，程序安装在 `/usr/lib/gamesaver/gs`，保留系统的 `/usr/bin/gs`。依赖和打包步骤见 [Linux 使用说明](https://github.com/zybin7890/GameSaver/blob/v1.3.1/linux/README.md)。
 
 <details>
 <summary>从源码构建 Windows 版</summary>
@@ -91,7 +97,7 @@ cmake --build build
 
 ## 游戏库和版本号
 
-v1.3.0 内置 21,146 条游戏记录，其中 8,811 条有简体中文名称。游戏库合并了项目已有规则、[Ludusavi 清单](https://github.com/mtkennerly/ludusavi-manifest)和 [Game Save Manager](https://github.com/dyang886/Game-Save-Manager) 的存档路径。合并时优先核对 Steam AppID，保留编号不同的同名游戏。实际能找到哪些存档，取决于平台和本机文件。
+v1.3.1 内置 21,146 条游戏记录，其中 8,811 条有简体中文名称。游戏库合并了项目已有规则、[Ludusavi 清单](https://github.com/mtkennerly/ludusavi-manifest)和 [Game Save Manager](https://github.com/dyang886/Game-Save-Manager) 的存档路径。合并时优先核对 Steam AppID，保留编号不同的同名游戏。实际能找到哪些存档，取决于平台和本机文件。
 
 首次离线扫描、游戏库更新和批量同步都会跳过已知的纯网游及非游戏应用。旧版留下的备份仍可在「版本与还原」中查看。支持单人进度的游戏会继续备份。
 

@@ -10,6 +10,7 @@
 #include "sv_launcher.h"
 #include "sv_log.h"
 #include "sv_names.h"
+#include "sv_progress.h"
 
 // clang-format off
 #include <winsock2.h>
@@ -6082,7 +6083,8 @@ static void inspect_game_for_provider (
             for ( size_t i = 0; i < local_grp->version_count; ++i )
             {
                 const char* vid = local_grp->versions[ i ].version_id;
-                if ( local_grp->versions[ i ].is_permanent )
+                if ( local_grp->versions[ i ].is_permanent
+                     || ( sv_progress_scoped ( game_id ) && !local_grp->versions[ i ].progress_schema ) )
                 {
                     sv_strlist_push_unique_ci ( &keep_vers, vid );
                 }
@@ -6146,6 +6148,8 @@ static void inspect_game_for_provider (
                     continue;
                 replace_id = remote_ids.items[ zip_idx ];
             }
+            if ( !sv_backup_has_progress ( &local_grp->versions[ i ] ) )
+                continue;
             if ( p == SV_CLOUD_GDRIVE && !ctx->cfg->gdrive.use_local_sync && !game_fid[ 0 ]
                  && !gdrive_find_or_create_folder (
                      &ctx->cfg->gdrive,
@@ -7008,6 +7012,8 @@ static void reconcile_bidir_live_saves (
             {
                 const SvBackupVersion* cand = &post_grp->versions[ v ];
                 // Older archives used the packaging date for ZIP entries. They remain manually restorable.
+                if ( sv_progress_scoped ( dg_clean_id ) && cand->progress_schema != 1 )
+                    continue;
                 uint64_t cms = cand->latest_save_mtime_ms;
                 if ( !cms || !cand->path_count )
                     continue;
@@ -7019,10 +7025,10 @@ static void reconcile_bidir_live_saves (
                     newest_ver_ms = cms;
                 }
             }
-            if ( !newest_ver )
+            if ( !newest_ver && !sv_progress_scoped ( dg_clean_id ) )
                 continue;
-            newest_from_cld = true;
-            if ( pre_grp )
+            newest_from_cld = newest_ver != nullptr;
+            if ( newest_ver && pre_grp )
             {
                 for ( size_t pv = 0; pv < pre_grp->version_count; ++pv )
                 {
@@ -7035,8 +7041,9 @@ static void reconcile_bidir_live_saves (
             }
         }
 
+        bool     mixed   = sv_game_has_mixed_progress ( dg ) || ( newest_ver && newest_ver->mixed_progress );
         uint64_t live_ms = dg->latest_mtime_ms;
-        if ( newest_ver
+        if ( newest_ver && !mixed
              && ( ( newest_ver_ms > live_ms ? newest_ver_ms - live_ms : live_ms - newest_ver_ms ) <= 2000ULL
                   || ( newest_ver_ms > live_ms && !newest_from_cld ) ) )
             continue;
@@ -7052,8 +7059,8 @@ static void reconcile_bidir_live_saves (
 
         SvStatus live_st         = SV_OK;
         char     live_err[ 256 ] = "";
-        if ( newest_ver && newest_from_cld && ( dg->entry.is_installed || dg_has_saves ) && newest_ver_ms > live_ms
-             && fp_differs )
+        if ( !mixed && newest_ver && newest_from_cld && ( dg->entry.is_installed || dg_has_saves )
+             && newest_ver_ms > live_ms && fp_differs )
         {
             live_st = sv_restore_synced_game ( cfg, use_li, newest_ver, dg, live_err, sizeof ( live_err ) );
             if ( live_st == SV_OK )
@@ -7066,7 +7073,7 @@ static void reconcile_bidir_live_saves (
                 );
             }
         }
-        else if ( dg_has_saves && ( !newest_ver || ( live_ms > newest_ver_ms && fp_differs ) ) )
+        else if ( dg_has_saves && ( !newest_ver || ( ( mixed || live_ms > newest_ver_ms ) && fp_differs ) ) )
         {
             char new_vid[ 48 ] = "";
             bool created       = false;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "cJSON.h"
 #include "sv_gamedb.h"
+#include "sv_progress.h"
 #include "sv_types.h"
 
 #include <ctype.h>
@@ -792,31 +793,33 @@ uint64_t sv_file_mtime_ms ( const char* path )
 }
 
 static void walk_stats_rec (
-    const char* path,
-    bool        ignore_backup_info,
-    bool        gameplay_only,
-    uint64_t*   out_size,
-    uint64_t*   out_mtime_ms,
-    uint64_t*   out_files,
-    int         depth
+    const char*      path,
+    bool             ignore_backup_info,
+    bool             gameplay_only,
+    const char*      game_id,
+    const char*      logical,
+    SvGameplayStats* stats,
+    int              depth
 )
 {
     if ( depth > 32 || ( gameplay_only && sv_is_non_save_child ( sv_path_basename ( path ) ) ) )
         return;
     struct stat st;
-    if ( lstat ( path, &st ) != 0 )
-        return;
-    if ( S_ISLNK ( st.st_mode ) )
+    if ( lstat ( path, &st ) || S_ISLNK ( st.st_mode ) )
         return;
     if ( S_ISREG ( st.st_mode ) )
     {
-        if ( out_size )
-            *out_size += (uint64_t) st.st_size;
+        SvProgressRole role = game_id ? sv_progress_role ( game_id, logical ? logical : path ) : SV_PROGRESS_MAIN;
+        if ( role == SV_PROGRESS_IGNORE || ( game_id && role == SV_PROGRESS_MAIN && !st.st_size ) )
+            return;
+        ++stats->selected;
+        if ( role != SV_PROGRESS_MAIN )
+            return;
+        stats->size += (uint64_t) st.st_size;
+        ++stats->files;
         uint64_t ms = timespec_to_ms ( &st.st_mtim );
-        if ( out_mtime_ms && ms > *out_mtime_ms )
-            *out_mtime_ms = ms;
-        if ( out_files )
-            *out_files += 1;
+        if ( ms > stats->mtime )
+            stats->mtime = ms;
         return;
     }
     if ( !S_ISDIR ( st.st_mode ) )
@@ -825,48 +828,65 @@ static void walk_stats_rec (
     if ( !d )
         return;
     struct dirent* ent;
-    while ( ( ent = readdir ( d ) ) != nullptr )
+    while ( ( ent = readdir ( d ) ) )
     {
-        if ( strcmp ( ent->d_name, "." ) == 0 || strcmp ( ent->d_name, ".." ) == 0 )
+        if ( !strcmp ( ent->d_name, "." ) || !strcmp ( ent->d_name, ".." ) )
             continue;
-        if ( ignore_backup_info && sv_strcasecmp ( ent->d_name, "backup_info.json" ) == 0 )
+        if ( ignore_backup_info && !sv_strcasecmp ( ent->d_name, "backup_info.json" ) )
             continue;
-        char child[ SV_MAX_PATH ];
+        char child[ SV_MAX_PATH ], mapped[ SV_MAX_PATH ];
+        if ( strlen ( path ) + strlen ( ent->d_name ) + 2 > sizeof ( child ) )
+            continue;
         sv_path_join ( child, sizeof ( child ), path, ent->d_name );
-        walk_stats_rec ( child, ignore_backup_info, gameplay_only, out_size, out_mtime_ms, out_files, depth + 1 );
+        if ( logical )
+        {
+            if ( strlen ( logical ) + strlen ( ent->d_name ) + 2 > sizeof ( mapped ) )
+                continue;
+            sv_path_join ( mapped, sizeof ( mapped ), logical, ent->d_name );
+        }
+        walk_stats_rec (
+            child,
+            ignore_backup_info,
+            gameplay_only,
+            game_id,
+            logical ? mapped : nullptr,
+            stats,
+            depth + 1
+        );
     }
     closedir ( d );
 }
 
-void sv_walk_stats (
-    const char* path,
-    bool        ignore_backup_info,
-    uint64_t*   out_size,
-    uint64_t*   out_mtime_ms,
-    uint64_t*   out_files
-)
+void sv_walk_stats ( const char* path, bool ignore_backup_info, uint64_t* size, uint64_t* mtime, uint64_t* files )
 {
-    if ( out_size )
-        *out_size = 0;
-    if ( out_mtime_ms )
-        *out_mtime_ms = 0;
-    if ( out_files )
-        *out_files = 0;
-    if ( !path || !path[ 0 ] )
-        return;
-    walk_stats_rec ( path, ignore_backup_info, false, out_size, out_mtime_ms, out_files, 0 );
+    SvGameplayStats stats = { 0 };
+    if ( path && path[ 0 ] )
+        walk_stats_rec ( path, ignore_backup_info, false, nullptr, nullptr, &stats, 0 );
+    if ( size )
+        *size = stats.size;
+    if ( mtime )
+        *mtime = stats.mtime;
+    if ( files )
+        *files = stats.files;
+}
+
+SvGameplayStats sv_walk_progress_stats ( const char* game_id, const char* path, const char* logical_path )
+{
+    SvGameplayStats stats = { 0 };
+    if ( path && path[ 0 ] )
+        walk_stats_rec ( path, true, true, game_id, logical_path, &stats, 0 );
+    return stats;
 }
 
 void sv_walk_gameplay_stats ( const char* path, uint64_t* size, uint64_t* mtime, uint64_t* files )
 {
+    SvGameplayStats stats = sv_walk_progress_stats ( nullptr, path, nullptr );
     if ( size )
-        *size = 0;
+        *size = stats.size;
     if ( mtime )
-        *mtime = 0;
+        *mtime = stats.mtime;
     if ( files )
-        *files = 0;
-    if ( path && *path )
-        walk_stats_rec ( path, true, true, size, mtime, files, 0 );
+        *files = stats.files;
 }
 
 bool sv_read_entire_file ( const char* path, char** out_buf, size_t* out_len )

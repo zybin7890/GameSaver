@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-UA = "SaveVault-GameDbEnricher/1.3.0 (https://github.com/zybin7890/GameSaver)"
+UA = "SaveVault-GameDbEnricher/1.3.1 (https://github.com/zybin7890/GameSaver)"
 
 LUDUSAVI_MANIFEST_URL = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 GSM_TREE_API_URL = "https://api.github.com/repos/dyang886/Game-Save-Manager/git/trees/HEAD?recursive=1"

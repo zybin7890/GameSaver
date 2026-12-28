@@ -937,7 +937,7 @@ static SvStatus download_one (
     if ( !version_name ( name, vid ) )
         return SV_ERR_INVALID;
     snprintf ( rel, sizeof ( rel ), "%s/%s", gid, name );
-    if ( existing && job->mode == SV_SYNC_DOWNLOAD_ONLY )
+    if ( existing && ( !sv_has_progress_schema ( existing ) || job->mode == SV_SYNC_DOWNLOAD_ONLY ) )
         return SV_OK;
     if ( store->dav && existing )
     {
@@ -1056,7 +1056,7 @@ static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBac
         bool replace = false;
         if ( sv_strlist_contains_ci ( &names, name ) )
         {
-            if ( job->mode != SV_SYNC_BIDIRECTIONAL || store->dav )
+            if ( !sv_has_progress_schema ( v ) || job->mode != SV_SYNC_BIDIRECTIONAL || store->dav )
                 continue;
             char     fp[ 65 ];
             uint64_t remote_ms;
@@ -1070,6 +1070,8 @@ static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBac
                 continue;
             replace = true;
         }
+        if ( !sv_has_progress_schema ( v ) && !sv_legacy_has_main_save ( v ) )
+            continue;
         transfer_progress ( job, store, g->game_title, SV_PROG_CLOUD_UPLOAD, j, g->version_count );
         char packed[ SV_MAX_PATH ];
         if ( !sv_verify_backup_version ( v, job->error, job->cap )
@@ -1220,7 +1222,7 @@ static SvStatus reconcile_live (
         for ( size_t j = 0; group && j < group->version_count; ++j )
         {
             const SvBackupVersion* v = &group->versions[ j ];
-            if ( !v->path_count || !v->size_bytes || !v->latest_save_mtime_ms )
+            if ( !sv_has_progress_schema ( v ) || !v->path_count || !v->size_bytes || !v->latest_save_mtime_ms )
                 continue;
             if ( !newest || v->latest_save_mtime_ms > newest->latest_save_mtime_ms )
                 newest = v;

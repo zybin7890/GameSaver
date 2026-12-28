@@ -609,6 +609,19 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "현재 로컬 세이브가 선택한 백업보다 최신입니다. 계속하면 최신 진행도를 덮어씁니다。",
             "Tu partida local actual es más reciente que esta copia. Restaurar sobrescribirá el progreso.",
             "Текущее локальное сохранение новее выбранной копии. Восстановление перезапишет прогресс." },
+    [STR_MIXED_SAVE] = { "混合档", "Mixed save", "混合セーブ", "혼합 저장", "Partida mixta", "Смешанное сохранение" },
+    [STR_MIXED_RESTORE] =
+        { "进度和设置可能保存在同一文件中。内容变化时会整份备份，只能手动还原。还原可能同时覆盖本机设置。",
+            "Progress and preferences may share a file. Each change is backed up in full. Manual restore may also "
+            "replace local preferences.",
+            "進行状況と設定が同じファイルに含まれる場合があります。変更時は全体を保存します。手動でのみ復元でき、設定も"
+            "上書きされることがあります。",
+            "진행 상황과 설정이 같은 파일에 저장될 수 있습니다. 변경 시 전체를 백업합니다. 수동 복원만 가능하며 설정도 "
+            "덮어쓸 수 있습니다.",
+            "La partida y los ajustes pueden compartir un archivo. Los cambios se guardan íntegros. La restauración es "
+            "manual y puede sobrescribir los ajustes.",
+            "Прогресс и настройки могут храниться в одном файле. При изменениях он сохраняется целиком. Восстановление "
+            "выполняется вручную и может заменить настройки." },
     [STR_MODAL_RESTORE_BODY] =
         { "还原前会将当前存档保存在本地 PreRestore 目录中。",
             "A local PreRestore safety snapshot will be created automatically before replacement.",

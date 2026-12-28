@@ -328,7 +328,7 @@ static void refresh_game_details_labels ( GameDetailsCtx* ctx )
     const char* inst = g->entry.install_path[ 0 ] ? g->entry.install_path : sv_tr ( STR_MODAL_INSTALL_NOT_FOUND );
     gtk_label_set_text ( GTK_LABEL ( ctx->inst_lbl ), inst );
 
-    char sz[ 32 ], bk[ 64 ], ov[ 256 ];
+    char sz[ 32 ], bk[ 64 ], ov[ 1024 ];
     sv_format_size ( g->save_size, sz, sizeof ( sz ) );
     if ( g->latest_backup_str[ 0 ] )
         sv_format_version_display ( g->latest_backup_str, bk, sizeof ( bk ) );
@@ -343,6 +343,12 @@ static void refresh_game_details_labels ( GameDetailsCtx* ctx )
         sv_tr ( STR_LIB_LATEST_BACKUP_LBL ),
         bk
     );
+    if ( sv_game_has_mixed_progress ( g ) )
+    {
+        g_strlcat ( ov, "\n", sizeof ( ov ) );
+        g_strlcat ( ov, sv_tr ( STR_MIXED_RESTORE ), sizeof ( ov ) );
+        gtk_label_set_line_wrap ( GTK_LABEL ( ctx->ov_lbl ), TRUE );
+    }
     gtk_label_set_text ( GTK_LABEL ( ctx->ov_lbl ), ov );
 }
 
@@ -855,6 +861,13 @@ static GtkWidget* make_game_card ( UiApp* app, const SvDetectedGame* g, bool lis
     gtk_style_context_add_class ( gtk_widget_get_style_context ( plat ), "sv-pill" );
     gtk_box_pack_start ( GTK_BOX ( header ), title, TRUE, TRUE, 0 );
     gtk_box_pack_end ( GTK_BOX ( header ), plat, FALSE, FALSE, 0 );
+    if ( sv_game_has_mixed_progress ( g ) )
+    {
+        GtkWidget* mixed = gtk_label_new ( sv_tr ( STR_MIXED_SAVE ) );
+        gtk_style_context_add_class ( gtk_widget_get_style_context ( mixed ), "sv-pill" );
+        gtk_widget_set_tooltip_text ( mixed, sv_tr ( STR_MIXED_RESTORE ) );
+        gtk_box_pack_end ( GTK_BOX ( header ), mixed, FALSE, FALSE, 0 );
+    }
 
     char sz[ 32 ], bk[ 32 ], info[ 192 ];
     sv_format_size ( g->save_size, sz, sizeof ( sz ) );
@@ -1177,7 +1190,7 @@ static void on_hist_restore ( GtkButton* btn, gpointer user_data )
                  sv_tr ( STR_MODAL_RESTORE_TITLE ),
                  meta,
                  sv_tr ( STR_MODAL_RESTORE_BODY ),
-                 nullptr,
+                 ver->mixed_progress ? sv_tr ( STR_MIXED_RESTORE ) : nullptr,
                  sv_tr ( STR_MODAL_CONFIRM_RESTORE_BTN ),
                  false
              ) )
@@ -1274,10 +1287,13 @@ static void populate_history_versions ( UiApp* app, const char* game_id )
             snprintf (
                 text,
                 sizeof ( text ),
-                "%s  (%s)%s%s",
+                "%s  (%s)%s%s%s%s%s",
                 disp,
                 sz,
                 v->is_permanent ? "  [PINNED]" : "",
+                v->mixed_progress ? "  " : "",
+                v->mixed_progress ? sv_tr ( STR_MIXED_SAVE ) : "",
+                v->note[ 0 ] ? "  " : "",
                 v->note[ 0 ] ? v->note : ""
             );
 

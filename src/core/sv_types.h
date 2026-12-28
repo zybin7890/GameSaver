@@ -22,10 +22,10 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.3.0"
+#define SV_APP_VERSION "1.3.1"
 #endif
 #ifndef SV_APP_VERSION_TAG
-#define SV_APP_VERSION_TAG "v1.3.0"
+#define SV_APP_VERSION_TAG "v1.3.1"
 #endif
 
 #define SV_MAX_PATH 1024
@@ -174,6 +174,7 @@ typedef struct SvResolvedPath
     SvPathType type;
     uint64_t   size_bytes;
     uint64_t   mtime_ms;
+    bool       support_only; // Can accompany a save in another path, but never establishes progress.
 } SvResolvedPath;
 
 typedef struct SvGameEntry
@@ -244,6 +245,9 @@ typedef struct SvBackupVersion
     int               verify_state;     // Session only: 0 = unchecked, 1 = OK, -1 = mismatch
     SvBackupPathMeta* paths;
     size_t            path_count;
+    int               progress_schema; // 0 = legacy or generic, 1 = fingerprint and clock derived from primary saves.
+    char              content_sha256[ 65 ]; // SHA-256 of the complete payload, including companions.
+    bool              mixed_progress;       // Unsplittable primary save. Only restore on explicit request.
 } SvBackupVersion;
 
 typedef struct SvBackupGameGroup

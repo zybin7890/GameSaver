@@ -1154,6 +1154,543 @@ static void test_v130_dedup_and_three_mode_newest_wins_sync ( const char* root )
     sv_launcher_free ( &li );
 }
 
+static void sample_file ( const char* root, const char* rel, const char* data, time_t sec )
+{
+    char file[ SV_MAX_PATH ], dir[ SV_MAX_PATH ];
+    sv_path_join ( file, sizeof ( file ), root, rel );
+    sv_path_dirname ( dir, sizeof ( dir ), file );
+    if ( !sv_ensure_dir ( dir ) || !sv_write_entire_file ( file, data, strlen ( data ) ) )
+    {
+        CHECK ( false, rel );
+        return;
+    }
+    set_file_mtime_sec ( file, sec );
+}
+
+static void sample_path ( SvResolvedPath* rp, const char* dir, const char* name, SvPathType type )
+{
+    rp->type = type;
+    sv_path_join ( rp->resolved, sizeof ( rp->resolved ), dir, name );
+    sv_strlcpy ( rp->final_template, rp->resolved, sizeof ( rp->final_template ) );
+}
+
+static void test_progress_detection ( const char* root )
+{
+    printf ( "--- test_progress_detection ---\n" );
+    // Exercise the scanner and the bytes actually used for deduplication, including nested roots.
+    static const struct
+    {
+        const char *app, *slot, *other;
+        bool        companion;
+    } cases[] = {
+        { "2288340", "Campaign.sav", "Campaign.sav.bak", true },
+        { "2407270", "ai-limit_sav-data.sav", "AiLimitDefenseArchive/0.sav", true },
+        { "582160", "1.save", "1.save.upload", false },
+        { "3058630", "Garage.drivergarage", "backup_last/a.carfinalstatewithconsumable", true },
+        { "2379780", "1/save.jkr", "settings.jkr", false },
+        { "2358720", "ArchiveSaveFile.1.sav", "ShareArchiveSaveFile.sav", true },
+        { "1588550", "STORY/SLOT_A.CPK", "SETTINGS.CPK", false },
+        { "3548580", "-234.es3", "options.es3", false },
+        { "949230", "City.cok", "City.cok.cid", true },
+        { "1903340", "EXPEDITION_0.sav", "SavesContainer.sav", true },
+        { "2592160", "SaveSlot0.sav", "Index.sav", true },
+        { "4150720", "GameData.sav", "SystemData.sav", false },
+        { "1366540", "auto.dsv", "Achievement/record.data", true },
+        { "2488620", "savegame@midsessions#A.RBQ", "savegame@profile#QKRHMYXE", true },
+        { "3059520", "savegame@profile#NXDSMWW.BWW", "savegame@highlights#A.BWW", false },
+        { "2369390", "saveSlot0.sav.save", "character0_2.char.save", true },
+        { "2909400", "ff7rebirth1.sav", "ff7rebirthcommon.sav", true },
+        { "637650", "gameplay/slot0/gameplay0.save", "system_data.save", true },
+        { "2515020", "0001.png", "system.png", true },
+        { "1293830", "User_001.ProfileData", "User_001.UserPurchasesTelemetry", false },
+        { "1551360", "User_001.ProfileData", "InputTranslationManager_01/Profiles", false },
+        { "2483190", "ContainersRoot/x/C_ProfileData", "ContainersRoot/x/blob", true },
+        { "2322010", "GOWRSAVE0", "userpreferences", true },
+        { "304430", "INSIDE.sav", "settings.sav", false },
+        { "1627720", "SaveData-1.sav", "Account_0.sav", true },
+        { "345350", "lrff13-1.dat", "lrff13-options.dat", false },
+        { "2375550", "save0/data.sav", "system/data.sys", true },
+        { "1363080", "autosave.sav", "autosave_descr.sav", true },
+        { "524220", "SlotData_0.dat", "SystemData.dat", false },
+        { "499170", "intro.history", "options.dat", false },
+        { "4115450", "PBZSaveGame.sav", "mod-specific.sav", false },
+        { "3357650", "data01Slot.bin", "data00.bin", true },
+        { "1174180", "SRDR30000", "SRDR30000.bak", true },
+        { "1282100", "save_0.sav", "profile.sav", true },
+        { "391220", "save1.dat", "profile.dat", true },
+        { "3489700", "StellarBladeSave1.sav", "preferences.sav", false },
+        { "2277560", "maingame0.sav", "maingame0.sav.bk", true },
+    };
+    char dir[ SV_MAX_PATH ];
+    sv_path_join ( dir, sizeof ( dir ), root, "rules" );
+    for ( size_t i = 0; i < sizeof ( cases ) / sizeof ( cases[ 0 ] ); i++ )
+    {
+        SvResolvedPath rp   = { 0 };
+        SvDetectedGame live = { .paths = &rp, .path_count = 1 };
+        snprintf ( live.entry.id, sizeof ( live.entry.id ), "steam_%s", cases[ i ].app );
+        sample_path ( &rp, dir, cases[ i ].app, SV_PATH_DIR );
+        sample_file ( rp.resolved, cases[ i ].other, "side", 1800000500 );
+        char fp[ 65 ], after[ 65 ];
+        CHECK ( !sv_compute_source_fingerprint ( &live, fp, sizeof ( fp ) ), cases[ i ].app );
+        sample_file ( rp.resolved, cases[ i ].slot, "slot", 1800000000 );
+        SvGameplayStats stats = sv_walk_progress_stats ( sv_game_progress_id ( &live.entry ), rp.resolved, nullptr );
+        CHECK (
+            stats.files == 1 && stats.mtime == 1800000000000ULL && stats.size == 4
+                && stats.selected == ( cases[ i ].companion ? 2u : 1u )
+                && sv_compute_source_fingerprint ( &live, fp, sizeof ( fp ) ),
+            cases[ i ].slot
+        );
+        sample_file ( rp.resolved, cases[ i ].other, "updated", 1800000600 );
+        CHECK (
+            sv_compute_source_fingerprint ( &live, after, sizeof ( after ) ) && !strcmp ( fp, after ),
+            cases[ i ].other
+        );
+        sample_file ( rp.resolved, cases[ i ].slot, "next", 1800000000 );
+        CHECK (
+            sv_compute_source_fingerprint ( &live, after, sizeof ( after ) ) && strcmp ( fp, after ),
+            cases[ i ].slot
+        );
+    }
+    char forza[ SV_MAX_PATH ];
+    sv_path_join ( forza, sizeof ( forza ), dir, "forza" );
+    sample_file ( forza, "extended-123-manifest.json", "index", 1800000000 );
+    sample_file ( forza, "123_16D460.json", "account", 1800000000 );
+    sample_file ( forza, "display.json", "settings", 1800000300 );
+    SvGameplayStats fh6 = sv_walk_progress_stats ( "steam_2483190", forza, nullptr );
+    CHECK (
+        fh6.selected == 2 && !fh6.files && !fh6.mtime,
+        "Only the requested Forza manifests travel with the main save"
+    );
+    SvResolvedPath paths[ 2 ] = { 0 };
+    SvDetectedGame live       = { .paths = paths, .path_count = 1 };
+    strcpy ( live.entry.id, "steam:524220" );
+    sample_path ( &paths[ 0 ], dir, "524220/SlotData_0.dat", SV_PATH_FILE );
+    sample_path ( &paths[ 1 ], dir, "aux/GameData.dat", SV_PATH_FILE );
+    sample_file ( dir, "aux/GameData.dat", "side", 1800000500 );
+    char fp[ 65 ], after[ 65 ];
+    bool ok         = sv_compute_source_fingerprint ( &live, fp, sizeof ( fp ) );
+    live.path_count = 2;
+    CHECK (
+        ok && sv_compute_source_fingerprint ( &live, after, sizeof ( after ) ) && !strcmp ( fp, after ),
+        "Support-only path must not change active path count"
+    );
+    sample_path ( &paths[ 1 ], dir, "aux", SV_PATH_DIR );
+    CHECK (
+        sv_compute_source_fingerprint ( &live, after, sizeof ( after ) ) && !strcmp ( fp, after ),
+        "Companion directory must not change content fingerprint"
+    );
+    live.entry.is_custom = true;
+    strcpy ( live.entry.id, "custom_524220" );
+    strcpy ( live.entry.steam_id, "524220" );
+    CHECK (
+        !sv_game_progress_id ( &live.entry ) && sv_compute_source_fingerprint ( &live, after, sizeof ( after ) )
+            && strcmp ( fp, after ),
+        "A custom path can explicitly include the same files"
+    );
+    sample_file ( dir, "wgs/account/8FBA", "opaque", 1800000000 );
+    char wgs[ SV_MAX_PATH ];
+    sv_path_join ( wgs, sizeof ( wgs ), dir, "wgs" );
+    CHECK ( sv_walk_progress_stats ( "1551360", wgs, nullptr ).files == 1, "Xbox WGS blobs remain visible" );
+}
+
+static bool sample_is ( const char* base, const char* name, const char* data )
+{
+    char file[ SV_MAX_PATH ];
+    sv_path_join ( file, sizeof ( file ), base, name );
+    return data ? file_is ( file, data ) : !sv_path_exists ( file );
+}
+
+static void test_progress_restore ( const char* root )
+{
+    printf ( "--- test_progress_restore ---\n" );
+    SvConfig cfg;
+    sv_config_defaults ( &cfg );
+    cfg.max_backups       = 1;
+    cfg.hash_algo         = SV_HASH_NONE;
+    cfg.verify_on_restore = false;
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "v131_backups" );
+    SvLauncherInfo li;
+    sv_launcher_init ( &li );
+    SvResolvedPath rp   = { 0 };
+    SvDetectedGame live = { .paths = &rp, .path_count = 1 };
+    strcpy ( live.entry.id, "steam_2369390" );
+    strcpy ( live.entry.title, "Far Cry 6" );
+    sample_path ( &rp, root, "home/farcry", SV_PATH_DIR );
+    sample_file ( rp.resolved, "character0_2.char.save", "character", 1800000800 );
+    sample_file ( rp.resolved, "saveSlot1.sav.save", "", 1800000000 );
+    char ver[ 32 ], zip[ SV_MAX_PATH ], err[ 256 ] = "";
+    sv_path_join ( zip, sizeof ( zip ), root, "v131_test.zip" );
+    CHECK (
+        sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) != SV_OK
+            && sv_export_live_game_zip ( &cfg, &live, zip, err, sizeof ( err ) ) != SV_OK && !sv_file_exists ( zip ),
+        "No empty or character-only Far Cry backup or export"
+    );
+    strcpy ( live.entry.id, "steam_524220" );
+    strcpy ( live.entry.title, "NieR" );
+    sample_path ( &rp, root, "home/nier", SV_PATH_DIR );
+    sample_file ( rp.resolved, "SlotData_0.dat", "main", 1800000000 );
+    sample_file ( rp.resolved, "GameData.dat", "support", 1800000700 );
+    sample_file ( rp.resolved, "SystemData.dat", "original", 1800000800 );
+    CHECK ( sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) == SV_OK, "Save NieR progress" );
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    bool               listed = sv_list_backups ( &cfg, &groups, &n ) && n == 1 && groups[ 0 ].version_count == 1;
+    CHECK ( listed, "Only one valid initial archive" );
+    if ( listed )
+    {
+        SvBackupVersion* v = groups[ 0 ].versions;
+        CHECK (
+            v->latest_save_mtime_ms == 1800000000000ULL && v->progress_schema == 1 && !v->mixed_progress
+                && strcmp ( v->source_fingerprint, v->content_sha256 )
+                && sv_verify_backup_version ( v, err, sizeof ( err ) ) && sv_verify_gameplay ( v )
+                && sample_is ( v->full_path, "path1/SlotData_0.dat", "main" )
+                && sample_is ( v->full_path, "path1/GameData.dat", "support" )
+                && sample_is ( v->full_path, "path1/SystemData.dat", nullptr ),
+            "Only slots determine time, all archived bytes are verified"
+        );
+        sample_file ( rp.resolved, "GameData.dat", "new-index", 1800000900 );
+        sample_file ( rp.resolved, "SystemData.dat", "display", 1800001000 );
+        bool made = true;
+        CHECK (
+            sv_backup_game_ex2 (
+                &cfg,
+                &live,
+                ver,
+                sizeof ( ver ),
+                nullptr,
+                nullptr,
+                0,
+                1,
+                &made,
+                true,
+                err,
+                sizeof ( err )
+            ) == SV_OK
+                && !made && !sv_restore_check_conflict ( &cfg, &li, v ),
+            "Companion or preference changes do not create versions or a false newer-save warning"
+        );
+        sample_file ( rp.resolved, "SlotData_0.dat", "newer", 1800000100 );
+        sample_file ( rp.resolved, "SlotData_1.dat", "extra-slot", 1800000200 );
+        sample_file ( rp.resolved, "user-mod/data.sav", "unknown", 1800000300 );
+        sample_file ( v->full_path, "path1/GameData.dat", "changed", 1800000700 );
+        CHECK (
+            !sv_verify_backup_version ( v, err, sizeof ( err ) )
+                && sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) != SV_OK
+                && sample_is ( rp.resolved, "SlotData_0.dat", "newer" ),
+            "Forced restore cannot bypass companion integrity"
+        );
+        sample_file ( v->full_path, "path1/GameData.dat", "support", 1800000700 );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && sample_is ( rp.resolved, "SlotData_0.dat", "main" )
+                && sample_is ( rp.resolved, "GameData.dat", "support" )
+                && sample_is ( rp.resolved, "SystemData.dat", "display" )
+                && sample_is ( rp.resolved, "SlotData_1.dat", "extra-slot" )
+                && sample_is ( rp.resolved, "user-mod/data.sav", "unknown" ),
+            "Restoring progress keeps local settings, unknown files and missing slots"
+        );
+        // Emulate a legacy archive with a newer display setting and the previous all-file fingerprint.
+        char extra[ SV_MAX_PATH ];
+        sv_path_join ( extra, sizeof ( extra ), rp.resolved, "SlotData_1.dat" );
+        unlink ( extra );
+        sample_file ( v->full_path, "path1/SystemData.dat", "old-setting", 1800001200 );
+        v->progress_schema      = 0;
+        v->content_sha256[ 0 ]  = 0;
+        v->latest_save_mtime_ms = 1800001200000ULL;
+        SvResolvedPath old_path = { 0 };
+        sample_path ( &old_path, v->full_path, "path1", SV_PATH_DIR );
+        SvDetectedGame old = { .paths = &old_path, .path_count = 1 };
+        CHECK (
+            sv_compute_source_fingerprint ( &old, v->source_fingerprint, sizeof ( v->source_fingerprint ) ),
+            "Build the pre-upgrade all-file fingerprint"
+        );
+        CHECK (
+            sv_set_backup_note ( v, "v130" ) && sv_pack_version_zip ( v, zip ),
+            "Legacy metadata with preferences"
+        );
+        uint64_t mt = 1;
+        char     fp[ 65 ];
+        CHECK (
+            sv_zip_progress ( zip, live.entry.id, &mt, fp ) && !mt && !fp[ 0 ]
+                && !sv_restore_matches_game ( &cfg, &li, v, &live ),
+            "Legacy mixed timestamp cannot authorize automatic replacement"
+        );
+        int up = 0, down = 0;
+        cfg.gdrive.enabled = true;
+        sv_path_join ( cfg.gdrive.local_sync_dir, sizeof ( cfg.gdrive.local_sync_dir ), root, "old-playable" );
+        sv_ensure_dir ( cfg.gdrive.local_sync_dir );
+        CHECK (
+            sv_cloud_sync_all_with_db (
+                &cfg,
+                nullptr,
+                &li,
+                nullptr,
+                0,
+                SV_CLOUD_GDRIVE,
+                SV_SYNC_INCREMENTAL,
+                nullptr,
+                nullptr,
+                &up,
+                &down,
+                err,
+                sizeof ( err )
+            ) == SV_OK
+                && up == 1,
+            "An old version with a main slot can still upload unchanged"
+        );
+        sample_file ( rp.resolved, "GameData.dat", "updated", 1800001100 );
+        made = true;
+        CHECK (
+            sv_backup_game_ex2 (
+                &cfg,
+                &live,
+                ver,
+                sizeof ( ver ),
+                nullptr,
+                nullptr,
+                0,
+                1,
+                &made,
+                true,
+                err,
+                sizeof ( err )
+            ) == SV_OK
+                && !made,
+            "First post-upgrade scan compares the old main save without creating a duplicate"
+        );
+        sample_file ( rp.resolved, "SlotData_0.dat", "modern", 1800000200 );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && sample_is ( rp.resolved, "SlotData_0.dat", "main" )
+                && sample_is ( rp.resolved, "SystemData.dat", "display" ),
+            "Manual legacy restore filters out settings"
+        );
+        sample_file ( rp.resolved, "SlotData_0.dat", "modern", 1800000200 );
+        sv_path_join ( extra, sizeof ( extra ), v->full_path, "path1/SlotData_0.dat" );
+        unlink ( extra );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) != SV_OK
+                && sample_is ( rp.resolved, "SlotData_0.dat", "modern" ),
+            "Manual restore rejects an old archive with no playable slot"
+        );
+        sv_path_join ( cfg.gdrive.local_sync_dir, sizeof ( cfg.gdrive.local_sync_dir ), root, "old-incomplete" );
+        sv_ensure_dir ( cfg.gdrive.local_sync_dir );
+        CHECK (
+            sv_cloud_sync_all_with_db (
+                &cfg,
+                nullptr,
+                &li,
+                nullptr,
+                0,
+                SV_CLOUD_GDRIVE,
+                SV_SYNC_INCREMENTAL,
+                nullptr,
+                nullptr,
+                &up,
+                &down,
+                err,
+                sizeof ( err )
+            ) == SV_OK
+                && !up,
+            "An incomplete old version is neither re-uploaded nor removed"
+        );
+        CHECK (
+            sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) == SV_OK
+                && strcmp ( v->version_id, ver ) && sample_is ( v->full_path, "path1/SystemData.dat", "old-setting" ),
+            "Retention protects old versions even when one current backup is allowed"
+        );
+    }
+    sv_backup_groups_free ( groups, n );
+    groups = nullptr;
+    n      = 0;
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "v131_ff16" );
+    sample_path ( &rp, root, "home/ff16", SV_PATH_DIR );
+    strcpy ( live.entry.id, "steam_2515020" );
+    strcpy ( live.entry.title, "FFXVI" );
+    sample_file ( rp.resolved, "0001.png", "png-slot", 1800000000 );
+    sample_file ( rp.resolved, "system.png", "old-system", 1800000050 );
+    listed = sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) == SV_OK
+          && sv_list_backups ( &cfg, &groups, &n ) && n == 1;
+    CHECK ( listed, "FFXVI slot PNG is a valid save" );
+    if ( listed )
+    {
+        SvBackupVersion* v = groups[ 0 ].versions;
+        sample_file ( rp.resolved, "system.png", "local-system", 1800000100 );
+        sample_file ( rp.resolved, "0001.png", "new-slot", 1800000200 );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && sample_is ( rp.resolved, "system.png", "local-system" )
+                && sample_is ( rp.resolved, "0001.png", "png-slot" ),
+            "An existing mixed companion takes priority over an older copy"
+        );
+        char system[ SV_MAX_PATH ];
+        sv_path_join ( system, sizeof ( system ), rp.resolved, "system.png" );
+        unlink ( system );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && sample_is ( rp.resolved, "system.png", "old-system" ),
+            "A missing mixed companion is filled from the archive"
+        );
+        sv_backup_groups_free ( groups, n );
+    }
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "v131_wgs" );
+    sample_path ( &rp, root, "home/Xbox/SystemAppData/wgs", SV_PATH_DIR );
+    strcpy ( live.entry.id, "steam_1551360" );
+    strcpy ( live.entry.title, "Forza Horizon 5" );
+    sample_file ( rp.resolved, "XUID/opaque", "container", 1800000200 );
+    listed = sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) == SV_OK
+          && sv_list_backups ( &cfg, &groups, &n ) && n == 1;
+    CHECK ( listed && sv_game_has_mixed_progress ( &live ), "A WGS path retains opaque blobs and is labeled mixed" );
+    if ( listed )
+    {
+        SvBackupVersion* v = groups[ 0 ].versions;
+        CHECK (
+            v->mixed_progress && sample_is ( v->full_path, "path1/XUID/opaque", "container" )
+                && sv_verify_gameplay ( v ),
+            "Mixed WGS archive retains original scope during verification"
+        );
+        v->mixed_progress = false;
+        CHECK (
+            !sv_restore_matches_game ( &cfg, &li, v, &live ),
+            "WGS cannot be automatically restored even without a mixed flag"
+        );
+        sv_backup_groups_free ( groups, n );
+    }
+    sv_launcher_free ( &li );
+}
+
+static void test_mixed_sync ( const char* root )
+{
+    printf ( "--- test_mixed_sync ---\n" );
+    SvConfig cfg;
+    sv_config_defaults ( &cfg );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "mixed-a" );
+    cfg.gdrive.enabled = true;
+    sv_path_join ( cfg.gdrive.local_sync_dir, sizeof ( cfg.gdrive.local_sync_dir ), root, "mixed-cloud" );
+    sv_ensure_dir ( cfg.gdrive.local_sync_dir );
+    SvLauncherInfo li;
+    sv_launcher_init ( &li );
+    SvResolvedPath rp = { 0 };
+    sample_path ( &rp, root, "home/mixed", SV_PATH_DIR );
+    SvDetectedGame live = { .paths = &rp, .path_count = 1 };
+    strcpy ( live.entry.id, "steam_3059520" );
+    strcpy ( live.entry.title, "F1 25" );
+    sv_strlist_push ( &live.entry.win_templates, rp.resolved );
+    SvGameDb    db   = { .entries = &live.entry, .count = 1 };
+    const char *main = "savegame@profile#NXDSMWW.BWW", *index = "savegame@profile#QKRHMYXE";
+    sample_file ( rp.resolved, index, "index", 1800000600 );
+    SvDetectedGame* games = nullptr;
+    size_t          count = 0;
+    sv_scan_games ( &db, &li, &cfg, nullptr, 0, false, &games, &count );
+    CHECK ( !count, "An index alone is not shown as playable" );
+    sv_detected_games_free ( games, count );
+    sample_file ( rp.resolved, main, "first", 1800000200 );
+    sv_scan_games ( &db, &li, &cfg, nullptr, 0, false, &games, &count );
+    CHECK (
+        count == 1 && games[ 0 ].save_size == 5 && games[ 0 ].latest_mtime_ms == 1800000200000ULL
+            && sv_game_has_mixed_progress ( &games[ 0 ] ),
+        "F1 is labeled as mixed and detected by payload, not the index"
+    );
+    sv_detected_games_free ( games, count );
+    char ver[ 32 ], err[ 256 ] = "";
+    CHECK (
+        sv_backup_game ( &cfg, &live, ver, sizeof ( ver ), err, sizeof ( err ) ) == SV_OK,
+        "First complete F1 save"
+    );
+    sample_file ( rp.resolved, main, "cloud", 1800000500 );
+    bool made = false;
+    CHECK (
+        sv_backup_game_ex2 (
+            &cfg,
+            &live,
+            ver,
+            sizeof ( ver ),
+            nullptr,
+            nullptr,
+            0,
+            1,
+            &made,
+            true,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && made,
+        "A change to an opaque record stores a separate version"
+    );
+    int up = 0, dn = 0;
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg,
+            &db,
+            &li,
+            nullptr,
+            0,
+            SV_CLOUD_GDRIVE,
+            SV_SYNC_INCREMENTAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && up == 2,
+        "Mixed archives can be uploaded"
+    );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "mixed-b" );
+    sample_file ( rp.resolved, main, "local", 1800000000 );
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg,
+            &db,
+            &li,
+            nullptr,
+            0,
+            SV_CLOUD_GDRIVE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && dn == 2 && sample_is ( rp.resolved, main, "local" ),
+        "Newer mixed archives download without replacing live progress"
+    );
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    bool               listed = sv_list_backups ( &cfg, &groups, &n ) && n == 1 && groups[ 0 ].version_count == 2;
+    CHECK ( listed, "Both F1 versions are still in history" );
+    if ( listed )
+    {
+        SvBackupVersion* v = groups[ 0 ].versions;
+        char             path[ SV_MAX_PATH ], *text = nullptr;
+        sv_path_join ( path, sizeof ( path ), v->full_path, "backup_info.json" );
+        sv_read_entire_file ( path, &text, nullptr );
+        cJSON* meta = text ? cJSON_Parse ( text ) : nullptr;
+        CHECK (
+            v->mixed_progress && cJSON_IsTrue ( cJSON_GetObjectItemCaseSensitive ( meta, "mixed_progress" ) ),
+            "Mixed metadata flag recorded"
+        );
+        free ( text );
+        cJSON_Delete ( meta );
+        v->mixed_progress = false;
+        CHECK (
+            !sv_restore_matches_game ( &cfg, &li, v, &live ),
+            "An absent mixed flag cannot authorize automatic restore"
+        );
+        CHECK (
+            sv_restore_game ( &cfg, &li, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && sample_is ( rp.resolved, main, "cloud" ) && sample_is ( rp.resolved, index, "index" ),
+            "Explicit manual restore of the complete mixed save is available"
+        );
+    }
+    sv_backup_groups_free ( groups, n );
+    sv_game_entry_free ( &live.entry );
+    sv_launcher_free ( &li );
+}
+
 static void test_parallel_batch ( const char* root )
 {
     enum
@@ -1236,6 +1773,9 @@ int main ( void )
     test_external_launchers ( root );
     test_log_rotation ( root );
     test_v130_dedup_and_three_mode_newest_wins_sync ( root );
+    test_progress_detection ( root );
+    test_progress_restore ( root );
+    test_mixed_sync ( root );
     test_parallel_batch ( root );
 
     sv_remove_tree ( root );

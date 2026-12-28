@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GameSaver VERSION 1.3.0 LANGUAGES C RC)
+project(GameSaver VERSION 1.3.1 LANGUAGES C RC)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,7 +36,7 @@ add_library(sv_core STATIC
     src/core/sv_agent_ipc.c
 )
 target_include_directories(sv_core PUBLIC src/core third_party)
-target_include_directories(sv_core PRIVATE data)
+target_include_directories(sv_core PRIVATE data shared)
 target_compile_options(sv_core PRIVATE -O2 -Wall -Wextra -Wno-unused-function)
 target_link_libraries(sv_core PUBLIC
     kernel32 user32 shell32 advapi32 ole32 uuid comdlg32

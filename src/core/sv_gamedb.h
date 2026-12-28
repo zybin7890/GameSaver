@@ -39,6 +39,21 @@ bool sv_gamedb_update_multi_source (
 bool sv_is_pure_config_template ( const char* tpl_or_path );
 bool sv_is_non_save_filename ( const char* filename );
 bool sv_is_non_save_child ( const char* rel_path );
+typedef struct SvGameplayStats
+{
+    uint64_t size_bytes;
+    uint64_t mtime_ms;
+    uint64_t files;
+    uint64_t main_files;
+} SvGameplayStats;
+
+SvGameplayStats sv_gameplay_stats ( const char* game_id, const char* path );
+bool            sv_copy_progress_tree (
+    const char* game_id,
+    const char* src_dir,
+    const char* dst_dir,
+    uint64_t*   out_copied_files
+);
 void sv_walk_stats_gameplay ( const char* path, uint64_t* out_size, uint64_t* out_mtime_ms, uint64_t* out_files );
 bool sv_copy_tree_gameplay ( const char* src_dir, const char* dst_dir, uint64_t* out_copied_files );
 bool sv_validate_game_install_dir ( const char* dir, const SvStrList* win_templates, const SvStrList* exe_names );
@@ -84,5 +99,6 @@ void sv_scan_games (
     size_t*               out_count
 );
 
+bool sv_game_has_mixed_progress ( const SvDetectedGame* game );
 void sv_detected_games_free ( SvDetectedGame* games, size_t count );
 int  sv_compare_detected_games ( const SvDetectedGame* a, const SvDetectedGame* b, SvSortMode mode );

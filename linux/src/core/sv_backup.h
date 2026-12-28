@@ -143,4 +143,6 @@ bool sv_unpack_version_zip_ex (
 bool sv_zip_progress ( const char* zip_path, const char* game_id, uint64_t* time, char fingerprint[ 65 ] );
 
 bool sv_preserve_cloud_zip ( const char* game_id, const char* zip );
+bool sv_has_progress_schema ( const SvBackupVersion* ver );
+bool sv_legacy_has_main_save ( const SvBackupVersion* ver );
 bool sv_verify_gameplay ( const SvBackupVersion* ver );

@@ -100,8 +100,23 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "클릭하여 설정",
             "Clic para configurar",
             "Нажмите для настройки" },
-    [STR_UNIT_GAMES]    = { "款游戏", "games", "本", "개 게임", "juegos", "игр" },
-    [STR_BADGE_ACTIVE]  = { "运行中任务", "active", "実行中", "실행 중", "activas", "активно" },
+    [STR_UNIT_GAMES]   = { "款游戏", "games", "本", "개 게임", "juegos", "игр" },
+    [STR_BADGE_ACTIVE] = { "运行中任务", "active", "実行中", "실행 중", "activas", "активно" },
+    [STR_MIXED_SAVE]   = { "混合档", "Mixed", "混合データ", "혼합 저장", "Mixta", "Смешанный" },
+    [STR_MIXED_BACKUP] =
+        { "混合档有变化就整份备份。只允许手动还原。",
+            "Mixed saves are backed up in full. Restore manually.",
+            "混合データは丸ごと保存し、復元は手動で行います。",
+            "혼합 저장은 전체 백업되고 수동으로만 복원됩니다.",
+            "Copia mixta completa. Solo se restaura a mano.",
+            "Смешанный файл сохраняется целиком. Возврат вручную." },
+    [STR_MIXED_RESTORE] =
+        { "混合档含有进度，也可能含有设置。还原前会保留本机快照，随后整份替换。",
+            "This mixed save may include settings. A local snapshot is kept before replacing the entire save.",
+            "混合データには設定が含まれる場合があります。復元前に現在のデータを保存します。",
+            "혼합 저장 파일에 설정이 포함될 수 있습니다. 전체 복원 전에 로컬 사본을 만듭니다.",
+            "Puede incluir ajustes. Se guardará una copia local antes de restaurar el archivo completo.",
+            "Могут измениться и настройки. Сначала будет создана локальная копия." },
     [STR_BADGE_RUNNING] = { "运行中", "Running", "実行中", "실행 중", "En curso", "Запущена" },
 
     // Tab 0: Library

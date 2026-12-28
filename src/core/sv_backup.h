@@ -44,6 +44,9 @@ bool     sv_compute_live_fingerprint ( const SvDetectedGame* game, char* out_hex
 bool     sv_compute_backup_version_fingerprint ( const SvBackupVersion* ver, char* out_hex, size_t cap );
 uint64_t sv_parse_version_id_ms ( const char* ver_id );
 
+// Historical versions may contain settings or indices alone. Retain them
+// locally, but only enqueue archives with a playable save for upload.
+bool sv_backup_has_progress ( const SvBackupVersion* ver );
 bool sv_list_backups ( const SvConfig* cfg, SvBackupGameGroup** out_groups, size_t* out_count );
 void sv_backup_groups_free ( SvBackupGameGroup* groups, size_t count );
 

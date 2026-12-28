@@ -4900,6 +4900,216 @@ static bool set_test_file_unix_ms ( const char* path, uint64_t unix_ms )
     return ok;
 }
 
+static bool progress_test_file_equals ( const char* file, const char* data )
+{
+    char*  raw  = nullptr;
+    size_t size = 0;
+    bool   ok   = sv_read_entire_file ( file, &raw, &size ) && size == strlen ( data ) && !memcmp ( raw, data, size );
+    free ( raw );
+    return ok;
+}
+
+static void test_v131_progress_only ( const char* root )
+{
+    printf ( "--- test_v131_progress_only ---\n" );
+    SvConfig cfg;
+    sv_config_defaults ( &cfg );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "ProgressBackups" );
+    cfg.max_backups = 2;
+    SvLauncherInfo launcher;
+    sv_launcher_init ( &launcher );
+    SvResolvedPath rp = { .type = SV_PATH_DIR };
+    sv_path_join ( rp.resolved, sizeof ( rp.resolved ), root, "ProgressLive" );
+    sv_ensure_dir ( rp.resolved );
+    sv_strlcpy ( rp.template_str, rp.resolved, sizeof ( rp.template_str ) );
+    SvDetectedGame dg = { .paths = &rp, .path_count = 1, .latest_mtime_ms = 1950000000000ULL };
+    sv_strlcpy ( dg.entry.id, "steam_524220", sizeof ( dg.entry.id ) );
+    sv_strlcpy ( dg.entry.title, "Progress fixture", sizeof ( dg.entry.title ) );
+    char main[ SV_MAX_PATH ], aux[ SV_MAX_PATH ], setting[ SV_MAX_PATH ], extra[ SV_MAX_PATH ],
+        err[ 512 ] = "", v1[ 40 ] = "", v2[ 40 ] = "";
+    sv_path_join ( main, sizeof ( main ), rp.resolved, "SlotData_0.dat" );
+    sv_path_join ( aux, sizeof ( aux ), rp.resolved, "GameData.dat" );
+    sv_path_join ( setting, sizeof ( setting ), rp.resolved, "SystemData.dat" );
+    sv_path_join ( extra, sizeof ( extra ), rp.resolved, "other.dat" );
+    sv_write_entire_file ( setting, "display", 7 );
+    sv_write_entire_file ( extra, "private", 7 );
+    sv_write_entire_file ( aux, "INDEX", 5 );
+    sv_write_entire_file ( main, "", 0 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v1, sizeof ( v1 ), err, sizeof ( err ) ) == SV_ERR_NOT_FOUND,
+        "An empty slot, an index and settings cannot create a game version"
+    );
+    const uint64_t t = 1700000000000ULL;
+    sv_write_entire_file ( main, "SLOT1", 5 );
+    set_test_file_unix_ms ( main, t );
+    SvGameplayStats stats = sv_gameplay_stats ( dg.entry.id, rp.resolved );
+    CHECK (
+        stats.files == 2 && stats.main_files == 1 && stats.size_bytes == 10 && stats.mtime_ms == t,
+        "Only the playable slot sets the clock, while its companion counts towards size"
+    );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v1, sizeof ( v1 ), err, sizeof ( err ) ) == SV_OK && v1[ 0 ],
+        "First scoped backup succeeds"
+    );
+    sv_write_entire_file ( setting, "sound", 5 );
+    sv_write_entire_file ( aux, "INDEX2", 6 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v2, sizeof ( v2 ), err, sizeof ( err ) ) == SV_OK && !strcmp ( v1, v2 ),
+        "An option or index change alone never advances history"
+    );
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    bool               listed = sv_list_backups ( &cfg, &groups, &n ) && n == 1 && groups[ 0 ].version_count == 1;
+    CHECK ( listed, "A single version remains after changing an option and index" );
+    if ( listed )
+    {
+        SvBackupVersion* v = &groups[ 0 ].versions[ 0 ];
+        CHECK (
+            v->progress_schema == 1 && !v->mixed_progress && v->latest_save_mtime_ms == t
+                && strlen ( v->content_sha256 ) == 64 && strcmp ( v->source_fingerprint, v->content_sha256 ),
+            "Source and complete payload have distinct digests and use the actual save timestamp"
+        );
+        char archived[ SV_MAX_PATH ], bad[ SV_MAX_PATH ];
+        sv_path_join ( archived, sizeof ( archived ), v->full_path, "path1\\GameData.dat" );
+        sv_path_join ( bad, sizeof ( bad ), v->full_path, "path1\\SystemData.dat" );
+        CHECK (
+            progress_test_file_equals ( archived, "INDEX" ) && !sv_path_exists ( bad )
+                && sv_set_backup_note ( v, "keep" ),
+            "Archive stores the companion without copying options"
+        );
+        sv_write_entire_file ( main, "SLOT2", 5 );
+        sv_write_entire_file ( archived, "WRONG", 5 );
+        CHECK (
+            sv_restore_game ( &cfg, &launcher, v, true, nullptr, err, sizeof ( err ) ) != SV_OK
+                && progress_test_file_equals ( main, "SLOT2" ),
+            "A damaged index blocks restore before any slot is touched"
+        );
+        sv_write_entire_file ( archived, "INDEX", 5 );
+        CHECK (
+            sv_restore_game ( &cfg, &launcher, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && progress_test_file_equals ( main, "SLOT1" ) && progress_test_file_equals ( aux, "INDEX" )
+                && progress_test_file_equals ( setting, "sound" ) && progress_test_file_equals ( extra, "private" ),
+            "Restoring progress preserves the machine's settings and unknown files"
+        );
+        v->progress_schema = 0;
+        sv_write_entire_file ( bad, "legacy", 6 );
+        sv_write_entire_file ( main, "SLOT2", 5 );
+        CHECK (
+            sv_restore_synced_game ( &cfg, &launcher, v, &dg, err, sizeof ( err ) ) == SV_ERR_CONFLICT
+                && progress_test_file_equals ( main, "SLOT2" ),
+            "An old timestamp cannot automatically overwrite progress"
+        );
+        CHECK (
+            sv_restore_game ( &cfg, &launcher, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && progress_test_file_equals ( setting, "sound" ) && progress_test_file_equals ( main, "SLOT1" ),
+            "Manual restore filters settings even out of an old archive"
+        );
+    }
+    sv_backup_groups_free ( groups, n );
+    // Both live export and backup must use the same file selection.
+    char zip[ SV_MAX_PATH ];
+    sv_path_join ( zip, sizeof ( zip ), root, "gameplay-export.zip" );
+    SvConfig imported = cfg;
+    sv_path_join ( imported.backup_dir, sizeof ( imported.backup_dir ), root, "ProgressImport" );
+    int count = 0;
+    CHECK (
+        sv_export_live_game_zip ( &cfg, &dg, zip, err, sizeof ( err ) ) == SV_OK
+            && sv_import_archive ( &imported, zip, false, &count, err, sizeof ( err ) ) == SV_OK && count == 1,
+        "Live ZIP export and import work for a scoped game"
+    );
+    groups = nullptr;
+    n      = 0;
+    listed = sv_list_backups ( &imported, &groups, &n ) && n == 1 && groups[ 0 ].version_count == 1;
+    CHECK (
+        listed && groups[ 0 ].versions[ 0 ].size_bytes == 10 && groups[ 0 ].versions[ 0 ].progress_schema == 1,
+        "Live export includes exactly the slot and index"
+    );
+    sv_backup_groups_free ( groups, n );
+
+    // A real old entry with just an auxiliary file stays on disk, outside the upload queue.
+    char orphan[ SV_MAX_PATH ], file[ SV_MAX_PATH ], cloud[ SV_MAX_PATH ];
+    sv_path_join ( orphan, sizeof ( orphan ), cfg.backup_dir, "steam_2369390\\2026-01-01_12-00-00" );
+    sv_path_join ( file, sizeof ( file ), orphan, "path1\\character0_2.char.save" );
+    sv_write_entire_file ( file, "ACTOR", 5 );
+    sv_path_join ( file, sizeof ( file ), orphan, "backup_info.json" );
+    const char* old = "{\"game_id\":\"steam_2369390\",\"backup_paths\":[{\"folder_name\":\"path1\",\"type\":\"folder\","
+                      "\"template\":\"Campaign\"}]}";
+    sv_write_entire_file ( file, old, strlen ( old ) );
+    sv_path_join ( cloud, sizeof ( cloud ), root, "ProgressCloud" );
+    sv_ensure_dir ( cloud );
+    cfg.onedrive.enabled = cfg.onedrive.use_local_sync = true;
+    sv_strlcpy ( cfg.onedrive.local_sync_dir, cloud, sizeof ( cfg.onedrive.local_sync_dir ) );
+    sv_strlcpy ( cfg.onedrive.remote_folder, "GameSaver", sizeof ( cfg.onedrive.remote_folder ) );
+    int up = 0, down = 0;
+    CHECK (
+        sv_cloud_sync_game (
+            &cfg,
+            SV_CLOUD_ONEDRIVE,
+            SV_SYNC_INCREMENTAL,
+            "steam_2369390",
+            &up,
+            &down,
+            err,
+            sizeof ( err )
+        ) == SV_OK
+            && !up && !down && sv_file_exists ( file ),
+        "No campaign slot means no upload and no deletion of old history"
+    );
+
+    sv_strlcpy ( dg.entry.id, "steam_3059520", sizeof ( dg.entry.id ) );
+    sv_path_join ( main, sizeof ( main ), rp.resolved, "savegame@profile#NXDSMWW.BWW" );
+    sv_path_join ( aux, sizeof ( aux ), rp.resolved, "savegame@profile#QKRHMYXE" );
+    sv_write_entire_file ( main, "RACE1", 5 );
+    sv_write_entire_file ( aux, "INDEX", 5 );
+    CHECK (
+        sv_game_has_mixed_progress ( &dg )
+            && sv_backup_game ( &cfg, &dg, v1, sizeof ( v1 ), err, sizeof ( err ) ) == SV_OK,
+        "F1 mixed records are still backed up"
+    );
+    sv_write_entire_file ( aux, "INDEX2", 6 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v2, sizeof ( v2 ), err, sizeof ( err ) ) == SV_OK && !strcmp ( v2, v1 ),
+        "F1's small index alone cannot trigger a version"
+    );
+    sv_write_entire_file ( main, "RACE2", 5 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v2, sizeof ( v2 ), err, sizeof ( err ) ) == SV_OK && strcmp ( v2, v1 ),
+        "A change inside the unsplittable payload creates a complete new version"
+    );
+    groups = nullptr;
+    n      = 0;
+    sv_list_backups ( &cfg, &groups, &n );
+    bool found = false;
+    for ( size_t i = 0; i < n; ++i )
+    {
+        if ( strcmp ( groups[ i ].game_id, dg.entry.id ) || groups[ i ].version_count != 2 )
+            continue;
+        found              = true;
+        SvBackupVersion* v = &groups[ i ].versions[ 1 ];
+        CHECK (
+            v->mixed_progress
+                && sv_restore_synced_game ( &cfg, &launcher, v, &dg, err, sizeof ( err ) ) == SV_ERR_CONFLICT
+                && progress_test_file_equals ( main, "RACE2" ),
+            "Mixed versions are labeled and never auto-restored"
+        );
+        v->mixed_progress = false;
+        CHECK (
+            sv_restore_synced_game ( &cfg, &launcher, v, &dg, err, sizeof ( err ) ) == SV_ERR_CONFLICT
+                && progress_test_file_equals ( main, "RACE2" ),
+            "Removing the metadata flag cannot enable automatic replacement"
+        );
+        CHECK (
+            sv_restore_game ( &cfg, &launcher, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && progress_test_file_equals ( main, "RACE1" ) && progress_test_file_equals ( aux, "INDEX" )
+                && progress_test_file_equals ( setting, "sound" ),
+            "Explicit F1 restore brings back the payload and matching index"
+        );
+    }
+    CHECK ( found, "Both distinct F1 profiles appear in history" );
+    sv_backup_groups_free ( groups, n );
+    sv_launcher_free ( &launcher );
+}
+
 static void test_v130_download_only_and_bidir_newest_wins ( const char* root )
 {
     printf ( "--- test_v130_download_only_and_bidir_newest_wins ---\n" );
@@ -5491,6 +5701,7 @@ int main ( int argc, char** argv )
     test_userdata_bilingual_installed_and_3cloud_parallel ( root );
     test_v120_pure_saves_smart_discovery_and_exact_restore ( root );
     test_v130_download_only_and_bidir_newest_wins ( root );
+    test_v131_progress_only ( root );
     test_gamedb_deduplicate_and_scan_dedup ( root );
 
     sv_remove_tree ( root );

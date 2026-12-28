@@ -33,6 +33,9 @@ typedef enum SvStrId
     STR_UNIT_GAMES,
     STR_BADGE_ACTIVE,
     STR_BADGE_RUNNING,
+    STR_MIXED_SAVE,
+    STR_MIXED_BACKUP,
+    STR_MIXED_RESTORE,
 
     // Tab 0: Library (游戏库)
     STR_LIB_TITLE,

@@ -6,6 +6,7 @@
 #include "sv_launcher.h"
 #include "sv_names.h"
 #include "sv_poster.h"
+#include "sv_progress.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -3047,7 +3048,35 @@ static void build_final_template (
     }
 }
 
+const char* sv_game_progress_id ( const SvGameEntry* entry )
+{
+    if ( !entry || entry->is_custom || !sv_strncasecmp ( entry->id, "custom_", 7 )
+         || !sv_strncasecmp ( entry->id, "custom:", 7 ) )
+        return nullptr;
+    if ( sv_progress_scoped ( entry->id ) )
+        return entry->id;
+    return sv_progress_scoped ( entry->steam_id ) ? entry->steam_id : nullptr;
+}
+
+bool sv_game_has_mixed_progress ( const SvDetectedGame* game )
+{
+    const char* id = game ? sv_game_progress_id ( &game->entry ) : nullptr;
+    if ( !id )
+        return false;
+    if ( sv_progress_mixed ( id ) )
+        return true;
+    // WGS stores opaque blobs. Only classify paths actually detected on this device.
+    for ( size_t i = 0; i < game->path_count; ++i )
+    {
+        const SvResolvedPath* path = &game->paths[ i ];
+        if ( !sv_progress_scope ( id, path->resolved ) || !sv_progress_scope ( id, path->final_template ) )
+            return true;
+    }
+    return false;
+}
+
 static void resolve_mode (
+    const char*           game_id,
     const char*           templated_path,
     const char*           install_path,
     const char*           compat_pfx,
@@ -3111,8 +3140,7 @@ static void resolve_mode (
                 uint64_t best_mt = 0;
                 for ( size_t i = 0; i < all.count; ++i )
                 {
-                    uint64_t mt = 0;
-                    sv_walk_gameplay_stats ( all.items[ i ], nullptr, &mt, nullptr );
+                    uint64_t mt = sv_walk_progress_stats ( game_id, all.items[ i ], nullptr ).mtime;
                     if ( mt >= best_mt )
                     {
                         best_mt = mt;
@@ -3139,7 +3167,8 @@ static void resolve_mode (
     sv_strlist_free ( &local_res );
 }
 
-void sv_resolve_template_paths_ex (
+static void resolve_game_template (
+    const char*           game_id,
     const char*           templated_path,
     bool                  is_registry,
     const char*           install_path,
@@ -3162,6 +3191,7 @@ void sv_resolve_template_paths_ex (
     if ( compat_pfx && compat_pfx[ 0 ] )
     {
         resolve_mode (
+            game_id,
             templated_path,
             install_path,
             compat_pfx,
@@ -3173,6 +3203,7 @@ void sv_resolve_template_paths_ex (
         );
     }
     resolve_mode (
+        game_id,
         templated_path,
         install_path,
         compat_pfx,
@@ -3191,9 +3222,9 @@ void sv_resolve_template_paths_ex (
             size_t valid = 0;
             for ( size_t i = 0; i < resolved_list.count; ++i )
             {
-                uint64_t sz = 0, mt = 0, files = 0;
-                sv_walk_gameplay_stats ( resolved_list.items[ i ], &sz, &mt, &files );
-                if ( sz == 0 || files == 0 )
+                SvGameplayStats stats = sv_walk_progress_stats ( game_id, resolved_list.items[ i ], nullptr );
+                uint64_t        sz = stats.size, mt = stats.mtime;
+                if ( !stats.selected || ( !game_id && !sz ) )
                     continue;
                 sv_strlcpy ( arr[ valid ].template_str, templated_path, sizeof ( arr[ valid ].template_str ) );
                 bool up = ( i < 256 ) ? proton_flags[ i ] : false;
@@ -3232,6 +3263,30 @@ void sv_resolve_template_paths_ex (
         }
     }
     sv_strlist_free ( &resolved_list );
+}
+
+void sv_resolve_template_paths_ex (
+    const char*           templated_path,
+    bool                  is_registry,
+    const char*           install_path,
+    const char*           compat_pfx,
+    const SvLauncherInfo* launcher,
+    bool                  backup_all_accounts,
+    SvResolvedPath**      out_paths,
+    size_t*               out_count
+)
+{
+    resolve_game_template (
+        nullptr,
+        templated_path,
+        is_registry,
+        install_path,
+        compat_pfx,
+        launcher,
+        backup_all_accounts,
+        out_paths,
+        out_count
+    );
 }
 
 void sv_resolve_template_paths (
@@ -3557,7 +3612,8 @@ static bool clone_entry_and_resolve (
         {
             SvResolvedPath* sub     = nullptr;
             size_t          sub_cnt = 0;
-            sv_resolve_template_paths_ex (
+            resolve_game_template (
+                sv_game_progress_id ( &out->entry ),
                 out->entry.win_templates.items[ i ],
                 false,
                 out->entry.install_path,
@@ -3619,6 +3675,12 @@ static bool clone_entry_and_resolve (
         out->save_size += all[ i ].size_bytes;
         if ( all[ i ].mtime_ms > out->latest_mtime_ms )
             out->latest_mtime_ms = all[ i ].mtime_ms;
+    }
+    if ( !out->save_size )
+    {
+        free ( all );
+        sv_game_entry_free ( &out->entry );
+        return false;
     }
     out->paths      = all;
     out->path_count = all_cnt;
@@ -3742,9 +3804,10 @@ static void scan_one_steam_userdata_uid (
         if ( !sv_dir_exists ( remote ) )
             continue;
 
-        uint64_t sz = 0, mt = 0, files = 0;
-        sv_walk_gameplay_stats ( remote, &sz, &mt, &files );
-        if ( sz == 0 || files == 0 )
+        SvGameplayStats stats =
+            sv_walk_progress_stats ( sv_progress_scoped ( ent->d_name ) ? ent->d_name : nullptr, remote, nullptr );
+        uint64_t sz = stats.size, mt = stats.mtime;
+        if ( !stats.selected )
             continue;
 
         char appid[ 32 ] = "";
@@ -3759,6 +3822,8 @@ static void scan_one_steam_userdata_uid (
                 existing = &( *res )[ i ];
         }
 
+        if ( !existing && !sz )
+            continue;
         SvResolvedPath rp = { 0 };
         snprintf ( rp.template_str, sizeof ( rp.template_str ), "{{p|steam}}/userdata/%s/%s/remote", uid, appid );
         sv_strlcpy ( rp.final_template, rp.template_str, sizeof ( rp.final_template ) );

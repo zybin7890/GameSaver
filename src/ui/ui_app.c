@@ -5555,7 +5555,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 sub,
                 sizeof ( sub ),
                 "%s: %s · %s %s   |   %s: %s",
-                sv_tr ( STR_LIB_SAVE_LBL ),
+                sv_tr ( sv_game_has_mixed_progress ( dg ) ? STR_MIXED_SAVE : STR_LIB_SAVE_LBL ),
                 sz_str,
                 sv_tr ( STR_LIB_UPDATED_LBL ),
                 mt_str,
@@ -5727,6 +5727,22 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                     run_txt,
                     (D2D1_COLOR_F) { 1.0f, 1.0f, 1.0f, 1.0f },
                     (D2D1_COLOR_F) { 0.12f, 0.62f, 0.28f, 0.90f }
+                );
+            }
+
+            if ( sv_game_has_mixed_progress ( dg ) )
+            {
+                const char* label = sv_tr ( STR_MIXED_SAVE );
+                float       w     = ui_btn_w ( g_app.ren.tf_caption_bold, label, 16.0f, 52.0f );
+                draw_badge (
+                    pal,
+                    px + 8,
+                    py + poster_h - 30,
+                    w,
+                    20,
+                    label,
+                    (D2D1_COLOR_F) { 1, 1, 1, 1 },
+                    (D2D1_COLOR_F) { 0.46f, 0.27f, 0.06f, 0.95f }
                 );
             }
 
@@ -6466,9 +6482,15 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                         all_bw   = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
                     }
 
-                    char disp_time[ 32 ], sz[ 32 ];
+                    char disp_time[ 32 ], sz[ 96 ];
                     sv_format_version_display ( v->version_id, disp_time, sizeof ( disp_time ) );
                     sv_format_size ( v->size_bytes, sz, sizeof ( sz ) );
+                    if ( v->mixed_progress )
+                    {
+                        char size[ 32 ];
+                        sv_format_size ( v->size_bytes, size, sizeof ( size ) );
+                        snprintf ( sz, sizeof ( sz ), "%s · %s", sv_tr ( STR_MIXED_SAVE ), size );
+                    }
 
                     if ( ver_two_row )
                     {
@@ -11328,7 +11350,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
             ui_draw_text (
                 &g_app.ren,
                 g_app.ren.tf_caption,
-                sv_tr ( STR_MODAL_AUTO_BACKUP_DESC ),
+                sv_tr ( sv_game_has_mixed_progress ( dg ) ? STR_MIXED_BACKUP : STR_MODAL_AUTO_BACKUP_DESC ),
                 mx + 22.0f,
                 ry + 32.0f,
                 mw - 104.0f,
@@ -11542,7 +11564,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
         ui_draw_text (
             &g_app.ren,
             g_app.ren.tf_caption,
-            sv_tr ( STR_MODAL_RESTORE_BODY ),
+            sv_tr ( g_app.modal.restore_ver.mixed_progress ? STR_MIXED_RESTORE : STR_MODAL_RESTORE_BODY ),
             mx + 24.0f,
             cy_m_row,
             mw - 48.0f,

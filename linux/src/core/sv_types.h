@@ -14,7 +14,7 @@
 static_assert ( sizeof ( void* ) == 8, "GameSaver requires 64-bit pointers" );
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.3.0"
+#define SV_APP_VERSION "1.3.1"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION
@@ -204,6 +204,9 @@ typedef struct SvBackupVersion
     char              full_path[ SV_MAX_PATH ];
     char              note[ 256 ];
     char              source_fingerprint[ 65 ];
+    char              content_sha256[ 65 ];
+    int               progress_schema;
+    bool              mixed_progress;
     uint64_t          size_bytes;
     uint64_t          created_ms;
     uint64_t          latest_save_mtime_ms;

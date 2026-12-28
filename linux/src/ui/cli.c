@@ -126,6 +126,7 @@ static int cmd_scan ( int argc, char** argv )
             cJSON_AddBoolToObject ( o, "installed", games[ i ].entry.is_installed );
             cJSON_AddNumberToObject ( o, "save_size", (double) games[ i ].save_size );
             cJSON_AddNumberToObject ( o, "path_count", (double) games[ i ].path_count );
+            cJSON_AddBoolToObject ( o, "mixed_progress", sv_game_has_mixed_progress ( &games[ i ] ) );
             cJSON_AddItemToArray ( arr, o );
         }
         char* s = cJSON_Print ( arr );
@@ -144,12 +145,13 @@ static int cmd_scan ( int argc, char** argv )
             char sz[ 32 ];
             sv_format_size ( games[ i ].save_size, sz, sizeof ( sz ) );
             printf (
-                "  %-18s %-36s [%s] %s (%zu paths)\n",
+                "  %-18s %-36s [%s] %s (%zu paths)%s\n",
                 games[ i ].entry.id,
                 sv_game_display_name ( &games[ i ].entry ),
                 games[ i ].entry.platform,
                 sz,
-                games[ i ].path_count
+                games[ i ].path_count,
+                sv_game_has_mixed_progress ( &games[ i ] ) ? " [MIXED · manual restore only]" : ""
             );
         }
     }
@@ -201,7 +203,13 @@ static int cmd_backup ( int argc, char** argv )
         );
         if ( st == SV_OK )
         {
-            printf ( "%s: %s (%s)\n", games[ i ].entry.id, ver, created ? "created" : "unchanged" );
+            printf (
+                "%s: %s (%s)%s\n",
+                games[ i ].entry.id,
+                ver,
+                created ? "created" : "unchanged",
+                sv_game_has_mixed_progress ( &games[ i ] ) ? " [MIXED · manual restore only]" : ""
+            );
         }
         else
         {
@@ -249,10 +257,11 @@ static int cmd_list ( int argc, char** argv )
             char                   vsz[ 32 ];
             sv_format_size ( v->size_bytes, vsz, sizeof ( vsz ) );
             printf (
-                "  %s  %-10s %s%s\n",
+                "  %s  %-10s %s%s%s\n",
                 v->version_id,
                 vsz,
                 v->is_permanent ? "[PINNED] " : "",
+                v->mixed_progress ? "[MIXED · manual restore only] " : "",
                 v->note[ 0 ] ? v->note : ""
             );
         }
@@ -304,9 +313,11 @@ static int cmd_restore ( int argc, char** argv )
     }
     else
     {
-        bool     conflict   = false;
-        char     err[ 256 ] = "";
-        SvStatus st         = sv_restore_game ( &cfg, &li, found, force, &conflict, err, sizeof ( err ) );
+        bool conflict   = false;
+        char err[ 256 ] = "";
+        if ( found->mixed_progress )
+            fprintf ( stderr, "MIXED: restoring the entire save may also replace preferences.\n" );
+        SvStatus st = sv_restore_game ( &cfg, &li, found, force, &conflict, err, sizeof ( err ) );
         if ( st == SV_OK )
         {
             printf ( "Restored %s %s\n", gid, vid );
