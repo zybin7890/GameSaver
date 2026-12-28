@@ -2,6 +2,14 @@
 
 本文件记录 Game Saver 各正式版本的主要改动。下载安装包请前往 [GitHub Releases](https://github.com/zybin7890/GameSaver/releases)。
 
+## v1.3.2 (2026-12-28)
+
+### 静默启动修复
+
+- 修复 Windows 主程序以 `SW_HIDE` 或 `--hidden`、`--tray`、`--background`、`-silent`、`/hidden`、`/tray` 参数启动时仍显示窗口并抢占前台焦点的问题。
+- 静默或最小化重复启动时，不再向已有实例发送激活消息或调用 `AllowSetForegroundWindow`。
+- 窗口框架初始化补充 `SWP_NOACTIVATE`；支持 `--minimized` / `SW_SHOWMINNOACTIVE` 无激活最小化启动。
+
 ## v1.3.1 (2026-12-28)
 
 ### 存档识别和还原

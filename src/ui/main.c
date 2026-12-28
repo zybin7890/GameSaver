@@ -421,12 +421,84 @@ static LRESULT CALLBACK main_wnd_proc ( HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return DefWindowProcW ( hwnd, msg, wParam, lParam );
 }
 
+static bool is_flag_match ( const wchar_t* arg, const wchar_t* const* flags, size_t count )
+{
+    for ( size_t i = 0; i < count; ++i )
+    {
+        if ( _wcsicmp ( arg, flags[ i ] ) == 0 )
+            return true;
+    }
+    return false;
+}
+
+static void detect_startup_mode ( int nShow, bool* out_hidden, bool* out_minimized )
+{
+    static const wchar_t* const kHiddenFlags[] = {
+        L"--hidden",
+        L"--tray",
+        L"--background",
+        L"-silent",
+        L"/hidden",
+        L"/tray",
+    };
+    static const wchar_t* const kMinimizedFlags[] = {
+        L"--minimized",
+        L"-minimized",
+        L"/minimized",
+    };
+    bool hidden    = false;
+    bool minimized = false;
+
+    STARTUPINFOW si = { .cb = sizeof ( si ) };
+    GetStartupInfoW ( &si );
+    if ( si.dwFlags & STARTF_USESHOWWINDOW )
+    {
+        if ( si.wShowWindow == SW_HIDE )
+            hidden = true;
+        else if (
+            si.wShowWindow == SW_SHOWMINNOACTIVE || si.wShowWindow == SW_SHOWMINIMIZED || si.wShowWindow == SW_MINIMIZE
+        )
+            minimized = true;
+    }
+    else if ( nShow == SW_SHOWMINNOACTIVE || nShow == SW_SHOWMINIMIZED || nShow == SW_MINIMIZE )
+    {
+        minimized = true;
+    }
+
+    int     argc = 0;
+    LPWSTR* argv = CommandLineToArgvW ( GetCommandLineW (), &argc );
+    if ( argv )
+    {
+        for ( int i = 1; i < argc; ++i )
+        {
+            if ( is_flag_match ( argv[ i ], kHiddenFlags, sizeof ( kHiddenFlags ) / sizeof ( kHiddenFlags[ 0 ] ) ) )
+                hidden = true;
+            else if (
+                is_flag_match (
+                    argv[ i ],
+                    kMinimizedFlags,
+                    sizeof ( kMinimizedFlags ) / sizeof ( kMinimizedFlags[ 0 ] )
+                )
+            )
+                minimized = true;
+        }
+        LocalFree ( argv );
+    }
+
+    *out_hidden    = hidden;
+    *out_minimized = !hidden && minimized;
+}
+
 int WINAPI wWinMain ( HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow )
 {
     (void) hPrev;
     (void) lpCmd;
     SetProcessDpiAwarenessContext ( DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 );
     CoInitializeEx ( nullptr, COINIT_APARTMENTTHREADED );
+
+    bool start_hidden    = false;
+    bool start_minimized = false;
+    detect_startup_mode ( nShow, &start_hidden, &start_minimized );
 
     g_hinst               = hInst;
     g_msg_activate        = RegisterWindowMessageW ( L"GameSaver.ActivateMainWindow" );
@@ -441,21 +513,24 @@ int WINAPI wWinMain ( HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow 
     DWORD  merr   = GetLastError ();
     if ( merr == ERROR_ALREADY_EXISTS || ( !hMutex && merr == ERROR_ACCESS_DENIED ) )
     {
-        HWND prev = FindWindowW ( L"GameSaverMainWindowClass", nullptr );
-        if ( prev )
+        if ( !start_hidden && !start_minimized )
         {
-            DWORD prev_pid = 0;
-            GetWindowThreadProcessId ( prev, &prev_pid );
-            AllowSetForegroundWindow ( prev_pid ? prev_pid : ASFW_ANY );
-            if ( g_msg_activate != 0 )
+            HWND prev = FindWindowW ( L"GameSaverMainWindowClass", nullptr );
+            if ( prev )
             {
-                PostMessageW ( prev, g_msg_activate, 0, 0 );
-            }
-            else
-            {
-                if ( IsIconic ( prev ) )
-                    ShowWindow ( prev, SW_RESTORE );
-                SetForegroundWindow ( prev );
+                DWORD prev_pid = 0;
+                GetWindowThreadProcessId ( prev, &prev_pid );
+                AllowSetForegroundWindow ( prev_pid ? prev_pid : ASFW_ANY );
+                if ( g_msg_activate != 0 )
+                {
+                    PostMessageW ( prev, g_msg_activate, 0, 0 );
+                }
+                else
+                {
+                    if ( IsIconic ( prev ) )
+                        ShowWindow ( prev, SW_RESTORE );
+                    SetForegroundWindow ( prev );
+                }
             }
         }
         if ( hMutex )
@@ -521,11 +596,34 @@ int WINAPI wWinMain ( HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow 
         return 1;
     }
 
-    SetWindowPos ( hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED );
-    // Pre-paint the first frame before ShowWindow so DWM open animation shows real content with zero blank flash
-    ui_app_on_paint ();
-    ShowWindow ( hwnd, nShow ? nShow : SW_SHOWNORMAL );
-    UpdateWindow ( hwnd );
+    SetWindowPos (
+        hwnd,
+        nullptr,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+    );
+    if ( start_hidden )
+    {
+        ui_app_on_minimized ();
+        sync_ui_fallback_tray ( hwnd );
+    }
+    else if ( start_minimized )
+    {
+        ui_app_on_paint ();
+        ShowWindow ( hwnd, SW_SHOWMINNOACTIVE );
+        ui_app_on_minimized ();
+        sync_ui_fallback_tray ( hwnd );
+    }
+    else
+    {
+        // Pre-paint the first frame before ShowWindow so DWM open animation shows real content with zero blank flash
+        ui_app_on_paint ();
+        ShowWindow ( hwnd, nShow ? nShow : SW_SHOWNORMAL );
+        UpdateWindow ( hwnd );
+    }
 
     MSG msg;
     while ( GetMessageW ( &msg, nullptr, 0, 0 ) > 0 )

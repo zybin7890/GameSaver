@@ -6,15 +6,15 @@ Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进�
 
 [项目主页](https://gamesaver.zybin.live/) · [隐私政策](https://gamesaver.zybin.live/privacy.html) · [更新日志](CHANGELOG.md)
 
-## 下载 v1.3.1
+## 下载 v1.3.2
 
 | 你的电脑 | 下载 | 怎么用 |
 | --- | --- | --- |
-| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/GameSaver-v1.3.1-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
-| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/GameSaver-v1.3.1-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
-| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/gamesaver_1.3.1-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.1-1_amd64.deb` |
+| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.3.2/GameSaver-v1.3.2-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
+| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.3.2/GameSaver-v1.3.2-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
+| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/gamesaver_1.3.1-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.1-1_amd64.deb（Linux 无此 Windows 静默启动问题，沿用 v1.3.1）` |
 
-Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/SHA256SUMS.txt) 随版本发布。
+Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.3.2/SHA256SUMS.txt) 随版本发布。
 
 从旧版升级前，先等备份或同步完成，在「设置」里退出后台服务，再退出主程序。安装版沿用原目录。便携版请完整解压到原目录，运行一次新版，确认「设置」里的后台服务已启动后再移走旧的 `gamesaver_agent.exe`。新版后台程序叫 `gs.exe`，开机启动项叫 `GameSaver`。
 
@@ -97,7 +97,7 @@ cmake --build build
 
 ## 游戏库和版本号
 
-v1.3.1 内置 21,146 条游戏记录，其中 8,811 条有简体中文名称。游戏库合并了项目已有规则、[Ludusavi 清单](https://github.com/mtkennerly/ludusavi-manifest)和 [Game Save Manager](https://github.com/dyang886/Game-Save-Manager) 的存档路径。合并时优先核对 Steam AppID，保留编号不同的同名游戏。实际能找到哪些存档，取决于平台和本机文件。
+v1.3.2 内置 21,146 条游戏记录，其中 8,811 条有简体中文名称。游戏库合并了项目已有规则、[Ludusavi 清单](https://github.com/mtkennerly/ludusavi-manifest)和 [Game Save Manager](https://github.com/dyang886/Game-Save-Manager) 的存档路径。合并时优先核对 Steam AppID，保留编号不同的同名游戏。实际能找到哪些存档，取决于平台和本机文件。
 
 首次离线扫描、游戏库更新和批量同步都会跳过已知的纯网游及非游戏应用。旧版留下的备份仍可在「版本与还原」中查看。支持单人进度的游戏会继续备份。
 
