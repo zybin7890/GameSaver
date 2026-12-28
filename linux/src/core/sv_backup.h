@@ -39,6 +39,15 @@ SvStatus sv_backup_game_ex2 (
     size_t                err_cap
 );
 
+void sv_backup_games (
+    const SvConfig*       cfg,
+    const SvDetectedGame* games,
+    size_t                count,
+    SvProgressFn          progress,
+    void*                 ctx,
+    int*                  out_ok,
+    int*                  out_created
+);
 bool sv_dir_write_stable ( const char* path );
 
 bool sv_list_backups ( const SvConfig* cfg, SvBackupGameGroup** out_groups, size_t* out_count );
@@ -115,3 +124,23 @@ int  sv_compare_version_ids_asc ( const char* a, const char* b );
 void sv_prune_all_backups ( const SvConfig* cfg );
 
 bool sv_compute_source_fingerprint ( const SvDetectedGame* game, char* out_hex, size_t cap );
+
+bool sv_game_is_running ( const SvDetectedGame* game );
+bool sv_restore_matches_game (
+    const SvConfig*        cfg,
+    const SvLauncherInfo*  launcher,
+    const SvBackupVersion* ver,
+    const SvDetectedGame*  game
+);
+
+bool sv_unpack_version_zip_ex (
+    const char* zip_path,
+    const char* backup_dir,
+    const char* game_id,
+    const char* version_id,
+    bool        replace
+);
+bool sv_zip_progress ( const char* zip_path, const char* game_id, uint64_t* time, char fingerprint[ 65 ] );
+
+bool sv_preserve_cloud_zip ( const char* game_id, const char* zip );
+bool sv_verify_gameplay ( const SvBackupVersion* ver );

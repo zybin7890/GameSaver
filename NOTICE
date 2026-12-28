@@ -7,3 +7,13 @@ See the LICENSE file for the full license text.
 Author Statement / 作者声明:
 1. Windows 版以纯粹的 C23 (-std=c23) 与 Windows 原生 API (WinUI 3 Mica + Direct2D/DirectWrite/DirectComposition) 编写。
 2. 严禁使用 Rust 语言改写、重写或移植本项目（禁止 Rust 改写 / Strictly NO rewriting or porting this project in Rust）。
+
+Game database sources / 游戏资料来源
+- Ludusavi Manifest (mtkennerly and contributors)
+  https://github.com/mtkennerly/ludusavi-manifest
+- Game Save Manager (dyang886 and contributors)
+  https://github.com/dyang886/Game-Save-Manager
+- Game identifiers and localized titles are also matched with Steam, Wikidata and Chinese Wikipedia.
+  https://store.steampowered.com/ | https://www.wikidata.org/ | https://zh.wikipedia.org/
+
+Third-party materials retain their respective terms.

@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+#include "cJSON.h"
+#include "sv_gamedb.h"
 #include "sv_types.h"
 
 #include <ctype.h>
@@ -8,6 +11,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -28,6 +32,58 @@ void sv_secure_zero ( void* ptr, size_t len )
     volatile uint8_t* p = (volatile uint8_t*) ptr;
     while ( len-- )
         *p++ = 0;
+}
+
+// cJSON's parse error state is global, even for successful parses.
+cJSON* sv_json_parse ( const char* text, size_t length )
+{
+    if ( !text )
+        return nullptr;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock ( &lock );
+    cJSON* result = length ? cJSON_ParseWithLength ( text, length ) : cJSON_Parse ( text );
+    pthread_mutex_unlock ( &lock );
+    return result;
+}
+
+typedef struct WorkBatch
+{
+    size_t        count;
+    atomic_size_t next;
+    void ( *work ) ( void*, size_t );
+    void* context;
+} WorkBatch;
+
+static void* run_batch ( void* data )
+{
+    WorkBatch* batch = data;
+    for ( ;; )
+    {
+        size_t i = atomic_fetch_add ( &batch->next, 1 );
+        if ( i >= batch->count )
+            break;
+        batch->work ( batch->context, i );
+    }
+    return nullptr;
+}
+
+void sv_parallel_for ( size_t count, int limit, void ( *work ) ( void*, size_t ), void* context )
+{
+    if ( !count )
+        return;
+    WorkBatch batch = { .count = count, .work = work, .context = context };
+    atomic_init ( &batch.next, 0 );
+    pthread_t workers[ 31 ];
+    size_t    n = 0;
+    while ( n + 1 < count && (int) n + 1 < limit && n < sizeof ( workers ) / sizeof ( workers[ 0 ] ) )
+    {
+        if ( pthread_create ( &workers[ n ], nullptr, run_batch, &batch ) )
+            break;
+        ++n;
+    }
+    run_batch ( &batch );
+    for ( size_t i = 0; i < n; ++i )
+        pthread_join ( workers[ i ], nullptr );
 }
 
 void sv_strlist_init ( SvStrList* list )
@@ -738,13 +794,14 @@ uint64_t sv_file_mtime_ms ( const char* path )
 static void walk_stats_rec (
     const char* path,
     bool        ignore_backup_info,
+    bool        gameplay_only,
     uint64_t*   out_size,
     uint64_t*   out_mtime_ms,
     uint64_t*   out_files,
     int         depth
 )
 {
-    if ( depth > 32 )
+    if ( depth > 32 || ( gameplay_only && sv_is_non_save_child ( sv_path_basename ( path ) ) ) )
         return;
     struct stat st;
     if ( lstat ( path, &st ) != 0 )
@@ -776,7 +833,7 @@ static void walk_stats_rec (
             continue;
         char child[ SV_MAX_PATH ];
         sv_path_join ( child, sizeof ( child ), path, ent->d_name );
-        walk_stats_rec ( child, ignore_backup_info, out_size, out_mtime_ms, out_files, depth + 1 );
+        walk_stats_rec ( child, ignore_backup_info, gameplay_only, out_size, out_mtime_ms, out_files, depth + 1 );
     }
     closedir ( d );
 }
@@ -797,7 +854,19 @@ void sv_walk_stats (
         *out_files = 0;
     if ( !path || !path[ 0 ] )
         return;
-    walk_stats_rec ( path, ignore_backup_info, out_size, out_mtime_ms, out_files, 0 );
+    walk_stats_rec ( path, ignore_backup_info, false, out_size, out_mtime_ms, out_files, 0 );
+}
+
+void sv_walk_gameplay_stats ( const char* path, uint64_t* size, uint64_t* mtime, uint64_t* files )
+{
+    if ( size )
+        *size = 0;
+    if ( mtime )
+        *mtime = 0;
+    if ( files )
+        *files = 0;
+    if ( path && *path )
+        walk_stats_rec ( path, true, true, size, mtime, files, 0 );
 }
 
 bool sv_read_entire_file ( const char* path, char** out_buf, size_t* out_len )
@@ -1774,7 +1843,7 @@ int sv_exec_capture ( const char* const argv[], char* out_buf, size_t out_cap, i
         return -1;
 
     int pipefd[ 2 ];
-    if ( pipe ( pipefd ) != 0 )
+    if ( pipe2 ( pipefd, O_CLOEXEC ) != 0 )
         return -1;
 
     pid_t pid = fork ();

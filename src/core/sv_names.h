@@ -29,10 +29,11 @@ bool sv_names_classify_steam_excluded (
     size_t     feat_cat_cnt
 );
 
-// Returns true if the given Steam AppID is cached as an excluded online-only or non-game app.
+// Returns true if the given Steam AppID is on the built-in or cached exclusion list.
 bool sv_names_is_excluded ( const char* steam_id );
+bool sv_names_is_excluded_game_id ( const char* game_id );
 
-// Removes non-custom games whose Steam AppID is marked excluded in cache. Returns new count.
+// Removes non-custom games whose Steam AppID is excluded. Returns new count.
 size_t sv_names_prune_excluded ( SvDetectedGame* games, size_t count );
 
 // Fills entry.zh_cn / placeholder titles from persistent cache and cleans names (no network).

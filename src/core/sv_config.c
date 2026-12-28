@@ -199,7 +199,9 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
     }
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "sync_mode" ) ) && cJSON_IsNumber ( it ) )
     {
-        cfg->sync_mode = ( it->valueint == SV_SYNC_INCREMENTAL ) ? SV_SYNC_INCREMENTAL : SV_SYNC_BIDIRECTIONAL;
+        int mode = it->valueint;
+        if ( mode >= SV_SYNC_INCREMENTAL && mode <= SV_SYNC_DOWNLOAD_ONLY )
+            cfg->sync_mode = (SvSyncMode) mode;
     }
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "view_mode" ) ) && cJSON_IsNumber ( it ) )
     {
@@ -293,7 +295,7 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "scheduled_action" ) ) && cJSON_IsNumber ( it ) )
     {
         int v = it->valueint;
-        if ( v >= SV_SCHED_BACKUP_AND_UPLOAD && v <= SV_SCHED_CLOUD_SYNC_BIDIR )
+        if ( v >= SV_SCHED_BACKUP_AND_UPLOAD && v <= SV_SCHED_CLOUD_DOWNLOAD_ONLY )
         {
             cfg->scheduled_action = (SvScheduleAction) v;
         }
@@ -663,6 +665,27 @@ bool sv_config_load_strict ( SvConfig* cfg, const char* path_override )
     return ok && cfg->backup_dir[ 0 ] && cfg->max_backups > 0;
 }
 
+static void migrate_agent_autostart ( void )
+{
+    // A test profile or another portable install must never steal the user's startup entry.
+    if ( GetEnvironmentVariableW ( L"GAMESAVER_APPDATA_DIR", nullptr, 0 )
+         || GetEnvironmentVariableW ( L"SAVEVAULT_APPDATA_DIR", nullptr, 0 ) )
+        return;
+    char dir[ SV_MAX_PATH ], old_exe[ SV_MAX_PATH ], new_exe[ SV_MAX_PATH ], quoted[ SV_MAX_PATH + 4 ];
+    sv_get_exe_dir ( dir, sizeof ( dir ) );
+    sv_path_join ( old_exe, sizeof ( old_exe ), dir, "gamesaver_agent.exe" );
+    sv_path_join ( new_exe, sizeof ( new_exe ), dir, "gs.exe" );
+    if ( !sv_file_exists ( new_exe ) )
+        return;
+    snprintf ( quoted, sizeof ( quoted ), "\"%s\"", old_exe );
+    const char* key                        = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    char        current[ SV_MAX_PATH + 4 ] = "";
+    if ( !sv_reg_read_str ( key, "GameSaver", current, sizeof ( current ) ) || !current[ 0 ] )
+        sv_reg_read_str ( key, "GameSaverAgent", current, sizeof ( current ) );
+    if ( sv_strcasecmp ( current, quoted ) == 0 || sv_strcasecmp ( current, old_exe ) == 0 )
+        sv_set_agent_autostart ( true, new_exe );
+}
+
 bool sv_config_load ( SvConfig* cfg, const char* path_override )
 {
     if ( !cfg )
@@ -702,6 +725,8 @@ bool sv_config_load ( SvConfig* cfg, const char* path_override )
     }
     bool ok = config_from_cjson ( cfg, root );
     cJSON_Delete ( root );
+    if ( ok && cfg->monitor_autostart && ( !path_override || !path_override[ 0 ] ) )
+        migrate_agent_autostart ();
     return ok;
 }
 
@@ -994,11 +1019,25 @@ bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path )
     {
         return false;
     }
-    RegDeleteValueW ( hk, L"SaveVaultAgent" );
     LONG rc = ERROR_SUCCESS;
-    if ( enable && agent_exe_path && agent_exe_path[ 0 ] )
+    if ( enable )
     {
-        wchar_t* wp = sv_utf8_to_wide ( agent_exe_path );
+        char resolved_exe[ SV_MAX_PATH ] = "";
+        if ( agent_exe_path && agent_exe_path[ 0 ]
+             && sv_strcasecmp ( sv_path_basename ( agent_exe_path ), "gamesaver_agent.exe" ) != 0 )
+        {
+            sv_strlcpy ( resolved_exe, agent_exe_path, sizeof ( resolved_exe ) );
+        }
+        else
+        {
+            char exe_dir[ SV_MAX_PATH ];
+            if ( agent_exe_path && agent_exe_path[ 0 ] )
+                sv_path_dirname ( exe_dir, sizeof ( exe_dir ), agent_exe_path );
+            else
+                sv_get_exe_dir ( exe_dir, sizeof ( exe_dir ) );
+            sv_path_join ( resolved_exe, sizeof ( resolved_exe ), exe_dir, "gs.exe" );
+        }
+        wchar_t* wp = sv_utf8_to_wide ( resolved_exe );
         if ( !wp )
         {
             RegCloseKey ( hk );
@@ -1009,7 +1048,7 @@ bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path )
         free ( wp );
         rc = RegSetValueExW (
             hk,
-            L"GameSaverAgent",
+            L"GameSaver",
             0,
             REG_SZ,
             (const BYTE*) quoted,
@@ -1018,9 +1057,14 @@ bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path )
     }
     else
     {
-        rc = RegDeleteValueW ( hk, L"GameSaverAgent" );
+        rc = RegDeleteValueW ( hk, L"GameSaver" );
         if ( rc == ERROR_FILE_NOT_FOUND )
             rc = ERROR_SUCCESS;
+    }
+    if ( rc == ERROR_SUCCESS )
+    {
+        RegDeleteValueW ( hk, L"SaveVaultAgent" );
+        RegDeleteValueW ( hk, L"GameSaverAgent" );
     }
     RegCloseKey ( hk );
     return rc == ERROR_SUCCESS;
@@ -1029,6 +1073,16 @@ bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path )
 bool sv_is_agent_autostart_enabled ( void )
 {
     char val[ SV_MAX_PATH ];
+    if ( sv_reg_read_str (
+             "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+             "GameSaver",
+             val,
+             sizeof ( val )
+         )
+         && val[ 0 ] != '\0' )
+    {
+        return true;
+    }
     return sv_reg_read_str (
                "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                "GameSaverAgent",
@@ -1036,4 +1090,58 @@ bool sv_is_agent_autostart_enabled ( void )
                sizeof ( val )
            )
         && val[ 0 ] != '\0';
+}
+
+bool sv_config_set_install_override ( SvConfig* cfg, const char* game_id, const char* install_dir )
+{
+    if ( !cfg || !game_id || !game_id[ 0 ] )
+        return false;
+    if ( !install_dir || !install_dir[ 0 ] )
+        return sv_config_clear_install_override ( cfg, game_id );
+
+    char norm_dir[ SV_MAX_PATH ];
+    sv_strlcpy ( norm_dir, install_dir, sizeof ( norm_dir ) );
+    sv_path_normalize_win ( norm_dir );
+
+    for ( size_t i = 0; i < cfg->install_override_ids.count && i < cfg->install_override_paths.count; ++i )
+    {
+        if ( sv_strcasecmp ( cfg->install_override_ids.items[ i ], game_id ) == 0 )
+        {
+            char* copy = _strdup ( norm_dir );
+            if ( !copy )
+                return false;
+            free ( cfg->install_override_paths.items[ i ] );
+            cfg->install_override_paths.items[ i ] = copy;
+            return true;
+        }
+    }
+    return sv_strlist_push ( &cfg->install_override_ids, game_id )
+        && sv_strlist_push ( &cfg->install_override_paths, norm_dir );
+}
+
+bool sv_config_clear_install_override ( SvConfig* cfg, const char* game_id )
+{
+    if ( !cfg || !game_id || !game_id[ 0 ] )
+        return false;
+    bool removed = false;
+    for ( size_t i = 0; i < cfg->install_override_ids.count && i < cfg->install_override_paths.count; )
+    {
+        if ( sv_strcasecmp ( cfg->install_override_ids.items[ i ], game_id ) == 0 )
+        {
+            free ( cfg->install_override_ids.items[ i ] );
+            free ( cfg->install_override_paths.items[ i ] );
+            for ( size_t j = i + 1; j < cfg->install_override_ids.count; ++j )
+                cfg->install_override_ids.items[ j - 1 ] = cfg->install_override_ids.items[ j ];
+            for ( size_t j = i + 1; j < cfg->install_override_paths.count; ++j )
+                cfg->install_override_paths.items[ j - 1 ] = cfg->install_override_paths.items[ j ];
+            cfg->install_override_ids.count--;
+            cfg->install_override_paths.count--;
+            removed = true;
+        }
+        else
+        {
+            ++i;
+        }
+    }
+    return removed;
 }

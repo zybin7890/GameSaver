@@ -28,5 +28,6 @@ void sv_release_flock ( int fd );
 
 bool sv_agent_query_status ( SvAgentStatus* out_status );
 bool sv_agent_send_cmd ( const char* cmd, char* out_reply, size_t reply_cap );
+bool sv_agent_executable ( char* out, size_t cap );
 bool sv_agent_launch_if_needed ( void );
 bool sv_ui_send_raise ( void );

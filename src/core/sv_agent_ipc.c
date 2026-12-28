@@ -130,9 +130,13 @@ bool sv_agent_launch_if_needed ( void )
     }
     char exe_dir[ SV_MAX_PATH ], agent_exe[ SV_MAX_PATH ];
     sv_get_exe_dir ( exe_dir, sizeof ( exe_dir ) );
-    sv_path_join ( agent_exe, sizeof ( agent_exe ), exe_dir, "gamesaver_agent.exe" );
+    sv_path_join ( agent_exe, sizeof ( agent_exe ), exe_dir, "gs.exe" );
     if ( !sv_file_exists ( agent_exe ) )
-        return false;
+    {
+        sv_path_join ( agent_exe, sizeof ( agent_exe ), exe_dir, "gamesaver_agent.exe" );
+        if ( !sv_file_exists ( agent_exe ) )
+            return false;
+    }
 
     wchar_t* wa = sv_utf8_to_wide ( agent_exe );
     if ( !wa )

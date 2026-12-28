@@ -291,12 +291,12 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "Sin nube activa",
             "Облако не включено" },
     [STR_CLOUD_HERO_SUB] =
-        { "仅在游戏退出且存档内容变化时自动备份并同步 · 支持网页授权直连与桌面客户端",
-            "Auto-backs up & syncs changed saves on game exit · Supports Web OAuth & desktop app",
-            "ゲーム終了時に変化したセーブを自動保存・同期 · Web認証・デスクトップ版対応",
-            "게임 종료 시 변경된 세이브 자동 백업·동기화 · 웹 인증 및 데스크톱 앱 지원",
-            "Respalda y sincroniza al salir si hay cambios · Auth web y app de escritorio",
-            "Автокопия и синхронизация изменений при выходе · Веб-вход и приложение ПК" },
+        { "将本地备份上传到已启用的云盘，跳过已有版本。",
+            "Uploads missing versions from your backup library to the selected cloud drives.",
+            "ローカルのバックアップから未送信のバージョンをアップロードします。",
+            "선택한 클라우드에 없는 로컬 백업을 업로드합니다.",
+            "Sube las copias locales que falten en la nube.",
+            "Загружает недостающие локальные копии в облако." },
     [STR_CLOUD_AUTO_UPLOAD] = { "自动上传", "Auto upload", "自動送信", "자동 업로드", "Subida auto", "Автоотправка" },
     [STR_CLOUD_PROVIDERS_HEADING] =
         { "存储位置", "Storage Providers", "保存先", "저장 위치", "Proveedores", "Хранилища" },
@@ -506,12 +506,12 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
     // Tab 5: Settings
     [STR_SET_TITLE] = { "设置", "Settings", "設定", "설정", "Ajustes", "Настройки" },
     [STR_SET_AGENT_CARD] =
-        { "后台守护服务 (gamesaver_agent.exe)",
-            "Background Service (gamesaver_agent.exe)",
-            "バックグラウンドサービス",
-            "백그라운드 서비스",
-            "Servicio en segundo plano",
-            "Фоновая служба" },
+        { "后台守护服务 (GameSaver / gs)",
+            "Background Service (GameSaver / gs)",
+            "バックグラウンドサービス (GameSaver / gs)",
+            "백그라운드 서비스 (GameSaver / gs)",
+            "Servicio en segundo plano (GameSaver / gs)",
+            "Фоновая служба (GameSaver / gs)" },
     [STR_SET_AGENT_STOP] =
         { "退出后台服务", "Stop service", "サービス停止", "서비스 중지", "Detener servicio", "Остановить" },
     [STR_SET_AGENT_START] =
@@ -620,7 +620,6 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "Проверка целостности" },
     [STR_SET_ABOUT_CARD] = { "关于", "About", "バージョン情報", "정보", "Acerca de", "О программе" },
 
-    [STR_LIB_DETAIL_OPS] = { "详细操作", "Details", "詳細操作", "상세 작업", "Detalles", "Подробнее" },
     [STR_SORT_NAME_ASC] =
         { "名称 A → Z", "Name (A → Z)", "名前 (A → Z)", "이름 (A → Z)", "Nombre (A → Z)", "Имя (А → Я)" },
     [STR_SORT_NAME_DESC] =
@@ -729,12 +728,12 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
     [STR_AUTO_BK_MODE_SCHED] =
         { "按时备份", "Scheduled", "定時バックアップ", "예약 백업", "Programada", "По расписанию" },
     [STR_AUTO_BK_PILL_IMM] =
-        { "游戏结束即备份上传",
-            "Back up & upload on exit",
-            "終了時に即バックアップ・送信",
-            "종료 즉시 백업 및 업로드",
-            "Copia y subida al salir",
-            "Копия и отправка при выходе" },
+        { "退出后备份并同步",
+            "Back up & sync on exit",
+            "終了時に保存・同期",
+            "종료 시 백업 및 동기화",
+            "Copia y sincronización al salir",
+            "Копия и синхронизация при выходе" },
     [STR_AUTO_BK_PILL_IMM_LOCAL] =
         { "游戏结束即本地备份",
             "Back up locally on exit",
@@ -743,12 +742,12 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "Copia local al salir",
             "Локальная копия при выходе" },
     [STR_AUTO_BK_SUB_IMM] =
-        { "游戏结束且存档变化时，立即本地备份并自动上传到已启用的云盘",
-            "Backs up locally and uploads to enabled clouds right after a game exits",
-            "ゲーム終了時にセーブ変化を検知すると即座に保存・クラウド送信します",
-            "게임 종료 후 세이브 변경 시 즉시 로컬 백업 및 클라우드에 업로드합니다",
-            "Guarda copia local y sube a la nube al instante tras cerrar un juego",
-            "Мгновенная локальная копия и выгрузка в облако сразу после выхода из игры" },
+        { "退出游戏后，只有进度发生变化才会创建新的本地备份。",
+            "Creates a local backup on game exit only if the save has changed.",
+            "ゲーム終了時にセーブが変更された場合だけ新しいバックアップを作成します。",
+            "게임 종료 시 저장이 변경된 경우에만 로컬 백업을 만듭니다.",
+            "Al salir, solo crea una copia local si la partida ha cambiado.",
+            "При выходе создаётся локальная копия только для изменённых сохранений." },
     [STR_AUTO_BK_SUB_SCHED] =
         { "游戏退出时不立即触发 · 按设定时间或间隔统一执行",
             "Skips game-exit trigger · Runs on your configured schedule",
@@ -780,14 +779,201 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "브라우저에서 Google 로그인 후 드라이브 접근을 허용합니다",
             "Inicia sesión en el navegador para autorizar Google Drive",
             "Войдите в браузере и разрешите доступ к Google Диску" },
-    [STR_HIST_VER_CHANGED] = {
-        "所选备份版本已变更，请重新选择",
-        "Selected backup version changed, please reselect",
-        "選択したバックアップバージョンが変更されました。再選択してください",
-        "선택한 백업 버전이 변경되었습니다. 다시 선택해 주세요",
-        "La versión de copia seleccionada cambió, vuelve a seleccionarla",
-        "Выбранная версия копии изменилась, выберите заново"
-    },
+    [STR_HIST_VER_CHANGED] =
+        { "所选备份版本已变更，请重新选择",
+            "Selected backup version changed, please reselect",
+            "選択したバックアップバージョンが変更されました。再選択してください",
+            "선택한 백업 버전이 변경되었습니다. 다시 선택해 주세요",
+            "La versión de copia seleccionada cambió, vuelve a seleccionarla",
+            "Выбранная версия копии изменилась, выберите заново" },
+
+    [STR_LIB_DETAIL_SETTINGS] = { "详细设置", "Details", "詳細設定", "상세 설정", "Detalles", "Настройки" },
+    [STR_CLOUD_MODE_DOWNLOAD] =
+        { "仅下载", "Download Only", "ダウンロードのみ", "다운로드 전용", "Solo descarga", "Только загрузка" },
+    [STR_CLOUD_DOWNLOAD_ALL] =
+        { "立即下载", "Download now", "今すぐダウンロード", "지금 다운로드", "Descargar ahora", "Скачать сейчас" },
+    [STR_CLOUD_BIDIR_NEWEST_HINT] =
+        { "按存档修改时间同步。云端进度较新时，先保留本机快照再还原。",
+            "Uses the newest save. Before restoring a newer cloud save, a local snapshot is kept.",
+            "最新のセーブを優先し、クラウドから復元する前にローカルのコピーを残します。",
+            "최신 저장을 우선하며 클라우드에서 복원하기 전에 로컬 사본을 보관합니다.",
+            "Usa la partida más reciente y guarda una copia local antes de restaurar.",
+            "Выбирает новое сохранение и создаёт копию перед восстановлением из облака." },
+    [STR_CLOUD_DOWNLOAD_HINT] =
+        { "只把缺少的版本下载到备份库，当前游戏进度保持不变。",
+            "Downloads missing backups to your library and leaves current game progress intact.",
+            "未取得のバックアップだけを追加します。現在のセーブは変わりません。",
+            "없는 백업만 추가하며 현재 게임 진행 상황은 유지됩니다.",
+            "Descarga las copias que faltan y conserva tu partida actual.",
+            "Скачивает недостающие копии, сохраняя текущий прогресс." },
+    [STR_SET_SYNC_AFTER_BACKUP] =
+        { "备份后按所选模式同步",
+            "Sync after backup using the selected mode",
+            "バックアップ後に選択モードで同期",
+            "백업 후 선택한 방식으로 동기화",
+            "Sincronizar tras cada copia",
+            "Синхронизация после копирования" },
+    [STR_SCHED_ACT_CLOUD_DL] =
+        { "仅下载云端存档",
+            "Download cloud saves only",
+            "クラウドからダウンロードのみ",
+            "클라우드 세이브 다운로드만",
+            "Solo descargar de la nube",
+            "Только загрузка из облака" },
+    [STR_MODAL_GAME_DETAILS_TITLE] =
+        { "游戏详细设置",
+            "Game Details & Settings",
+            "ゲーム詳細設定",
+            "게임 상세 설정",
+            "Detalles y ajustes del juego",
+            "Параметры игры" },
+    [STR_MODAL_SAVE_PATH] =
+        { "存档位置", "Save Location", "セーブ場所", "세이브 위치", "Ubicación de partida", "Путь сохранений" },
+    [STR_MODAL_INSTALL_PATH] =
+        { "游戏安装目录",
+            "Install Directory",
+            "インストール先",
+            "게임 설치 폴더",
+            "Carpeta de instalación",
+            "Папка установки" },
+    [STR_MODAL_INSTALL_NOT_FOUND] =
+        { "未检测到本机安装目录（可手动指定）",
+            "Local install folder not detected (set manually)",
+            "インストール先が未検出です（手動指定可）",
+            "설치 폴더를 찾지 못했습니다 (수동 지정 가능)",
+            "Carpeta de instalación no detectada (ajustar manualmente)",
+            "Папка установки не найдена (можно указать вручную)" },
+    [STR_MODAL_BACKUP_OVERVIEW] =
+        { "备份概览", "Backup Summary", "バックアップ概要", "백업 요약", "Resumen de copias", "Сводка копий" },
+    [STR_MODAL_AUTO_BACKUP_GAME] =
+        { "退出游戏时后台自动备份",
+            "Auto-backup in background on game exit",
+            "ゲーム終了時に自動バックアップ",
+            "게임 종료 시 백그라운드 자동 백업",
+            "Copia automática al salir del juego",
+            "Автокопия в фоне при выходе из игры" },
+    [STR_MODAL_AUTO_BACKUP_DESC] =
+        { "关闭后 gs 后台服务将跳过此游戏的自动监控备份",
+            "When off, the gs background service skips auto-monitoring this game",
+            "オフにすると gs バックグラウンドサービスはこのゲームの自動監視をスキップします",
+            "끄면 gs 백그라운드 서비스가 이 게임의 자동 모니터링 백업을 건너뜁니다",
+            "Al desactivar, el servicio gs omitirá la copia automática de este juego",
+            "Если выключено, фоновая служба gs пропустит автокопирование этой игры" },
+    [STR_MODAL_CHANGE_DIR] =
+        { "更改目录", "Change Folder", "フォルダ変更", "폴더 변경", "Cambiar carpeta", "Сменить папку" },
+    [STR_MODAL_RESET_DIR] = { "重置默认", "Reset", "リセット", "기본값 복원", "Restablecer", "Сбросить" },
+    [STR_MODAL_SYNC_THIS_GAME] =
+        { "云同步此游戏",
+            "Cloud Sync Game",
+            "このゲームをクラウド同期",
+            "이 게임 클라우드 동기화",
+            "Sincronizar juego",
+            "Синхр. игру" },
+    [STR_MODAL_VIEW_HISTORY] =
+        { "版本与还原", "History & Restore", "履歴と復元", "기록 및 복원", "Historial", "История" },
+    [STR_MODAL_CLOSE]  = { "关闭", "Close", "閉じる", "닫기", "Cerrar", "Закрыть" },
+    [STR_MODAL_CANCEL] = { "取消", "Cancel", "キャンセル", "취소", "Cancelar", "Отмена" },
+    [STR_MODAL_RESTORE_TITLE] =
+        { "存档还原确认",
+            "Confirm Save Restore",
+            "セーブ復元の確認",
+            "세이브 복원 확인",
+            "Confirmar restauración",
+            "Подтверждение восстановления" },
+    [STR_MODAL_RESTORE_CONFLICT_TITLE] =
+        { "存档还原冲突确认",
+            "Restore Conflict Warning",
+            "セーブ復元の競合確認",
+            "세이브 복원 충돌 확인",
+            "Conflicto al restaurar",
+            "Конфликт при восстановлении" },
+    [STR_MODAL_RESTORE_GAME_LBL] = { "目标游戏", "Game", "対象ゲーム", "대상 게임", "Juego", "Игра" },
+    [STR_MODAL_RESTORE_VER_LBL] =
+        { "还原版本", "Backup Version", "復元バージョン", "복원 버전", "Versión de copia", "Версия копии" },
+    [STR_MODAL_RESTORE_NEWER_WARN] =
+        { "检测到本机当前存档修改时间比所选备份更新，继续还原将覆盖最新进度。",
+            "Your current local save is newer than this backup. Restoring will overwrite newer progress.",
+            "現在のローカルセーブはこのバックアップより新しいです。続行すると上書きされます。",
+            "현재 로컬 세이브가 선택한 백업보다 최신입니다. 계속하면 최신 진행도를 덮어씁니다.",
+            "Tu partida local actual es más reciente que esta copia. Restaurar sobrescribirá el progreso.",
+            "Текущее локальное сохранение новее выбранной копии. Восстановление перезапишет прогресс." },
+    [STR_MODAL_RESTORE_BODY] =
+        { "还原前将自动创建一份 PreRestore 本地保护快照；画面与按键等非存档配置保留不变。",
+            "A local PreRestore safety snapshot will be created automatically before replacement; graphics and "
+            "keybindings are preserved.",
+            "復元前に PreRestore 保護スナップショットを自動作成します。画質やキー設定は保持されます。",
+            "복원 전 PreRestore 로컬 보호 스냅샷을 자동 생성하며, 그래픽 및 키 설정은 유지됩니다.",
+            "Se creará automáticamente una copia PreRestore de seguridad antes de reemplazar; los ajustes gráficos se "
+            "conservan.",
+            "Перед заменой автоматически создаётся защитный снимок PreRestore; настройки графики и управления "
+            "сохраняются." },
+    [STR_MODAL_CONFIRM_RESTORE_BTN] =
+        { "确认还原", "Restore Now", "復元する", "복원 확인", "Restaurar", "Восстановить" },
+    [STR_MODAL_DELETE_TITLE] =
+        { "删除备份版本",
+            "Delete Backup Version",
+            "バックアップの削除",
+            "백업 버전 삭제",
+            "Eliminar versión de copia",
+            "Удалить версию копии" },
+    [STR_MODAL_DELETE_BODY] =
+        { "确定将备份版本 %s 移入回收站吗？",
+            "Move backup version %s to the Recycle Bin?",
+            "バックアップ %s をごみ箱に移動しますか？",
+            "백업 버전 %s 항목을 휴지통으로 이동하시겠습니까?",
+            "¿Mover la versión de copia %s a la Papelera de reciclaje?",
+            "Переместить версию копии %s в Корзину?" },
+    [STR_MODAL_DELETE_BTN] =
+        { "移入回收站", "Move to Recycle Bin", "ごみ箱へ移動", "휴지통으로 이동", "Mover a la papelera", "В корзину" },
+    [STR_MODAL_CLEAR_LOGS_TITLE] =
+        { "清空日志", "Clear Activity Logs", "ログの消去", "로그 지우기", "Limpiar registros", "Очистить журнал" },
+    [STR_MODAL_CLEAR_LOGS_BODY] =
+        { "确定清空当前日志文件吗？",
+            "Are you sure you want to clear the current activity log file?",
+            "現在のログファイルを消去しますか？",
+            "현재 로그 파일을 비우시겠습니까?",
+            "¿Seguro que deseas vaciar el archivo de registro actual?",
+            "Вы уверены, что хотите очистить текущий файл журнала?" },
+    [STR_MODAL_DISCONNECT_TITLE] =
+        { "断开云盘连接",
+            "Disconnect Cloud Drive",
+            "クラウド連携の解除",
+            "클라우드 연결 해제",
+            "Desconectar nube",
+            "Отключить облако" },
+    [STR_MODAL_DISCONNECT_BODY] =
+        { "确定断开 %s 授权并清除本地已保存的令牌吗？",
+            "Disconnect %s and clear locally saved credentials?",
+            "%s の連携を解除し、保存されたトークンを消去しますか？",
+            "%s 연결을 해제하고 로컬에 저장된 토큰을 지우시겠습니까?",
+            "¿Desconectar %s y borrar las credenciales guardadas localmente?",
+            "Отключить %s и удалить сохранённые локально токены?" },
+    [STR_SET_ACTIVE_NONE] =
+        { "当前无运行游戏",
+            "No game running",
+            "実行中のゲームなし",
+            "실행 중인 게임 없음",
+            "Ningún juego en ejecución",
+            "Нет запущенных игр" },
+    [STR_SET_ABOUT_DESC] =
+        { "多来源存档规则 · 当前游戏库收录 %zu 款游戏",
+            "Multi-source save rules · %zu games in your database",
+            "複数のソースを統合 · 登録ゲーム %zu 本",
+            "여러 출처의 저장 규칙 · 게임 %zu개",
+            "Reglas de varias fuentes · %zu juegos",
+            "Правила из разных источников · Игр в базе: %zu" },
+    [STR_SET_OPEN_CONFIG_DIR] =
+        { "打开配置目录",
+            "Open Config Folder",
+            "設定フォルダを開く",
+            "설정 폴더 열기",
+            "Abrir carpeta de config.",
+            "Папка настроек" },
+    [STR_MODAL_BADGE_INSTALLED] = { "已安装", "Installed", "インストール済", "설치됨", "Instalado", "Установлена" },
+    [STR_MODAL_BADGE_NOT_INSTALLED] =
+        { "未安装", "Not installed", "未インストール", "미설치", "No instalado", "Не установлена" },
+    [STR_MODAL_EXPORT_ZIP] =
+        { "导出 .zip", "Export .zip", ".zip 書出", ".zip 내보내기", "Exportar .zip", "Экспорт .zip" },
 };
 
 const char* sv_tr ( SvStrId id )

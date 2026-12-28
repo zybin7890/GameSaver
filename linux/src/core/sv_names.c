@@ -405,7 +405,7 @@ static void ensure_loaded ( void )
     cJSON* root = nullptr;
     if ( sv_read_entire_file ( path, &text, nullptr ) )
     {
-        root = cJSON_Parse ( text );
+        root = sv_json_parse ( text, 0 );
         free ( text );
     }
     if ( root )
@@ -532,12 +532,34 @@ bool sv_names_is_excluded ( const char* steam_id )
 {
     if ( !steam_id || !steam_id[ 0 ] )
         return false;
+    // A clean or offline profile must not rediscover excluded games through userdata/remote.
+    static const char* const excluded[] = {
+#include "steam_excluded.inc"
+    };
+    size_t lo = 0, hi = sizeof ( excluded ) / sizeof ( excluded[ 0 ] );
+    while ( lo < hi )
+    {
+        size_t mid = lo + ( hi - lo ) / 2;
+        int    cmp = strcmp ( steam_id, excluded[ mid ] );
+        if ( cmp == 0 )
+            return true;
+        if ( cmp < 0 )
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
     pthread_mutex_lock ( &g_names_lock );
     ensure_loaded ();
     const cJSON* ex  = cJSON_GetObjectItemCaseSensitive ( g_exclude, steam_id );
     bool         res = cJSON_IsTrue ( ex );
     pthread_mutex_unlock ( &g_names_lock );
     return res;
+}
+
+bool sv_names_is_excluded_game_id ( const char* game_id )
+{
+    char appid[ 32 ];
+    return sv_names_is_excluded ( extract_steam_appid_from_id ( game_id, appid, sizeof ( appid ) ) );
 }
 
 size_t sv_names_prune_excluded ( SvDetectedGame* games, size_t count )

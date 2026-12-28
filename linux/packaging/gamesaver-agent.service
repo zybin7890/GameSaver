@@ -1,10 +1,10 @@
 [Unit]
-Description=GameSaver Background Save Backup Daemon
+Description=GameSaver Background Save Backup Daemon (compat alias for gs)
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/gamesaver-agent
+ExecStart=/usr/lib/gamesaver/gs
 Restart=on-failure
 RestartSec=5
 

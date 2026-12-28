@@ -19,3 +19,5 @@ bool sv_monitor_prefs_save ( const char* path_override, const SvStrList* enabled
 
 bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path );
 bool sv_is_agent_autostart_enabled ( void );
+bool sv_config_set_install_override ( SvConfig* cfg, const char* game_id, const char* install_dir );
+bool sv_config_clear_install_override ( SvConfig* cfg, const char* game_id );

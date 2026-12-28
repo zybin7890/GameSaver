@@ -102,6 +102,39 @@ bool     sv_schedule_is_due ( const SvConfig* cfg, uint64_t now_unix_sec );
 uint64_t sv_schedule_next_run_unix ( const SvConfig* cfg, uint64_t now_unix_sec );
 
 struct SvGameDb;
+
+SvStatus sv_cloud_sync_game_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom_games,
+    size_t                 custom_count,
+    SvCloudProvider        provider_filter,
+    SvSyncMode             mode,
+    const char*            game_id,
+    SvProgressFn           prog_fn,
+    void*                  prog_ctx,
+    int*                   out_uploaded,
+    int*                   out_downloaded,
+    char*                  err_buf,
+    size_t                 err_cap
+);
+SvStatus sv_cloud_sync_all_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom_games,
+    size_t                 custom_count,
+    SvCloudProvider        provider_filter,
+    SvSyncMode             mode,
+    SvProgressFn           prog_fn,
+    void*                  prog_ctx,
+    int*                   out_uploaded,
+    int*                   out_downloaded,
+    char*                  err_buf,
+    size_t                 err_cap
+);
+
 SvStatus sv_run_scheduled_task (
     SvConfig*              cfg,
     const struct SvGameDb* db,

@@ -1,6 +1,9 @@
 #include "sv_gamedb.h"
 
+#include "cJSON.h"
+#include "miniz.h"
 #include "sv_config.h"
+#include "sv_http.h"
 #include "sv_launcher.h"
 #include "sv_names.h"
 
@@ -494,6 +497,18 @@ static const BuiltinGameDef BUILTIN_GAMES[] = {
         nullptr,
         "StreetFighter6.exe",
         nullptr },
+    // ACE also stores controls, telemetry and replays alongside these save locations.
+    { "steam_3058630",
+        "Assetto Corsa EVO",
+        "神力科莎EVO",
+        "Assetto Corsa EVO",
+        "3058630",
+        "Steam",
+        "{{p|userprofile}}\\Saved Games\\ACE\\ProfileData\\{{p|uid}}\\OpenData",
+        "{{p|userprofile}}\\Saved Games\\ACE\\GameModes\\*save",
+        nullptr,
+        "AssettoCorsaEVO.exe",
+        nullptr },
     { "steam_990080",
         "Hogwarts Legacy",
         "霍格沃茨之遗",
@@ -562,6 +577,28 @@ bool sv_is_non_save_filename ( const char* filename )
         "config.ini",
         "settings.ini",
         "options.ini",
+        "ServerManager_V2.sav",
+        "voice_ban.dt",
+        "voice_volume.dt",
+        "user_convars.vcfg",
+        "user_keys.vcfg",
+        "cs2_user_convars.vcfg",
+        "cs2_user_keys.vcfg",
+        "socache.dt",
+        "config.py",
+        "local_config.txt",
+        "local_config.ini",
+        "local_config.cfg",
+        "local.cfg",
+        "GraphicsConfig.xml",
+        "SetupTool.ini",
+        "info.displayconfig",
+        "twitchconfig.txt",
+        "settings.sav",
+        "options.sav",
+        "generalsettings.sav",
+        "networksettings.sav",
+        "specialinputsettings.sav",
         "ControlMappings.xml",
         "hardware_settings_config.xml",
         "gamerprofile.xml",
@@ -602,6 +639,7 @@ bool sv_is_non_save_filename ( const char* filename )
         ".temp",
         ".lock",
         ".lck",
+        ".save.upload",
     };
     for ( size_t i = 0; i < sizeof ( exts ) / sizeof ( exts[ 0 ] ); ++i )
     {
@@ -707,6 +745,7 @@ bool sv_is_pure_config_template ( const char* tpl_or_path )
         "\\GameConfig",
         "\\settings",
         "\\preferences",
+        "\\betaPreferences",
         "\\Logs",
         "\\.cache",
     };
@@ -989,6 +1028,92 @@ static bool is_cities_skylines2_entry ( const SvGameEntry* e )
              || sv_strcasecmp ( e->title, "Cities: Skylines II" ) == 0 );
 }
 
+static bool tpl_can_subsume_children ( const char* tpl, bool is_reg )
+{
+    if ( !tpl || !tpl[ 0 ] || strchr ( tpl, '*' ) != nullptr || strchr ( tpl, '?' ) != nullptr )
+        return false;
+    if ( tpl[ 0 ] == '{' && tpl[ 1 ] == '{' )
+    {
+        const char* end = strstr ( tpl + 2, "}}" );
+        if ( !end )
+            return false;
+        const char* rest = end + 2;
+        while ( *rest == '\\' || *rest == '/' )
+            ++rest;
+        if ( !*rest || sv_strcasecmp ( rest, "{{p|uid}}" ) == 0 )
+            return false;
+        return true;
+    }
+    size_t      segs = 0;
+    const char* p    = tpl;
+    while ( *p )
+    {
+        while ( *p == '\\' || *p == '/' )
+            ++p;
+        if ( !*p )
+            break;
+        ++segs;
+        while ( *p && *p != '\\' && *p != '/' )
+            ++p;
+    }
+    return segs >= ( is_reg ? 3u : 2u );
+}
+
+static void prune_redundant_child_templates ( SvStrList* list, bool is_reg )
+{
+    if ( !list || list->count <= 1 )
+        return;
+    // 1. Deduplicate exact case-insensitive matches preserving order
+    for ( size_t i = 0; i < list->count; ++i )
+    {
+        for ( size_t j = i + 1; j < list->count; )
+        {
+            if ( sv_strcasecmp ( list->items[ i ], list->items[ j ] ) == 0 )
+            {
+                free ( list->items[ j ] );
+                memmove ( list->items + j, list->items + j + 1, ( list->count - j - 1 ) * sizeof ( char* ) );
+                --list->count;
+            }
+            else
+            {
+                ++j;
+            }
+        }
+    }
+    // 2. Drop strict child templates already covered by a non-wildcard parent directory template
+    for ( size_t i = 0; i < list->count; )
+    {
+        const char* cand     = list->items[ i ];
+        size_t      clen     = strlen ( cand );
+        bool        subsumed = false;
+        for ( size_t j = 0; j < list->count; ++j )
+        {
+            if ( i == j )
+                continue;
+            const char* parent = list->items[ j ];
+            if ( !tpl_can_subsume_children ( parent, is_reg ) )
+                continue;
+            size_t plen = strlen ( parent );
+            if ( clen > plen && sv_strncasecmp ( cand, parent, plen ) == 0
+                 && ( cand[ plen ] == '\\' || cand[ plen ] == '/' ) )
+            {
+                subsumed = true;
+                break;
+            }
+        }
+        if ( subsumed )
+        {
+            free ( list->items[ i ] );
+            memmove ( list->items + i, list->items + i + 1, ( list->count - i - 1 ) * sizeof ( char* ) );
+            --list->count;
+        }
+        else
+        {
+            ++i;
+        }
+    }
+}
+
 static void sanitize_non_custom_entry_templates ( SvGameEntry* e )
 {
     if ( !e || e->is_custom || sv_strncasecmp ( e->id, "custom_", 7 ) == 0
@@ -1022,13 +1147,15 @@ static void sanitize_non_custom_entry_templates ( SvGameEntry* e )
     {
         sv_strlist_push_unique_ci (
             &e->win_templates,
-            "{{p|userprofile}}\\AppData\\LocalLow\\Colossal Order\\Cities Skylines II\\Saves"
+            "{{p|userprofile/appdata/locallow}}\\Colossal Order\\Cities Skylines II\\Saves"
         );
         sv_strlist_push_unique_ci (
             &e->win_templates,
-            "{{p|userprofile}}\\AppData\\LocalLow\\Colossal Order\\Cities Skylines II\\Maps"
+            "{{p|userprofile/appdata/locallow}}\\Colossal Order\\Cities Skylines II\\Maps"
         );
     }
+    prune_redundant_child_templates ( &e->win_templates, false );
+    prune_redundant_child_templates ( &e->reg_templates, true );
 
     for ( size_t i = 0; i < e->exe_names.count; )
     {
@@ -1095,6 +1222,8 @@ static bool write_u16 ( FILE* fp, uint16_t v )
 }
 static bool write_str16 ( FILE* fp, const char* s )
 {
+    if ( s && strlen ( s ) > UINT16_MAX )
+        return false;
     uint16_t len = s ? (uint16_t) strlen ( s ) : 0;
     if ( !write_u16 ( fp, len ) )
         return false;
@@ -1104,7 +1233,9 @@ static bool write_str16 ( FILE* fp, const char* s )
 }
 static bool write_strlist ( FILE* fp, const SvStrList* list )
 {
-    uint16_t cnt = (uint16_t) ( list->count > 65535 ? 65535 : list->count );
+    if ( list->count > UINT16_MAX )
+        return false;
+    uint16_t cnt = (uint16_t) list->count;
     if ( !write_u16 ( fp, cnt ) )
         return false;
     for ( uint16_t i = 0; i < cnt; ++i )
@@ -1158,48 +1289,60 @@ static bool read_strlist ( FILE* fp, SvStrList* list )
         char buf[ SV_MAX_PATH ];
         if ( !read_str16 ( fp, buf, sizeof ( buf ) ) )
             return false;
-        if ( buf[ 0 ] )
-            sv_strlist_push ( list, buf );
+        if ( buf[ 0 ] && !sv_strlist_push ( list, buf ) )
+            return false;
     }
     return true;
 }
 
 bool sv_gamedb_save ( const SvGameDb* db, const char* svdb_path )
 {
-    if ( !db || !svdb_path )
+    if ( !db || !svdb_path || !svdb_path[ 0 ] || db->count >= 200000 || ( db->count && !db->entries ) )
         return false;
-    char parent[ SV_MAX_PATH ];
+    char parent[ SV_MAX_PATH ], tmp[ SV_MAX_PATH ];
     sv_path_dirname ( parent, sizeof ( parent ), svdb_path );
-    if ( parent[ 0 ] )
-        sv_ensure_dir ( parent );
-    wchar_t* wp = sv_utf8_to_wide ( svdb_path );
-    if ( !wp )
-        return false;
-    FILE* fp = _wfopen ( wp, L"wb" );
-    free ( wp );
-    if ( !fp )
+    if ( parent[ 0 ] && !sv_ensure_dir ( parent ) )
         return false;
 
-    const char magic[ 4 ] = { 'S', 'V', 'D', 'B' };
-    fwrite ( magic, 1, 4, fp );
-    write_u32 ( fp, 1 ); // version
-    write_u32 ( fp, (uint32_t) db->count );
-    for ( size_t i = 0; i < db->count; ++i )
+    // Save next to the destination, so a failed write or a locked file keeps the previous catalog intact.
+    int n = snprintf (
+        tmp,
+        sizeof ( tmp ),
+        "%s.%lu.%lu.tmp",
+        svdb_path,
+        (unsigned long) GetCurrentProcessId (),
+        (unsigned long) GetCurrentThreadId ()
+    );
+    if ( n < 0 || (size_t) n >= sizeof ( tmp ) )
+        return false;
+    wchar_t* wp = sv_utf8_to_wide ( svdb_path );
+    wchar_t* wt = sv_utf8_to_wide ( tmp );
+    FILE*    fp = wp && wt ? _wfopen ( wt, L"wbx" ) : nullptr;
+    if ( !fp )
+    {
+        free ( wp );
+        free ( wt );
+        return false;
+    }
+
+    bool ok = fwrite ( "SVDB", 1, 4, fp ) == 4 && write_u32 ( fp, 1 ) && write_u32 ( fp, (uint32_t) db->count );
+    for ( size_t i = 0; ok && i < db->count; ++i )
     {
         const SvGameEntry* e = &db->entries[ i ];
-        write_str16 ( fp, e->id );
-        write_str16 ( fp, e->title );
-        write_str16 ( fp, e->zh_cn );
-        write_str16 ( fp, e->install_folder );
-        write_str16 ( fp, e->steam_id );
-        write_str16 ( fp, e->gog_id );
-        write_str16 ( fp, e->platform );
-        write_strlist ( fp, &e->win_templates );
-        write_strlist ( fp, &e->reg_templates );
-        write_strlist ( fp, &e->exe_names );
+        ok                   = write_str16 ( fp, e->id ) && write_str16 ( fp, e->title ) && write_str16 ( fp, e->zh_cn )
+                            && write_str16 ( fp, e->install_folder ) && write_str16 ( fp, e->steam_id ) && write_str16 ( fp, e->gog_id )
+                            && write_str16 ( fp, e->platform ) && write_strlist ( fp, &e->win_templates )
+                            && write_strlist ( fp, &e->reg_templates ) && write_strlist ( fp, &e->exe_names );
     }
-    fclose ( fp );
-    return true;
+    if ( fclose ( fp ) != 0 )
+        ok = false;
+    if ( ok )
+        ok = MoveFileExW ( wt, wp, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ) != 0;
+    if ( !ok )
+        DeleteFileW ( wt );
+    free ( wp );
+    free ( wt );
+    return ok;
 }
 
 static uint64_t svdb_file_mtime ( const char* path )
@@ -1221,13 +1364,52 @@ static uint64_t svdb_file_mtime ( const char* path )
     return ui.QuadPart;
 }
 
+static bool read_svdb ( SvGameDb* db, const char* path )
+{
+    if ( !path || !path[ 0 ] )
+        return false;
+    wchar_t* wp = sv_utf8_to_wide ( path );
+    FILE*    fp = wp ? _wfopen ( wp, L"rb" ) : nullptr;
+    free ( wp );
+    if ( !fp )
+        return false;
+    char     magic[ 4 ];
+    uint32_t version = 0, count = 0;
+    bool     ok = fread ( magic, 1, 4, fp ) == 4 && memcmp ( magic, "SVDB", 4 ) == 0 && read_u32 ( fp, &version )
+               && version == 1 && read_u32 ( fp, &count ) && count < 200000;
+    if ( ok )
+    {
+        db->entries = (SvGameEntry*) calloc ( count ? count : 1, sizeof ( SvGameEntry ) );
+        ok          = db->entries != nullptr;
+        if ( ok )
+            db->count = count;
+    }
+    for ( uint32_t i = 0; ok && i < count; ++i )
+    {
+        SvGameEntry* e  = &db->entries[ i ];
+        ok              = read_str16 ( fp, e->id, sizeof ( e->id ) ) && read_str16 ( fp, e->title, sizeof ( e->title ) )
+                       && read_str16 ( fp, e->zh_cn, sizeof ( e->zh_cn ) )
+                       && read_str16 ( fp, e->install_folder, sizeof ( e->install_folder ) )
+                       && read_str16 ( fp, e->steam_id, sizeof ( e->steam_id ) )
+                       && read_str16 ( fp, e->gog_id, sizeof ( e->gog_id ) )
+                       && read_str16 ( fp, e->platform, sizeof ( e->platform ) ) && read_strlist ( fp, &e->win_templates )
+                       && read_strlist ( fp, &e->reg_templates ) && read_strlist ( fp, &e->exe_names );
+        e->auto_monitor = true;
+    }
+    fclose ( fp );
+    if ( !ok )
+        sv_gamedb_free ( db );
+    return ok;
+}
+
 bool sv_gamedb_load ( SvGameDb* db, const char* svdb_path )
 {
+    if ( !db )
+        return false;
     sv_gamedb_free ( db );
-    char seed_path[ SV_MAX_PATH ] = "";
-    if ( svdb_path )
+    if ( svdb_path && svdb_path[ 0 ] )
     {
-        char exe_dir[ SV_MAX_PATH ];
+        char exe_dir[ SV_MAX_PATH ], seed_path[ SV_MAX_PATH ];
         sv_get_exe_dir ( exe_dir, sizeof ( exe_dir ) );
         sv_path_join ( seed_path, sizeof ( seed_path ), exe_dir, "data\\games_db.svdb" );
         if ( !sv_file_exists ( seed_path ) )
@@ -1236,58 +1418,18 @@ bool sv_gamedb_load ( SvGameDb* db, const char* svdb_path )
             sv_path_dirname ( parent_dir, sizeof ( parent_dir ), exe_dir );
             sv_path_join ( seed_path, sizeof ( seed_path ), parent_dir, "data\\games_db.svdb" );
         }
-        if ( sv_file_exists ( seed_path )
-             && ( !sv_file_exists ( svdb_path ) || svdb_file_mtime ( seed_path ) > svdb_file_mtime ( svdb_path ) ) )
+        bool newer_seed = svdb_file_mtime ( seed_path ) > svdb_file_mtime ( svdb_path );
+        if ( newer_seed && read_svdb ( db, seed_path ) )
         {
-            sv_copy_file ( seed_path, svdb_path );
-        }
-    }
-    const char* load_path = ( svdb_path && sv_file_exists ( svdb_path ) )
-                              ? svdb_path
-                              : ( sv_file_exists ( seed_path ) ? seed_path : nullptr );
-    if ( load_path )
-    {
-        wchar_t* wp = sv_utf8_to_wide ( load_path );
-        FILE*    fp = wp ? _wfopen ( wp, L"rb" ) : nullptr;
-        free ( wp );
-        if ( fp )
-        {
-            char     magic[ 4 ] = { 0 };
-            uint32_t ver = 0, cnt = 0;
-            if ( fread ( magic, 1, 4, fp ) == 4 && memcmp ( magic, "SVDB", 4 ) == 0 && read_u32 ( fp, &ver ) && ver == 1
-                 && read_u32 ( fp, &cnt ) && cnt < 200000 )
+            if ( db->count )
             {
-                db->entries = (SvGameEntry*) calloc ( cnt ? cnt : 1, sizeof ( SvGameEntry ) );
-                if ( db->entries )
-                {
-                    bool ok = true;
-                    for ( uint32_t i = 0; i < cnt && ok; ++i )
-                    {
-                        SvGameEntry* e  = &db->entries[ i ];
-                        ok              = read_str16 ( fp, e->id, sizeof ( e->id ) )
-                                       && read_str16 ( fp, e->title, sizeof ( e->title ) )
-                                       && read_str16 ( fp, e->zh_cn, sizeof ( e->zh_cn ) )
-                                       && read_str16 ( fp, e->install_folder, sizeof ( e->install_folder ) )
-                                       && read_str16 ( fp, e->steam_id, sizeof ( e->steam_id ) )
-                                       && read_str16 ( fp, e->gog_id, sizeof ( e->gog_id ) )
-                                       && read_str16 ( fp, e->platform, sizeof ( e->platform ) )
-                                       && read_strlist ( fp, &e->win_templates ) && read_strlist ( fp, &e->reg_templates )
-                                       && read_strlist ( fp, &e->exe_names );
-                        e->auto_monitor = true;
-                        if ( ok )
-                            sanitize_non_custom_entry_templates ( e );
-                    }
-                    if ( ok )
-                    {
-                        db->count = cnt;
-                        fclose ( fp );
-                        return true;
-                    }
-                    sv_gamedb_free ( db );
-                }
+                sv_gamedb_save ( db, svdb_path );
+                return true;
             }
-            fclose ( fp );
+            sv_gamedb_free ( db );
         }
+        if ( read_svdb ( db, svdb_path ) || ( !newer_seed && read_svdb ( db, seed_path ) ) )
+            return true;
     }
     load_builtin_games ( db );
     return db->count > 0;
@@ -1366,6 +1508,12 @@ static void convert_ludusavi_tpl_to_sv ( const char* src, char* out, size_t cap 
         { "<base>", "{{p|game}}" },
         { "<root>/savegames/", "{{p|uplay}}/savegames/" },
         { "<root>\\savegames\\", "{{p|uplay}}\\savegames\\" },
+        { "<root>/Steam/userdata/", "{{p|steam}}/userdata/" },
+        { "<root>\\Steam\\userdata\\", "{{p|steam}}\\userdata\\" },
+        { "<root>)/userdata/", "{{p|steam}}/userdata/" },
+        { "<root>)\\userdata\\", "{{p|steam}}\\userdata\\" },
+        { "{64bitSteamID}", "{{p|uid}}" },
+        { "{random number sequence}", "*" },
         { "<root>/userdata/", "{{p|steam}}/userdata/" },
         { "<root>\\userdata\\", "{{p|steam}}\\userdata\\" },
         { "<root>/steamapps/", "{{p|steam}}/steamapps/" },
@@ -1410,6 +1558,7 @@ typedef struct YamlParseCtx
     size_t       cap;
     SvGameEntry  curr;
     bool         in_game;
+    bool         failed;
     int          sec;
     char         pending_path[ SV_MAX_PATH ];
     bool         pending_is_reg;
@@ -1433,6 +1582,8 @@ enum
     YSEC_GOG,
 };
 
+static bool convert_gsm_tpl_to_sv ( const char* raw, bool is_reg, char* out, size_t cap );
+
 static void yaml_flush_pending ( YamlParseCtx* ctx )
 {
     if ( !ctx->pending_path[ 0 ] )
@@ -1448,35 +1599,25 @@ static void yaml_flush_pending ( YamlParseCtx* ctx )
         {
             const char* bn = sv_path_basename ( ctx->pending_path );
             size_t      bl = strlen ( bn );
-            if ( bl > 4 && sv_strcasecmp ( bn + bl - 4, ".exe" ) == 0 && !sv_is_ignored_helper_exe ( bn ) )
+            if ( bl > 4 && sv_strcasecmp ( bn + bl - 4, ".exe" ) == 0 && !sv_is_ignored_helper_exe ( bn )
+                 && !sv_strcasestr ( bn, "setup" ) && !sv_strcasestr ( bn, "config" )
+                 && !sv_strcasestr ( bn, "installer" ) && !sv_strcasestr ( bn, "benchmark" )
+                 && !sv_strcasestr ( bn, "updater" ) && !sv_strcasestr ( bn, "_report.exe" )
+                 && !sv_strcasestr ( bn, "reporter.exe" ) && sv_strcasecmp ( bn, "javaw.exe" ) != 0 )
             {
-                sv_strlist_push_unique_ci ( &ctx->curr.exe_names, bn );
+                if ( !sv_strlist_push_unique_ci ( &ctx->curr.exe_names, bn ) )
+                    ctx->failed = true;
             }
-        }
-        else if ( ctx->pending_is_reg )
-        {
-            char norm[ SV_MAX_PATH ];
-            sv_strlcpy ( norm, ctx->pending_path, sizeof ( norm ) );
-            sv_path_normalize_win ( norm );
-            sv_strlist_push_unique_ci ( &ctx->curr.reg_templates, norm );
         }
         else
         {
-            if ( sv_strcasestr ( ctx->pending_path, "<xdg" ) == nullptr
-                 && sv_strcasestr ( ctx->pending_path, "/Library/" ) == nullptr
-                 && ( sv_strcasestr ( ctx->pending_path, "<win" ) != nullptr
-                      || sv_strcasestr ( ctx->pending_path, "<base>" ) != nullptr
-                      || sv_strcasestr ( ctx->pending_path, "<game>" ) != nullptr
-                      || sv_strcasestr ( ctx->pending_path, "<home>" ) != nullptr
-                      || sv_strcasestr ( ctx->pending_path, "<root>" ) != nullptr ) )
-            {
-                char conv[ SV_MAX_PATH ];
-                convert_ludusavi_tpl_to_sv ( ctx->pending_path, conv, sizeof ( conv ) );
-                if ( !sv_is_pure_config_template ( conv ) )
-                {
-                    sv_strlist_push_unique_ci ( &ctx->curr.win_templates, conv );
-                }
-            }
+            char conv[ SV_MAX_PATH ];
+            if ( convert_gsm_tpl_to_sv ( ctx->pending_path, ctx->pending_is_reg, conv, sizeof ( conv ) )
+                 && !sv_strlist_push_unique_ci (
+                     ctx->pending_is_reg ? &ctx->curr.reg_templates : &ctx->curr.win_templates,
+                     conv
+                 ) )
+                ctx->failed = true;
         }
     }
     ctx->pending_path[ 0 ]      = '\0';
@@ -1533,6 +1674,7 @@ static void yaml_flush_game ( YamlParseCtx* ctx )
         SvGameEntry* next     = (SvGameEntry*) realloc ( ctx->arr, next_cap * sizeof ( SvGameEntry ) );
         if ( !next )
         {
+            ctx->failed = true;
             sv_game_entry_free ( &ctx->curr );
             return;
         }
@@ -1641,9 +1783,10 @@ bool sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const
             else if ( ctx.sec == YSEC_FILES || ctx.sec == YSEC_REGISTRY || ctx.sec == YSEC_LAUNCH )
             {
                 yaml_flush_pending ( &ctx );
-                size_t klen = slen;
-                if ( klen > 0 && s[ klen - 1 ] == ':' )
-                    --klen;
+                const char* colon = strrchr ( s, ':' );
+                if ( !colon )
+                    continue;
+                size_t klen = (size_t) ( colon - s );
                 unquote_yaml_key ( s, klen, ctx.pending_path, sizeof ( ctx.pending_path ) );
                 ctx.pending_is_reg         = ( ctx.sec == YSEC_REGISTRY );
                 ctx.pending_is_launch      = ( ctx.sec == YSEC_LAUNCH );
@@ -1686,14 +1829,19 @@ bool sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const
         }
     }
     yaml_flush_game ( &ctx );
+    bool parsed = !ctx.failed && !ferror ( fp ) && ctx.count > 0;
     fclose ( fp );
+    if ( !parsed )
+    {
+        sv_game_entries_free ( ctx.arr, ctx.count );
+        return false;
+    }
 
     for ( size_t i = 0; i < ctx.count; ++i )
     {
         for ( size_t b = 0; b < sizeof ( BUILTIN_GAMES ) / sizeof ( BUILTIN_GAMES[ 0 ] ); ++b )
         {
-            if ( ( ctx.arr[ i ].steam_id[ 0 ] && strcmp ( ctx.arr[ i ].steam_id, BUILTIN_GAMES[ b ].steam_id ) == 0 )
-                 || sv_strcasecmp ( ctx.arr[ i ].title, BUILTIN_GAMES[ b ].title ) == 0 )
+            if ( ctx.arr[ i ].steam_id[ 0 ] && strcmp ( ctx.arr[ i ].steam_id, BUILTIN_GAMES[ b ].steam_id ) == 0 )
             {
                 sv_strlcpy ( ctx.arr[ i ].zh_cn, BUILTIN_GAMES[ b ].zh_cn, sizeof ( ctx.arr[ i ].zh_cn ) );
                 break;
@@ -1701,14 +1849,1319 @@ bool sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const
         }
     }
 
-    sv_gamedb_free ( db );
-    db->entries = ctx.arr;
-    db->count   = ctx.count;
-    if ( out_svdb_path && out_svdb_path[ 0 ] )
+    SvGameDb parsed_db = { .entries = ctx.arr, .count = ctx.count };
+    if ( sv_gamedb_deduplicate ( &parsed_db ) == SIZE_MAX || !parsed_db.count
+         || ( out_svdb_path && out_svdb_path[ 0 ] && !sv_gamedb_save ( &parsed_db, out_svdb_path ) ) )
     {
-        sv_gamedb_save ( db, out_svdb_path );
+        sv_gamedb_free ( &parsed_db );
+        return false;
     }
-    return ctx.count > 0;
+    sv_gamedb_free ( db );
+    *db = parsed_db;
+    return true;
+}
+
+// ======================================================================
+// Multi-source Canonical Deduplication & Upstream Aggregation
+// ======================================================================
+static void normalize_title_for_dedup ( const char* src, char* out, size_t cap )
+{
+    if ( !out || cap == 0 )
+        return;
+    out[ 0 ] = '\0';
+    if ( !src )
+        return;
+
+    size_t               w = 0;
+    const unsigned char* p = (const unsigned char*) src;
+    while ( *p && w + 4 < cap )
+    {
+        if ( *p == '<' )
+        {
+            const unsigned char* gt = (const unsigned char*) strchr ( (const char*) p, '>' );
+            if ( gt )
+            {
+                p = gt + 1;
+                continue;
+            }
+        }
+        if ( *p < 0x80 )
+        {
+            if ( isalnum ( *p ) || *p == '+' )
+                out[ w++ ] = (char) tolower ( *p );
+            ++p;
+            continue;
+        }
+        // 2-byte UTF-8: skip Latin-1 punctuation/symbols (® = C2 AE, © = C2 A9, · = C2 B7, etc.)
+        if ( ( p[ 0 ] & 0xE0 ) == 0xC0 && p[ 1 ] )
+        {
+            if ( p[ 0 ] == 0xC2 || ( p[ 0 ] == 0xC3 && ( p[ 1 ] == 0x97 || p[ 1 ] == 0xB7 ) ) )
+            {
+                p += 2;
+                continue;
+            }
+            out[ w++ ] = (char) p[ 0 ];
+            out[ w++ ] = (char) p[ 1 ];
+            p += 2;
+            continue;
+        }
+        // 3-byte UTF-8: skip ™ (E2 84 A2), General Punctuation (E2 80 xx / E2 81 xx),
+        // CJK Symbols & Punctuation (E3 80 xx), and normalize/skip Fullwidth forms (EF BC xx / EF BD xx)
+        if ( ( p[ 0 ] & 0xF0 ) == 0xE0 && p[ 1 ] && p[ 2 ] )
+        {
+            if ( ( p[ 0 ] == 0xE2 && p[ 1 ] == 0x84 && p[ 2 ] == 0xA2 )
+                 || ( p[ 0 ] == 0xE2 && ( p[ 1 ] == 0x80 || p[ 1 ] == 0x81 ) ) || ( p[ 0 ] == 0xE3 && p[ 1 ] == 0x80 ) )
+            {
+                p += 3;
+                continue;
+            }
+            if ( p[ 0 ] == 0xEF && p[ 1 ] == 0xBC )
+            {
+                if ( p[ 2 ] >= 0x90 && p[ 2 ] <= 0x99 )
+                    out[ w++ ] = (char) ( '0' + ( p[ 2 ] - 0x90 ) );
+                else if ( p[ 2 ] >= 0xA1 && p[ 2 ] <= 0xBA )
+                    out[ w++ ] = (char) ( 'a' + ( p[ 2 ] - 0xA1 ) );
+                p += 3;
+                continue;
+            }
+            if ( p[ 0 ] == 0xEF && p[ 1 ] == 0xBD )
+            {
+                if ( p[ 2 ] >= 0x81 && p[ 2 ] <= 0x9A )
+                    out[ w++ ] = (char) ( 'a' + ( p[ 2 ] - 0x81 ) );
+                p += 3;
+                continue;
+            }
+            out[ w++ ] = (char) p[ 0 ];
+            out[ w++ ] = (char) p[ 1 ];
+            out[ w++ ] = (char) p[ 2 ];
+            p += 3;
+            continue;
+        }
+        if ( ( p[ 0 ] & 0xF8 ) == 0xF0 && p[ 1 ] && p[ 2 ] && p[ 3 ] )
+        {
+            out[ w++ ] = (char) p[ 0 ];
+            out[ w++ ] = (char) p[ 1 ];
+            out[ w++ ] = (char) p[ 2 ];
+            out[ w++ ] = (char) p[ 3 ];
+            p += 4;
+            continue;
+        }
+        ++p;
+    }
+    out[ w ] = '\0';
+}
+
+static bool dedup_entries_conflict ( const SvGameEntry* a, const SvGameEntry* b )
+{
+    if ( a->is_custom || b->is_custom )
+        return sv_strcasecmp ( a->id, b->id ) != 0;
+    if ( a->steam_id[ 0 ] && b->steam_id[ 0 ] && strcmp ( a->steam_id, b->steam_id ) != 0 )
+        return true;
+    if ( a->gog_id[ 0 ] && b->gog_id[ 0 ] && strcmp ( a->gog_id, b->gog_id ) != 0 )
+    {
+        if ( !( a->steam_id[ 0 ] && strcmp ( a->steam_id, b->steam_id ) == 0 ) )
+            return true;
+    }
+    return false;
+}
+
+// A GOG product may be a bundle. A product ID alone cannot identify a member game.
+static bool same_gog_game ( const SvGameEntry* a, const SvGameEntry* b )
+{
+    if ( dedup_entries_conflict ( a, b ) )
+        return false;
+    char keys[ 2 ][ SV_MAX_NAME ];
+    normalize_title_for_dedup ( a->title, keys[ 0 ], sizeof ( keys[ 0 ] ) );
+    normalize_title_for_dedup ( b->title, keys[ 1 ], sizeof ( keys[ 1 ] ) );
+    for ( size_t i = 0; i < 2; ++i )
+    {
+        size_t len = strlen ( keys[ i ] );
+        if ( len > 6 && str_ends_with_ci ( keys[ i ], "gogcom" ) )
+            keys[ i ][ len - 6 ] = '\0';
+        else if ( len > 3 && str_ends_with_ci ( keys[ i ], "gog" ) )
+            keys[ i ][ len - 3 ] = '\0';
+    }
+    return keys[ 0 ][ 0 ] && strcmp ( keys[ 0 ], keys[ 1 ] ) == 0;
+}
+
+static void canonicalize_entry_identity ( SvGameEntry* e )
+{
+    if ( e->is_custom || sv_strncasecmp ( e->id, "custom_", 7 ) == 0 || sv_strncasecmp ( e->id, "custom:", 7 ) == 0 )
+        return;
+    if ( e->steam_id[ 0 ] )
+    {
+        snprintf ( e->id, sizeof ( e->id ), "steam_%s", e->steam_id );
+        if ( !e->platform[ 0 ] || strcmp ( e->platform, "PC" ) == 0 || strcmp ( e->platform, "GOG" ) == 0 )
+            sv_strlcpy ( e->platform, "Steam", sizeof ( e->platform ) );
+    }
+    else if ( e->gog_id[ 0 ] )
+    {
+        snprintf ( e->id, sizeof ( e->id ), "gog_%s", e->gog_id );
+        if ( !e->platform[ 0 ] || strcmp ( e->platform, "PC" ) == 0 )
+            sv_strlcpy ( e->platform, "GOG", sizeof ( e->platform ) );
+    }
+    else
+    {
+        if ( !e->id[ 0 ] && e->title[ 0 ] )
+            snprintf ( e->id, sizeof ( e->id ), "pcgw_%08x", fnv1a_32 ( e->title ) );
+        if ( !e->platform[ 0 ] )
+            sv_strlcpy ( e->platform, "PC", sizeof ( e->platform ) );
+    }
+    if ( !e->install_folder[ 0 ] && e->title[ 0 ] )
+        sv_strlcpy ( e->install_folder, e->title, sizeof ( e->install_folder ) );
+}
+
+static bool merge_templates ( SvStrList* dst, const SvStrList* src, bool supplemental )
+{
+    for ( size_t i = 0; i < src->count; ++i )
+    {
+        const char* cand   = src->items[ i ];
+        size_t      len    = strlen ( cand );
+        bool        widens = false;
+        // A supplemental directory must not replace a more specific, tagged save rule.
+        for ( size_t k = 0; supplemental && k < dst->count; ++k )
+        {
+            if ( sv_strncasecmp ( dst->items[ k ], cand, len ) == 0 && dst->items[ k ][ len ] == '\\' )
+            {
+                widens = true;
+                break;
+            }
+        }
+        if ( !widens && !sv_strlist_push_unique_ci ( dst, cand ) )
+            return false;
+    }
+    return true;
+}
+
+static bool merge_game_entry_into ( SvGameEntry* dst, const SvGameEntry* src, bool supplemental )
+{
+    if ( !dst->steam_id[ 0 ] && src->steam_id[ 0 ] )
+        sv_strlcpy ( dst->steam_id, src->steam_id, sizeof ( dst->steam_id ) );
+    if ( !dst->gog_id[ 0 ] && src->gog_id[ 0 ] )
+        sv_strlcpy ( dst->gog_id, src->gog_id, sizeof ( dst->gog_id ) );
+    if ( !dst->title[ 0 ] && src->title[ 0 ] )
+        sv_strlcpy ( dst->title, src->title, sizeof ( dst->title ) );
+    if ( !dst->zh_cn[ 0 ] && src->zh_cn[ 0 ] && strcmp ( dst->steam_id, "304430" ) != 0 )
+        sv_strlcpy ( dst->zh_cn, src->zh_cn, sizeof ( dst->zh_cn ) );
+    if ( src->install_folder[ 0 ]
+         && ( !dst->install_folder[ 0 ]
+              || ( sv_strcasecmp ( dst->install_folder, dst->title ) == 0
+                   && sv_strcasecmp ( src->install_folder, src->title ) != 0 ) ) )
+    {
+        sv_strlcpy ( dst->install_folder, src->install_folder, sizeof ( dst->install_folder ) );
+    }
+    if ( !merge_templates ( &dst->win_templates, &src->win_templates, supplemental )
+         || !merge_templates ( &dst->reg_templates, &src->reg_templates, supplemental )
+         || !merge_templates ( &dst->exe_names, &src->exe_names, false ) )
+        return false;
+
+    canonicalize_entry_identity ( dst );
+    sanitize_non_custom_entry_templates ( dst );
+    return true;
+}
+
+typedef struct DedupHashBucket
+{
+    uint32_t hash;
+    int32_t  head;
+} DedupHashBucket;
+
+static int32_t dedup_ht_find_str (
+    const DedupHashBucket* ht,
+    size_t                 mask,
+    const char*            key,
+    const SvGameEntry*     entries,
+    bool                   is_steam
+)
+{
+    if ( !key || !key[ 0 ] )
+        return -1;
+    uint32_t h = fnv1a_32 ( key );
+    if ( h == 0 )
+        h = 1;
+    size_t slot = (size_t) h & mask;
+    while ( ht[ slot ].head >= 0 )
+    {
+        if ( ht[ slot ].hash == h )
+        {
+            int32_t     idx   = ht[ slot ].head;
+            const char* field = is_steam ? entries[ idx ].steam_id : entries[ idx ].gog_id;
+            if ( strcmp ( field, key ) == 0 )
+                return idx;
+        }
+        slot = ( slot + 1 ) & mask;
+    }
+    return -1;
+}
+
+static void dedup_ht_put_str (
+    DedupHashBucket*   ht,
+    size_t             mask,
+    const char*        key,
+    int32_t            idx,
+    const SvGameEntry* entries,
+    bool               is_steam
+)
+{
+    if ( !key || !key[ 0 ] )
+        return;
+    uint32_t h = fnv1a_32 ( key );
+    if ( h == 0 )
+        h = 1;
+    size_t slot = (size_t) h & mask;
+    while ( ht[ slot ].head >= 0 )
+    {
+        if ( ht[ slot ].hash == h )
+        {
+            int32_t     cur   = ht[ slot ].head;
+            const char* field = is_steam ? entries[ cur ].steam_id : entries[ cur ].gog_id;
+            if ( strcmp ( field, key ) == 0 )
+                return;
+        }
+        slot = ( slot + 1 ) & mask;
+    }
+    ht[ slot ].hash = h;
+    ht[ slot ].head = idx;
+}
+
+static int32_t dedup_ht_find_title (
+    const DedupHashBucket* ht,
+    size_t                 mask,
+    const char*            norm_key,
+    const int32_t*         next_chain,
+    const SvGameEntry*     entries,
+    const SvGameEntry*     probe
+)
+{
+    if ( !norm_key || !norm_key[ 0 ] )
+        return -1;
+    uint32_t h = fnv1a_32 ( norm_key );
+    if ( h == 0 )
+        h = 1;
+    size_t slot = (size_t) h & mask;
+    while ( ht[ slot ].head >= 0 )
+    {
+        if ( ht[ slot ].hash == h )
+        {
+            int32_t     first = ht[ slot ].head;
+            char        cand_norm[ SV_MAX_NAME ];
+            const char* raw = entries[ first ].title;
+            normalize_title_for_dedup ( raw, cand_norm, sizeof ( cand_norm ) );
+            if ( strcmp ( cand_norm, norm_key ) == 0 )
+            {
+                for ( int32_t cur = first; cur >= 0; cur = next_chain[ cur ] )
+                {
+                    if ( !dedup_entries_conflict ( &entries[ cur ], probe ) )
+                        return cur;
+                }
+                return -1;
+            }
+        }
+        slot = ( slot + 1 ) & mask;
+    }
+    return -1;
+}
+
+static void dedup_ht_put_title (
+    DedupHashBucket*   ht,
+    size_t             mask,
+    const char*        norm_key,
+    int32_t            idx,
+    const SvGameEntry* entries,
+    int32_t*           next_chain
+)
+{
+    if ( !norm_key || !norm_key[ 0 ] )
+        return;
+    uint32_t h = fnv1a_32 ( norm_key );
+    if ( h == 0 )
+        h = 1;
+    size_t slot = (size_t) h & mask;
+    while ( ht[ slot ].head >= 0 )
+    {
+        if ( ht[ slot ].hash == h )
+        {
+            int32_t     first = ht[ slot ].head;
+            char        cand_norm[ SV_MAX_NAME ];
+            const char* raw = entries[ first ].title;
+            normalize_title_for_dedup ( raw, cand_norm, sizeof ( cand_norm ) );
+            if ( strcmp ( cand_norm, norm_key ) == 0 )
+            {
+                for ( int32_t cur = first; cur >= 0; cur = next_chain[ cur ] )
+                {
+                    if ( cur == idx )
+                        return;
+                }
+                next_chain[ idx ] = first;
+                ht[ slot ].head   = idx;
+                return;
+            }
+        }
+        slot = ( slot + 1 ) & mask;
+    }
+    ht[ slot ].hash   = h;
+    ht[ slot ].head   = idx;
+    next_chain[ idx ] = -1;
+}
+
+static bool str_needs_title_clean ( const char* s )
+{
+    if ( !s || !s[ 0 ] )
+        return false;
+    if ( isspace ( (unsigned char) s[ 0 ] ) )
+        return true;
+    size_t len = 0;
+    for ( const unsigned char* p = (const unsigned char*) s; *p; ++p, ++len )
+    {
+        if ( ( *p == '<' && strchr ( (const char*) p, '>' ) ) || *p == '(' || *p == 0xC2 || *p == 0xE2 || *p == 0xE3
+             || *p == 0xEF )
+            return true;
+    }
+    return len > 0 && isspace ( (unsigned char) s[ len - 1 ] );
+}
+
+static size_t deduplicate_sources ( SvGameDb* db, size_t primary_count )
+{
+    if ( !db || !db->entries || db->count == 0 )
+        return 0;
+
+    size_t n      = db->count;
+    size_t ht_cap = 16;
+    while ( ht_cap < n * 2 )
+        ht_cap <<= 1;
+    size_t mask = ht_cap - 1;
+
+    DedupHashBucket* steam_ht = (DedupHashBucket*) malloc ( ht_cap * sizeof ( DedupHashBucket ) );
+    DedupHashBucket* gog_ht   = (DedupHashBucket*) malloc ( ht_cap * sizeof ( DedupHashBucket ) );
+    DedupHashBucket* en_ht    = (DedupHashBucket*) malloc ( ht_cap * sizeof ( DedupHashBucket ) );
+    int32_t*         next_en  = (int32_t*) malloc ( n * sizeof ( int32_t ) );
+
+    if ( !steam_ht || !gog_ht || !en_ht || !next_en )
+    {
+        free ( steam_ht );
+        free ( gog_ht );
+        free ( en_ht );
+        free ( next_en );
+        return SIZE_MAX;
+    }
+
+    memset ( steam_ht, 0xFF, ht_cap * sizeof ( DedupHashBucket ) );
+    memset ( gog_ht, 0xFF, ht_cap * sizeof ( DedupHashBucket ) );
+    memset ( en_ht, 0xFF, ht_cap * sizeof ( DedupHashBucket ) );
+    memset ( next_en, 0xFF, n * sizeof ( int32_t ) );
+
+    size_t write_idx    = 0;
+    size_t merged_count = 0;
+    bool   merge_ok     = true;
+
+    for ( size_t i = 0; i < n; ++i )
+    {
+        SvGameEntry* e = &db->entries[ i ];
+        if ( e->is_custom || sv_strncasecmp ( e->id, "custom_", 7 ) == 0
+             || sv_strncasecmp ( e->id, "custom:", 7 ) == 0 )
+        {
+            if ( write_idx != i )
+                db->entries[ write_idx ] = *e;
+            ++write_idx;
+            continue;
+        }
+        if ( str_needs_title_clean ( e->title ) )
+        {
+            char clean_t[ SV_MAX_NAME ];
+            sv_names_clean_en ( e->title, clean_t, sizeof ( clean_t ) );
+            sv_strlcpy ( e->title, clean_t, sizeof ( e->title ) );
+        }
+        if ( str_needs_title_clean ( e->zh_cn ) )
+        {
+            char clean_z[ SV_MAX_NAME ];
+            sv_names_clean_zh ( e->zh_cn, e->title, clean_z, sizeof ( clean_z ) );
+            sv_strlcpy ( e->zh_cn, clean_z, sizeof ( e->zh_cn ) );
+        }
+        canonicalize_entry_identity ( e );
+        sanitize_non_custom_entry_templates ( e );
+
+        // Localized names are display metadata only: originals and remakes may share one.
+        char nen[ SV_MAX_NAME ];
+        normalize_title_for_dedup ( e->title, nen, sizeof ( nen ) );
+
+        int32_t hit = -1;
+        if ( e->steam_id[ 0 ] )
+            hit = dedup_ht_find_str ( steam_ht, mask, e->steam_id, db->entries, true );
+        if ( hit < 0 && e->gog_id[ 0 ] )
+        {
+            int32_t cand = dedup_ht_find_str ( gog_ht, mask, e->gog_id, db->entries, false );
+            if ( cand >= 0 && same_gog_game ( &db->entries[ cand ], e ) )
+                hit = cand;
+        }
+        if ( hit < 0 && nen[ 0 ] )
+            hit = dedup_ht_find_title ( en_ht, mask, nen, next_en, db->entries, e );
+
+        if ( hit >= 0 )
+        {
+            SvGameEntry* dst       = &db->entries[ hit ];
+            bool         had_steam = dst->steam_id[ 0 ] != '\0';
+            bool         had_gog   = dst->gog_id[ 0 ] != '\0';
+            if ( !merge_game_entry_into ( dst, e, i >= primary_count ) )
+                merge_ok = false;
+            if ( !had_steam && dst->steam_id[ 0 ] )
+                dedup_ht_put_str ( steam_ht, mask, dst->steam_id, hit, db->entries, true );
+            if ( !had_gog && dst->gog_id[ 0 ] )
+                dedup_ht_put_str ( gog_ht, mask, dst->gog_id, hit, db->entries, false );
+            sv_game_entry_free ( e );
+            ++merged_count;
+        }
+        else if ( i >= primary_count && !e->win_templates.count && !e->reg_templates.count )
+        {
+            // Metadata-only GSM rows enrich known games but cannot create empty entries.
+            sv_game_entry_free ( e );
+        }
+        else
+        {
+            int32_t idx = (int32_t) write_idx;
+            if ( write_idx != i )
+                db->entries[ write_idx ] = *e;
+            if ( db->entries[ idx ].steam_id[ 0 ] )
+                dedup_ht_put_str ( steam_ht, mask, db->entries[ idx ].steam_id, idx, db->entries, true );
+            if ( db->entries[ idx ].gog_id[ 0 ] )
+                dedup_ht_put_str ( gog_ht, mask, db->entries[ idx ].gog_id, idx, db->entries, false );
+            if ( nen[ 0 ] )
+                dedup_ht_put_title ( en_ht, mask, nen, idx, db->entries, next_en );
+            ++write_idx;
+        }
+    }
+
+    db->count = write_idx;
+    memset ( gog_ht, 0xFF, ht_cap * sizeof ( DedupHashBucket ) );
+    for ( size_t i = 0; i < db->count; ++i )
+    {
+        SvGameEntry* e = &db->entries[ i ];
+        if ( e->is_custom || e->steam_id[ 0 ] || !e->gog_id[ 0 ] )
+            continue;
+        if ( dedup_ht_find_str ( gog_ht, mask, e->gog_id, db->entries, false ) >= 0 )
+            snprintf ( e->id, sizeof ( e->id ), "pcgw_%08x", fnv1a_32 ( e->title ) );
+        else
+            dedup_ht_put_str ( gog_ht, mask, e->gog_id, (int32_t) i, db->entries, false );
+    }
+
+    free ( steam_ht );
+    free ( gog_ht );
+    free ( en_ht );
+    free ( next_en );
+    return merge_ok ? merged_count : SIZE_MAX;
+}
+
+size_t sv_gamedb_deduplicate ( SvGameDb* db )
+{
+    return deduplicate_sources ( db, db ? db->count : 0 );
+}
+
+static bool is_valid_sv_placeholder_body ( const char* body )
+{
+    static const char* const valid_phs[] = {
+        "game",
+        "steam",
+        "uplay",
+        "ubisoftconnect",
+        "uid",
+        "username",
+        "userprofile",
+        "userprofile/documents",
+        "userprofile/appdata/locallow",
+        "appdata",
+        "localappdata",
+        "programfiles",
+        "programfilesx86",
+        "programdata",
+        "public",
+        "windir",
+        "hkcu",
+        "hklm",
+        "wow64",
+    };
+    for ( size_t i = 0; i < sizeof ( valid_phs ) / sizeof ( valid_phs[ 0 ] ); ++i )
+    {
+        if ( strcmp ( body, valid_phs[ i ] ) == 0 )
+            return true;
+    }
+    return false;
+}
+
+static bool convert_gsm_tpl_to_sv ( const char* raw, bool is_reg, char* out, size_t cap )
+{
+    if ( !raw || !out || cap == 0 )
+        return false;
+    out[ 0 ] = '\0';
+
+    while ( isspace ( (unsigned char) *raw ) )
+        ++raw;
+    size_t rlen = strlen ( raw );
+    while ( rlen > 0 && isspace ( (unsigned char) raw[ rlen - 1 ] ) )
+        --rlen;
+    if ( rlen == 0 || rlen >= SV_MAX_PATH )
+        return false;
+
+    char buf[ SV_MAX_PATH ];
+    memcpy ( buf, raw, rlen );
+    buf[ rlen ] = '\0';
+
+    // Unwrap simple {{file|...}} / {{folder|...}} / {{registry|...}} / {{code|...}} wrappers
+    static const char* const wrappers[] = { "{{file|", "{{folder|", "{{registry|", "{{code|" };
+    for ( size_t i = 0; i < sizeof ( wrappers ) / sizeof ( wrappers[ 0 ] ); ++i )
+    {
+        size_t wlen = strlen ( wrappers[ i ] );
+        size_t blen = strlen ( buf );
+        if ( blen > wlen + 2 && sv_strncasecmp ( buf, wrappers[ i ], wlen ) == 0
+             && strcmp ( buf + blen - 2, "}}" ) == 0 )
+        {
+            memmove ( buf, buf + wlen, blen - wlen - 2 );
+            buf[ blen - wlen - 2 ] = '\0';
+            break;
+        }
+    }
+
+    // Fix triple-brace {{{p| -> {{p|
+    char        tmp[ SV_MAX_PATH ];
+    const char* hit = nullptr;
+    while ( ( hit = sv_strcasestr ( buf, "{{{p" ) ) != nullptr )
+    {
+        size_t pre = (size_t) ( hit - buf );
+        snprintf ( tmp, sizeof ( tmp ), "%.*s{{p%s", (int) pre, buf, hit + 4 );
+        sv_strlcpy ( buf, tmp, sizeof ( buf ) );
+    }
+
+    // Some wiki-derived paths contain encoded ampersands.
+    char* encoded;
+    while ( ( encoded = strstr ( buf, "&amp;" ) ) != nullptr )
+        memmove ( encoded + 1, encoded + 5, strlen ( encoded + 5 ) + 1 );
+
+    // Convert Ludusavi <...> tokens & %ENV% tokens
+    convert_ludusavi_tpl_to_sv ( buf, tmp, sizeof ( tmp ) );
+    sv_strlcpy ( buf, tmp, sizeof ( buf ) );
+
+    static const struct
+    {
+        const char* env_tok;
+        const char* sv_tok;
+    } env_map[] = {
+        { "%localappdata%low", "{{p|userprofile/appdata/locallow}}" },
+        { "%localappdata%", "{{p|localappdata}}" },
+        { "%appdata%", "{{p|appdata}}" },
+        { "%userprofile%", "{{p|userprofile}}" },
+        { "%programfiles(x86)%", "{{p|programfilesx86}}" },
+        { "%programfiles%", "{{p|programfiles}}" },
+        { "%programdata%", "{{p|programdata}}" },
+        { "%allusersprofile%", "{{p|programdata}}" },
+        { "%public%", "{{p|public}}" },
+        { "%windir%", "{{p|windir}}" },
+        { "%username%", "{{p|username}}" },
+    };
+    for ( size_t m = 0; m < sizeof ( env_map ) / sizeof ( env_map[ 0 ] ); ++m )
+    {
+        while ( ( hit = sv_strcasestr ( buf, env_map[ m ].env_tok ) ) != nullptr )
+        {
+            size_t pre  = (size_t) ( hit - buf );
+            size_t elen = strlen ( env_map[ m ].env_tok );
+            snprintf ( tmp, sizeof ( tmp ), "%.*s%s%s", (int) pre, buf, env_map[ m ].sv_tok, hit + elen );
+            sv_strlcpy ( buf, tmp, sizeof ( buf ) );
+        }
+    }
+
+    // Canonicalize every {{...}} placeholder
+    size_t      w = 0;
+    const char* p = buf;
+    while ( *p && w + 1 < sizeof ( tmp ) )
+    {
+        if ( *p == '<' || *p == '>' )
+            return false;
+        if ( p[ 0 ] == '{' && p[ 1 ] == '{' )
+        {
+            const char* end = strstr ( p + 2, "}}" );
+            if ( !end )
+                return false;
+            const char* bar = memchr ( p + 2, '|', (size_t) ( end - ( p + 2 ) ) );
+            if ( !bar )
+                return false;
+
+            char   kind[ 32 ] = { 0 };
+            size_t kw         = 0;
+            for ( const char* q = p + 2; q < bar && kw + 1 < sizeof ( kind ); ++q )
+            {
+                if ( !isspace ( (unsigned char) *q ) )
+                    kind[ kw++ ] = (char) tolower ( (unsigned char) *q );
+            }
+            if ( strcmp ( kind, "p" ) != 0 && strcmp ( kind, "path" ) != 0 )
+                return false;
+
+            char   body[ 128 ] = { 0 };
+            size_t bw          = 0;
+            for ( const char* q = bar + 1; q < end && bw + 1 < sizeof ( body ); ++q )
+            {
+                char ch = *q;
+                if ( isspace ( (unsigned char) ch ) || ch == '|' )
+                    continue;
+                if ( ch == '\\' )
+                    ch = '/';
+                if ( ch == '/' && bw > 0 && body[ bw - 1 ] == '/' )
+                    continue;
+                body[ bw++ ] = (char) tolower ( (unsigned char) ch );
+            }
+            const char* mapped = body;
+            if ( strcmp ( body, "hkey_current_user" ) == 0 )
+                mapped = "hkcu";
+            else if ( strcmp ( body, "hkey_local_machine" ) == 0 )
+                mapped = "hklm";
+            else if ( strcmp ( body, "allusersprofile" ) == 0 )
+                mapped = "programdata";
+            else if ( strcmp ( body, "userprofile/appdata/roaming" ) == 0 )
+                mapped = "appdata";
+            else if ( strcmp ( body, "userprofile/appdata/local" ) == 0 )
+                mapped = "localappdata";
+            else if ( strcmp ( body, "programfiles(x86)" ) == 0 )
+                mapped = "programfilesx86";
+            else if ( strcmp ( body, "documents" ) == 0 )
+                mapped = "userprofile/documents";
+            else if ( strcmp ( body, "locallow" ) == 0 )
+                mapped = "userprofile/appdata/locallow";
+
+            if ( !is_valid_sv_placeholder_body ( mapped ) )
+                return false;
+
+            const char* hive = nullptr;
+            if ( is_reg && strcmp ( mapped, "hkcu" ) == 0 )
+                hive = "HKEY_CURRENT_USER";
+            else if ( is_reg && strcmp ( mapped, "hklm" ) == 0 )
+                hive = "HKEY_LOCAL_MACHINE";
+            else if ( is_reg && w && strcmp ( mapped, "wow64" ) == 0 )
+                hive = "WOW6432Node";
+            int nwr = hive ? snprintf ( tmp + w, sizeof ( tmp ) - w, "%s", hive )
+                           : snprintf ( tmp + w, sizeof ( tmp ) - w, "{{p|%s}}", mapped );
+            if ( nwr <= 0 || (size_t) nwr >= sizeof ( tmp ) - w )
+                return false;
+            w += (size_t) nwr;
+            p = end + 2;
+            continue;
+        }
+        if ( *p == '{' || *p == '}' )
+            return false;
+        tmp[ w++ ] = *p++;
+    }
+    if ( *p )
+        return false;
+    tmp[ w ] = '\0';
+
+    sv_path_normalize_win ( tmp );
+    restore_placeholder_slashes ( tmp );
+
+    // Resolve common equivalent spellings before comparing paths from different sources.
+    static const struct
+    {
+        const char* from;
+        const char* to;
+    } aliases[] = {
+        { "{{p|userprofile}}\\AppData\\LocalLow\\", "{{p|userprofile/appdata/locallow}}\\" },
+        { "{{p|appdata}}\\..\\LocalLow\\", "{{p|userprofile/appdata/locallow}}\\" },
+        { "{{p|localappdata}}\\..\\LocalLow\\", "{{p|userprofile/appdata/locallow}}\\" },
+        { "{{p|localappdata}}Low\\", "{{p|userprofile/appdata/locallow}}\\" },
+        { "{{p|appdata}}LocalLow\\", "{{p|userprofile/appdata/locallow}}\\" },
+        { "{{p|userprofile/documents}}\\..\\", "{{p|userprofile}}\\" },
+        { "{{p|game}}\\cfg\\..\\", "{{p|game}}\\" },
+    };
+    for ( size_t i = 0; i < sizeof ( aliases ) / sizeof ( aliases[ 0 ] ); ++i )
+    {
+        size_t len = strlen ( aliases[ i ].from );
+        if ( sv_strncasecmp ( tmp, aliases[ i ].from, len ) == 0 )
+        {
+            if ( snprintf ( buf, sizeof ( buf ), "%s%s", aliases[ i ].to, tmp + len ) >= (int) sizeof ( buf ) )
+                return false;
+            sv_strlcpy ( tmp, buf, sizeof ( tmp ) );
+            break;
+        }
+    }
+    if ( strstr ( tmp, "\\..\\" ) || str_ends_with_ci ( tmp, "\\.." )
+         || sv_strcasestr ( tmp, "\\Library\\Application Support\\" ) )
+        return false;
+
+    size_t flen = strlen ( tmp );
+    while ( flen > 3 && tmp[ flen - 1 ] == '\\' )
+        tmp[ --flen ] = '\0';
+
+    const char* separator = strchr ( tmp, '\\' );
+    if ( !separator || !separator[ 1 ] )
+        return false;
+    if ( is_reg )
+    {
+        if ( sv_strncasecmp ( tmp, "HKEY_CURRENT_USER\\", 18 ) != 0
+             && sv_strncasecmp ( tmp, "HKEY_LOCAL_MACHINE\\", 19 ) != 0
+             && sv_strncasecmp ( tmp, "{{p|wow64}}\\", 12 ) != 0 )
+            return false;
+        if ( sv_strcasecmp ( separator + 1, "Software" ) == 0 )
+            return false;
+    }
+    else
+    {
+        const char* rest   = separator + 1;
+        bool        drive  = separator == tmp + 2 && isalpha ( (unsigned char) tmp[ 0 ] ) && tmp[ 1 ] == ':';
+        bool        rooted = tmp[ 0 ] == '{' && tmp[ 1 ] == '{' && strstr ( tmp, "}}" ) == separator - 2;
+        if ( !( drive || rooted ) || strchr ( rest, ':' ) || strcmp ( rest, "*" ) == 0 || strcmp ( rest, "**" ) == 0
+             || strcmp ( rest, "*.*" ) == 0 || strcmp ( rest, "." ) == 0 || strcmp ( rest, "{{p|uid}}" ) == 0
+             || sv_strncasecmp ( tmp, "{{p|uid}}", 9 ) == 0 || sv_strncasecmp ( tmp, "{{p|username}}", 14 ) == 0
+             || sv_strncasecmp ( tmp, "{{p|hkcu}}", 10 ) == 0 || sv_strncasecmp ( tmp, "{{p|hklm}}", 10 ) == 0
+             || sv_strncasecmp ( tmp, "{{p|wow64}}", 11 ) == 0 || sv_is_pure_config_template ( tmp ) )
+            return false;
+    }
+
+    sv_strlcpy ( out, tmp, cap );
+    return out[ 0 ] != '\0';
+}
+
+// GSM does not separate settings from gameplay. Use it for names and only
+// add paths with evidence of a save, never an untagged registry or engine root.
+static bool plausible_gsm_save ( const char* tpl )
+{
+    const char* leaf = sv_path_basename ( tpl );
+    if ( !leaf || sv_strcasecmp ( leaf, "-userprefs.save" ) == 0 || sv_strcasestr ( leaf, "config" )
+         || sv_strcasestr ( leaf, "setting" ) || sv_strcasestr ( leaf, "option" )
+         || sv_strcasestr ( leaf, "preference" ) || sv_strcasestr ( leaf, "graphic" )
+         || sv_strcasestr ( leaf, "controlmap" ) )
+        return false;
+    static const char* const exts[] = { ".sav", ".sav.bak", ".rpgsave", ".rvdata2", ".rxdata", ".sol", ".ess" };
+    static const char* const dirs[] = { "profiles", "profile", "userprofiles", "worlds", "wgs", "remote" };
+    for ( size_t i = 0; i < sizeof ( exts ) / sizeof ( exts[ 0 ] ); ++i )
+        if ( str_ends_with_ci ( leaf, exts[ i ] ) )
+            return true;
+    for ( size_t i = 0; i < sizeof ( dirs ) / sizeof ( dirs[ 0 ] ); ++i )
+        if ( sv_strcasecmp ( leaf, dirs[ i ] ) == 0 )
+            return true;
+    return sv_strcasestr ( leaf, "save" ) || sv_strcasestr ( leaf, "progress" )
+        || sv_strcasestr ( tpl, "\\savegames\\" ) || sv_strcasestr ( tpl, "\\savedata\\" )
+        || sv_strcasestr ( tpl, "\\saves\\" ) || sv_strcasestr ( tpl, "\\remote\\" );
+}
+
+static uint16_t rd_le16 ( const uint8_t* p )
+{
+    return (uint16_t) p[ 0 ] | ( (uint16_t) p[ 1 ] << 8 );
+}
+
+static uint32_t rd_le32 ( const uint8_t* p )
+{
+    return (uint32_t) p[ 0 ] | ( (uint32_t) p[ 1 ] << 8 ) | ( (uint32_t) p[ 2 ] << 16 ) | ( (uint32_t) p[ 3 ] << 24 );
+}
+
+static bool download_gsm_sqlite_via_range ( const char* out_sqlite_path, char* err_buf, size_t err_cap )
+{
+    const SvHttpHeader api_hdrs[] = {
+        { "User-Agent", "SaveVault/1.3.0" },
+        { "Accept", "application/json" },
+    };
+    SvHttpResponse rel_resp = { 0 };
+    if ( !sv_http_request (
+             "GET",
+             "https://api.github.com/repos/dyang886/Game-Save-Manager/releases/latest",
+             api_hdrs,
+             2,
+             nullptr,
+             0,
+             &rel_resp
+         )
+         || rel_resp.status_code != 200 || !rel_resp.body )
+    {
+        if ( err_buf && err_cap )
+            snprintf ( err_buf, err_cap, "GSM release API HTTP %d", rel_resp.status_code );
+        sv_http_response_free ( &rel_resp );
+        return false;
+    }
+
+    cJSON* root = cJSON_ParseWithLength ( rel_resp.body, rel_resp.body_len );
+    sv_http_response_free ( &rel_resp );
+    if ( !root )
+        return false;
+
+    char     zip_url[ 1024 ] = "";
+    uint64_t zip_size        = 0;
+    cJSON*   assets          = cJSON_GetObjectItemCaseSensitive ( root, "assets" );
+    cJSON*   asset           = nullptr;
+    cJSON_ArrayForEach ( asset, assets )
+    {
+        cJSON* name = cJSON_GetObjectItemCaseSensitive ( asset, "name" );
+        cJSON* url  = cJSON_GetObjectItemCaseSensitive ( asset, "browser_download_url" );
+        cJSON* sz   = cJSON_GetObjectItemCaseSensitive ( asset, "size" );
+        if ( cJSON_IsString ( name ) && name->valuestring && str_ends_with_ci ( name->valuestring, ".zip" )
+             && cJSON_IsString ( url ) && url->valuestring && cJSON_IsNumber ( sz ) && sz->valuedouble > 65536.0 )
+        {
+            sv_strlcpy ( zip_url, url->valuestring, sizeof ( zip_url ) );
+            zip_size = (uint64_t) sz->valuedouble;
+            break;
+        }
+    }
+    cJSON_Delete ( root );
+    if ( !zip_url[ 0 ] || zip_size < 1024 )
+        return false;
+
+    uint64_t tail_len = zip_size < 131072ULL ? zip_size : 131072ULL;
+    char     range_hdr[ 96 ];
+    snprintf (
+        range_hdr,
+        sizeof ( range_hdr ),
+        "bytes=%llu-%llu",
+        (unsigned long long) ( zip_size - tail_len ),
+        (unsigned long long) ( zip_size - 1 )
+    );
+    const SvHttpHeader tail_hdrs[] = {
+        { "User-Agent", "SaveVault/1.3.0" },
+        { "Range", range_hdr },
+    };
+    SvHttpResponse tail_resp = { 0 };
+    if ( !sv_http_request ( "GET", zip_url, tail_hdrs, 2, nullptr, 0, &tail_resp )
+         || ( tail_resp.status_code != 206 && tail_resp.status_code != 200 ) || tail_resp.body_len < 22 )
+    {
+        sv_http_response_free ( &tail_resp );
+        return false;
+    }
+
+    const uint8_t* tail     = (const uint8_t*) tail_resp.body;
+    int64_t        eocd_pos = -1;
+    for ( int64_t i = (int64_t) tail_resp.body_len - 22; i >= 0; --i )
+    {
+        if ( tail[ i ] == 'P' && tail[ i + 1 ] == 'K' && tail[ i + 2 ] == 5 && tail[ i + 3 ] == 6 )
+        {
+            eocd_pos = i;
+            break;
+        }
+    }
+    if ( eocd_pos < 0 )
+    {
+        sv_http_response_free ( &tail_resp );
+        return false;
+    }
+    uint32_t cd_size   = rd_le32 ( tail + eocd_pos + 12 );
+    uint32_t cd_offset = rd_le32 ( tail + eocd_pos + 16 );
+    sv_http_response_free ( &tail_resp );
+    if ( cd_size == 0 || cd_size > 16 * 1024 * 1024 )
+        return false;
+
+    snprintf ( range_hdr, sizeof ( range_hdr ), "bytes=%u-%u", cd_offset, cd_offset + cd_size - 1 );
+    SvHttpResponse cd_resp = { 0 };
+    if ( !sv_http_request ( "GET", zip_url, tail_hdrs, 2, nullptr, 0, &cd_resp )
+         || ( cd_resp.status_code != 206 && cd_resp.status_code != 200 ) || cd_resp.body_len < 46 )
+    {
+        sv_http_response_free ( &cd_resp );
+        return false;
+    }
+
+    bool     found_db   = false;
+    uint16_t db_method  = 0;
+    uint32_t db_comp_sz = 0;
+    uint32_t db_lfh_off = 0;
+
+    const uint8_t* cd  = (const uint8_t*) cd_resp.body;
+    size_t         pos = 0;
+    while ( pos + 46 <= cd_resp.body_len )
+    {
+        if ( !( cd[ pos ] == 'P' && cd[ pos + 1 ] == 'K' && cd[ pos + 2 ] == 1 && cd[ pos + 3 ] == 2 ) )
+            break;
+        uint16_t method    = rd_le16 ( cd + pos + 10 );
+        uint32_t comp_sz   = rd_le32 ( cd + pos + 20 );
+        uint32_t uncomp_sz = rd_le32 ( cd + pos + 24 );
+        uint16_t fn_len    = rd_le16 ( cd + pos + 28 );
+        uint16_t ex_len    = rd_le16 ( cd + pos + 30 );
+        uint16_t cm_len    = rd_le16 ( cd + pos + 32 );
+        uint32_t lfh_off   = rd_le32 ( cd + pos + 42 );
+        if ( pos + 46 + fn_len > cd_resp.body_len )
+            break;
+        if ( uncomp_sz > 0 && fn_len < SV_MAX_PATH )
+        {
+            char fn[ SV_MAX_PATH ];
+            memcpy ( fn, cd + pos + 46, fn_len );
+            fn[ fn_len ] = '\0';
+            for ( char* c = fn; *c; ++c )
+            {
+                if ( *c == '\\' )
+                    *c = '/';
+            }
+            if ( str_ends_with_ci ( fn, "database/database.db" ) )
+            {
+                found_db   = true;
+                db_method  = method;
+                db_comp_sz = comp_sz;
+                db_lfh_off = lfh_off;
+                break;
+            }
+        }
+        pos += 46u + fn_len + ex_len + cm_len;
+    }
+    sv_http_response_free ( &cd_resp );
+    if ( !found_db || db_comp_sz == 0 || db_comp_sz > 64 * 1024 * 1024 )
+        return false;
+
+    snprintf ( range_hdr, sizeof ( range_hdr ), "bytes=%u-%u", db_lfh_off, db_lfh_off + db_comp_sz + 512u );
+    SvHttpResponse blob_resp = { 0 };
+    if ( !sv_http_request ( "GET", zip_url, tail_hdrs, 2, nullptr, 0, &blob_resp )
+         || ( blob_resp.status_code != 206 && blob_resp.status_code != 200 ) || blob_resp.body_len < 30 )
+    {
+        sv_http_response_free ( &blob_resp );
+        return false;
+    }
+
+    const uint8_t* b = (const uint8_t*) blob_resp.body;
+    if ( !( b[ 0 ] == 'P' && b[ 1 ] == 'K' && b[ 2 ] == 3 && b[ 3 ] == 4 ) )
+    {
+        sv_http_response_free ( &blob_resp );
+        return false;
+    }
+    uint16_t lfn_len = rd_le16 ( b + 26 );
+    uint16_t lex_len = rd_le16 ( b + 28 );
+    size_t   data_st = 30u + lfn_len + lex_len;
+    if ( data_st + db_comp_sz > blob_resp.body_len )
+    {
+        sv_http_response_free ( &blob_resp );
+        return false;
+    }
+
+    bool ok = false;
+    if ( db_method == 0 )
+    {
+        ok = sv_write_entire_file ( out_sqlite_path, b + data_st, db_comp_sz );
+    }
+    else if ( db_method == 8 )
+    {
+        size_t out_len = 0;
+        void*  infl    = tinfl_decompress_mem_to_heap ( b + data_st, db_comp_sz, &out_len, 0 );
+        if ( infl && out_len > 16 && memcmp ( infl, "SQLite format 3", 15 ) == 0 )
+            ok = sv_write_entire_file ( out_sqlite_path, infl, out_len );
+        free ( infl );
+    }
+    sv_http_response_free ( &blob_resp );
+    return ok;
+}
+
+static bool is_chinese_name ( const char* title )
+{
+    wchar_t wide[ SV_MAX_NAME ] = { 0 };
+    if ( title )
+        sv_utf8_to_wide_buf ( title, wide, SV_MAX_NAME );
+    for ( const wchar_t* p = wide; *p; ++p )
+        if ( *p >= 0x4E00 && *p <= 0x9FFF )
+            return true;
+    return false;
+}
+
+static bool import_gsm_sqlite_into_db ( const char* sqlite_path, SvGameDb* out_db )
+{
+    sv_gamedb_init ( out_db );
+    HMODULE hsql = LoadLibraryExW ( L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32 );
+    if ( !hsql )
+        return false;
+
+    typedef struct sqlite3      sqlite3;
+    typedef struct sqlite3_stmt sqlite3_stmt;
+    typedef int ( *fn_open_v2 ) ( const char*, sqlite3**, int, const char* );
+    typedef int ( *fn_prepare_v2 ) ( sqlite3*, const char*, int, sqlite3_stmt**, const char** );
+    typedef int ( *fn_step ) ( sqlite3_stmt* );
+    typedef const unsigned char* ( *fn_col_text ) ( sqlite3_stmt*, int );
+    typedef int ( *fn_finalize ) ( sqlite3_stmt* );
+    typedef int ( *fn_close ) ( sqlite3* );
+
+    fn_open_v2    p_open     = (fn_open_v2) (void*) GetProcAddress ( hsql, "sqlite3_open_v2" );
+    fn_prepare_v2 p_prepare  = (fn_prepare_v2) (void*) GetProcAddress ( hsql, "sqlite3_prepare_v2" );
+    fn_step       p_step     = (fn_step) (void*) GetProcAddress ( hsql, "sqlite3_step" );
+    fn_col_text   p_col_text = (fn_col_text) (void*) GetProcAddress ( hsql, "sqlite3_column_text" );
+    fn_finalize   p_finalize = (fn_finalize) (void*) GetProcAddress ( hsql, "sqlite3_finalize" );
+    fn_close      p_close    = (fn_close) (void*) GetProcAddress ( hsql, "sqlite3_close" );
+
+    if ( !p_open || !p_prepare || !p_step || !p_col_text || !p_finalize || !p_close )
+    {
+        FreeLibrary ( hsql );
+        return false;
+    }
+
+    sqlite3* sdb = nullptr;
+    if ( p_open ( sqlite_path, &sdb, 0x00000001 /* SQLITE_OPEN_READONLY */, nullptr ) != 0 || !sdb )
+    {
+        if ( sdb )
+            p_close ( sdb );
+        FreeLibrary ( hsql );
+        return false;
+    }
+
+    sqlite3_stmt* stmt = nullptr;
+    const char*   sql  = "SELECT title, CAST(wiki_page_id AS TEXT), install_folder, "
+                         "CAST(steam_id AS TEXT), CAST(gog_id AS TEXT), save_location, platform, zh_CN FROM games";
+    if ( p_prepare ( sdb, sql, -1, &stmt, nullptr ) != 0 || !stmt )
+    {
+        p_close ( sdb );
+        FreeLibrary ( hsql );
+        return false;
+    }
+
+    size_t       cap = 4096;
+    size_t       cnt = 0;
+    SvGameEntry* arr = (SvGameEntry*) calloc ( cap, sizeof ( SvGameEntry ) );
+    if ( !arr )
+    {
+        p_finalize ( stmt );
+        p_close ( sdb );
+        FreeLibrary ( hsql );
+        return false;
+    }
+
+    int step = 0;
+    while ( ( step = p_step ( stmt ) ) == 100 /* SQLITE_ROW */ )
+    {
+        const char* title       = (const char*) p_col_text ( stmt, 0 );
+        const char* inst_folder = (const char*) p_col_text ( stmt, 2 );
+        const char* steam_id    = (const char*) p_col_text ( stmt, 3 );
+        const char* gog_id      = (const char*) p_col_text ( stmt, 4 );
+        const char* save_loc    = (const char*) p_col_text ( stmt, 5 );
+        const char* plat_json   = (const char*) p_col_text ( stmt, 6 );
+        const char* zh_cn       = (const char*) p_col_text ( stmt, 7 );
+
+        if ( !title || !title[ 0 ] || !save_loc || !save_loc[ 0 ] )
+            continue;
+        if ( steam_id && steam_id[ 0 ] && sv_names_is_excluded ( steam_id ) )
+            continue;
+
+        SvGameEntry cur = { 0 };
+        sv_strlist_init ( &cur.win_templates );
+        sv_strlist_init ( &cur.reg_templates );
+        sv_strlist_init ( &cur.exe_names );
+
+        sv_names_clean_en ( title, cur.title, sizeof ( cur.title ) );
+        if ( !cur.title[ 0 ] )
+            continue;
+
+        if ( steam_id && isdigit ( (unsigned char) steam_id[ 0 ] ) )
+            sv_strlcpy ( cur.steam_id, steam_id, sizeof ( cur.steam_id ) );
+        if ( gog_id && *gog_id && gog_id[ strspn ( gog_id, "0123456789" ) ] == '\0' )
+            sv_strlcpy ( cur.gog_id, gog_id, sizeof ( cur.gog_id ) );
+        if ( inst_folder && inst_folder[ 0 ] )
+            sv_strlcpy ( cur.install_folder, inst_folder, sizeof ( cur.install_folder ) );
+
+        if ( is_chinese_name ( zh_cn ) && strcmp ( cur.steam_id, "304430" ) != 0 )
+            sv_names_clean_zh ( zh_cn, cur.title, cur.zh_cn, sizeof ( cur.zh_cn ) );
+
+        if ( plat_json && plat_json[ 0 ] == '[' )
+        {
+            cJSON* pj = cJSON_Parse ( plat_json );
+            if ( cJSON_IsArray ( pj ) && cJSON_GetArraySize ( pj ) > 0 )
+            {
+                cJSON* p0 = cJSON_GetArrayItem ( pj, 0 );
+                if ( cJSON_IsString ( p0 ) && p0->valuestring )
+                    sv_strlcpy ( cur.platform, p0->valuestring, sizeof ( cur.platform ) );
+            }
+            cJSON_Delete ( pj );
+        }
+
+        cJSON* sl = cJSON_Parse ( save_loc );
+        if ( cJSON_IsObject ( sl ) )
+        {
+            cJSON* win_arr = cJSON_GetObjectItemCaseSensitive ( sl, "win" );
+            cJSON* item    = nullptr;
+            cJSON_ArrayForEach ( item, win_arr )
+            {
+                if ( cJSON_IsString ( item ) && item->valuestring )
+                {
+                    char conv[ SV_MAX_PATH ];
+                    if ( convert_gsm_tpl_to_sv ( item->valuestring, false, conv, sizeof ( conv ) )
+                         && plausible_gsm_save ( conv ) )
+                        sv_strlist_push_unique_ci ( &cur.win_templates, conv );
+                }
+            }
+            cJSON* reg_arr = cJSON_GetObjectItemCaseSensitive ( sl, "reg" );
+            cJSON_ArrayForEach ( item, reg_arr )
+            {
+                if ( cJSON_IsString ( item ) && item->valuestring )
+                {
+                    char conv[ SV_MAX_PATH ];
+                    if ( convert_gsm_tpl_to_sv ( item->valuestring, true, conv, sizeof ( conv ) )
+                         && plausible_gsm_save ( conv ) )
+                        sv_strlist_push_unique_ci ( &cur.reg_templates, conv );
+                }
+            }
+        }
+        cJSON_Delete ( sl );
+
+        cur.auto_monitor = true;
+        canonicalize_entry_identity ( &cur );
+        sanitize_non_custom_entry_templates ( &cur );
+        if ( cnt == cap )
+        {
+            size_t       next_cap = cap * 2;
+            SvGameEntry* next     = (SvGameEntry*) realloc ( arr, next_cap * sizeof ( SvGameEntry ) );
+            if ( !next )
+            {
+                sv_game_entry_free ( &cur );
+                break;
+            }
+            arr = next;
+            cap = next_cap;
+        }
+        arr[ cnt++ ] = cur;
+    }
+
+    p_finalize ( stmt );
+    p_close ( sdb );
+    FreeLibrary ( hsql );
+
+    if ( step != 101 /* SQLITE_DONE */ || cnt == 0 )
+    {
+        sv_game_entries_free ( arr, cnt );
+        return false;
+    }
+    out_db->entries = arr;
+    out_db->count   = cnt;
+    return true;
+}
+
+static bool append_db_move ( SvGameDb* dst, SvGameDb* src )
+{
+    if ( !src || src->count == 0 )
+        return true;
+    SvGameEntry* next = (SvGameEntry*) realloc ( dst->entries, ( dst->count + src->count ) * sizeof ( SvGameEntry ) );
+    if ( !next )
+        return false;
+    dst->entries = next;
+    memcpy ( dst->entries + dst->count, src->entries, src->count * sizeof ( SvGameEntry ) );
+    dst->count += src->count;
+    free ( src->entries );
+    src->entries = nullptr;
+    src->count   = 0;
+    return true;
+}
+
+bool sv_gamedb_update_multi_source (
+    SvGameDb*   db,
+    const char* out_svdb_path,
+    size_t*     out_sources_ok,
+    size_t*     out_merged_dups,
+    char*       err_buf,
+    size_t      err_cap
+)
+{
+    if ( out_sources_ok )
+        *out_sources_ok = 0;
+    if ( out_merged_dups )
+        *out_merged_dups = 0;
+    if ( err_buf && err_cap )
+        err_buf[ 0 ] = '\0';
+    if ( !db )
+        return false;
+
+    char appdata[ SV_MAX_PATH ], yaml_tmp[ SV_MAX_PATH ], gsm_tmp[ SV_MAX_PATH ];
+    sv_get_appdata_dir ( appdata, sizeof ( appdata ) );
+    sv_ensure_dir ( appdata );
+    sv_path_join ( yaml_tmp, sizeof ( yaml_tmp ), appdata, "manifest_ludu.tmp.yaml" );
+    sv_path_join ( gsm_tmp, sizeof ( gsm_tmp ), appdata, "gsm_upstream.tmp.db" );
+
+    // 1. Load existing SVDB first so verified official zh_cn titles take priority
+    SvGameDb base_db;
+    sv_gamedb_init ( &base_db );
+    if ( out_svdb_path && out_svdb_path[ 0 ] && sv_file_exists ( out_svdb_path )
+         && !read_svdb ( &base_db, out_svdb_path ) )
+    {
+        if ( err_buf && err_cap )
+            sv_strlcpy ( err_buf, "Unable to read existing game database", err_cap );
+        return false;
+    }
+
+    size_t sources_ok      = 0;
+    char   ludu_err[ 128 ] = "";
+    char   gsm_err[ 128 ]  = "";
+
+    // 2. Source A: Ludusavi manifest.yaml
+    SvGameDb ludu_db;
+    sv_gamedb_init ( &ludu_db );
+    int         sc       = 0;
+    const char* ludu_url = "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml";
+    if ( sv_http_download_to_file ( ludu_url, nullptr, 0, yaml_tmp, &sc, ludu_err, sizeof ( ludu_err ) ) )
+    {
+        if ( sv_gamedb_import_manifest_yaml ( &ludu_db, yaml_tmp, nullptr ) && ludu_db.count > 0 )
+            ++sources_ok;
+        else if ( !ludu_err[ 0 ] )
+            sv_strlcpy ( ludu_err, "Ludusavi manifest parse failed", sizeof ( ludu_err ) );
+    }
+    sv_remove_tree ( yaml_tmp );
+
+    // 3. Source B: dyang886/Game-Save-Manager upstream database
+    SvGameDb gsm_db;
+    sv_gamedb_init ( &gsm_db );
+    if ( download_gsm_sqlite_via_range ( gsm_tmp, gsm_err, sizeof ( gsm_err ) ) )
+    {
+        if ( import_gsm_sqlite_into_db ( gsm_tmp, &gsm_db ) && gsm_db.count > 0 )
+            ++sources_ok;
+        else if ( !gsm_err[ 0 ] )
+            sv_strlcpy ( gsm_err, "GSM SQLite parse failed", sizeof ( gsm_err ) );
+    }
+    sv_remove_tree ( gsm_tmp );
+
+    if ( sources_ok == 0 )
+    {
+        if ( err_buf && err_cap )
+        {
+            snprintf (
+                err_buf,
+                err_cap,
+                "Ludusavi(%s); GSM(%s)",
+                ludu_err[ 0 ] ? ludu_err : "failed",
+                gsm_err[ 0 ] ? gsm_err : "failed"
+            );
+        }
+        sv_gamedb_free ( &base_db );
+        sv_gamedb_free ( &ludu_db );
+        sv_gamedb_free ( &gsm_db );
+        return false;
+    }
+
+    SvGameDb builtin_db;
+    sv_gamedb_init ( &builtin_db );
+    load_builtin_games ( &builtin_db );
+
+    SvGameDb combined      = base_db;
+    bool     appended      = builtin_db.count && append_db_move ( &combined, &ludu_db );
+    size_t   primary_count = combined.count;
+    appended = appended && append_db_move ( &combined, &builtin_db ) && append_db_move ( &combined, &gsm_db );
+    sv_gamedb_free ( &ludu_db );
+    sv_gamedb_free ( &gsm_db );
+    sv_gamedb_free ( &builtin_db );
+
+    size_t merged_dups = appended ? deduplicate_sources ( &combined, primary_count ) : SIZE_MAX;
+    if ( merged_dups == SIZE_MAX )
+    {
+        if ( err_buf && err_cap )
+            sv_strlcpy ( err_buf, "Unable to merge game databases", err_cap );
+        sv_gamedb_free ( &combined );
+        return false;
+    }
+
+    // Prune any Steam entries known to be pure online / non-games in local names cache
+    size_t w = 0;
+    for ( size_t i = 0; i < combined.count; ++i )
+    {
+        if ( combined.entries[ i ].steam_id[ 0 ] && sv_names_is_excluded ( combined.entries[ i ].steam_id ) )
+        {
+            sv_game_entry_free ( &combined.entries[ i ] );
+            continue;
+        }
+        if ( w != i )
+            combined.entries[ w ] = combined.entries[ i ];
+        ++w;
+    }
+    combined.count = w;
+
+    if ( !combined.count || ( out_svdb_path && out_svdb_path[ 0 ] && !sv_gamedb_save ( &combined, out_svdb_path ) ) )
+    {
+        if ( err_buf && err_cap )
+            sv_strlcpy ( err_buf, "Unable to save game database", err_cap );
+        sv_gamedb_free ( &combined );
+        return false;
+    }
+
+    sv_gamedb_free ( db );
+    *db = combined;
+    if ( out_sources_ok )
+        *out_sources_ok = sources_ok;
+    if ( out_merged_dups )
+        *out_merged_dups = merged_dups;
+    return db->count > 0;
 }
 
 // ======================================================================
@@ -1781,7 +3234,7 @@ static const char* lookup_placeholder (
     }
     if ( strcmp ( ph_lower, "{{p|userprofile/appdata/locallow}}" ) == 0 )
     {
-        get_env_dir ( "USERPROFILE", "AppData\\LocalLow", buf, cap );
+        get_env_dir ( nullptr, "AppData\\LocalLow", buf, cap );
         return buf[ 0 ] ? buf : nullptr;
     }
     if ( strcmp ( ph_lower, "{{p|appdata}}" ) == 0 )
@@ -2502,11 +3955,6 @@ static bool clone_entry_and_resolve (
         }
     }
 
-    if ( out->entry.is_installed )
-    {
-        sv_discover_game_exes ( out->entry.install_path, &out->entry.exe_names );
-    }
-
     if ( mon_disabled && sv_strlist_contains_ci ( mon_disabled, out->entry.id ) )
     {
         out->entry.auto_monitor = false;
@@ -2520,10 +3968,13 @@ static bool clone_entry_and_resolve (
     size_t          all_cnt = 0;
     for ( size_t i = 0; i < out->entry.win_templates.count; ++i )
     {
+        const char* wtpl = out->entry.win_templates.items[ i ];
+        if ( !out->entry.install_path[ 0 ] && sv_strcasestr ( wtpl, "{{p|game}}" ) != nullptr )
+            continue;
         SvResolvedPath* sub     = nullptr;
         size_t          sub_cnt = 0;
         resolve_template_paths_internal (
-            out->entry.win_templates.items[ i ],
+            wtpl,
             false,
             !is_custom_entry,
             out->entry.install_path,
@@ -2583,7 +4034,7 @@ static bool clone_entry_and_resolve (
             {
                 if ( i == j )
                     continue;
-                if ( strcmp ( all[ i ].resolved, all[ j ].resolved ) == 0 )
+                if ( sv_strcasecmp ( all[ i ].resolved, all[ j ].resolved ) == 0 )
                     drop = j < i;
                 else
                     drop = resolved_path_nested ( &all[ i ], &all[ j ] );
@@ -2603,6 +4054,11 @@ static bool clone_entry_and_resolve (
         free ( all );
         sv_game_entry_free ( &out->entry );
         return false;
+    }
+
+    if ( out->entry.is_installed )
+    {
+        sv_discover_game_exes ( out->entry.install_path, &out->entry.exe_names );
     }
 
     for ( size_t i = 0; i < all_cnt; ++i )
@@ -2731,7 +4187,7 @@ static bool steam_userdata_app_skipped ( const char* appid )
     for ( const char* p = appid; *p; ++p )
         if ( *p < '0' || *p > '9' )
             return true;
-    return false;
+    return sv_names_is_excluded ( appid );
 }
 
 static bool is_numeric_uid_dir ( const char* name )
@@ -3124,6 +4580,114 @@ void sv_scan_games (
 
     sv_strlist_free ( &mon_en );
     sv_strlist_free ( &mon_dis );
+
+    // Canonically deduplicate final detected games by entry.id, steam_id, or overlapping resolved save paths
+    for ( size_t i = 0; i < cnt; ++i )
+    {
+        SvDetectedGame* a        = &res[ i ];
+        bool            a_custom = a->entry.is_custom || sv_strncasecmp ( a->entry.id, "custom_", 7 ) == 0
+                                || sv_strncasecmp ( a->entry.id, "custom:", 7 ) == 0;
+        for ( size_t j = i + 1; j < cnt; )
+        {
+            SvDetectedGame* b        = &res[ j ];
+            bool            b_custom = b->entry.is_custom || sv_strncasecmp ( b->entry.id, "custom_", 7 ) == 0
+                                    || sv_strncasecmp ( b->entry.id, "custom:", 7 ) == 0;
+            bool            same     = ( a->entry.id[ 0 ] && sv_strcasecmp ( a->entry.id, b->entry.id ) == 0 );
+            if ( !same && !a_custom && !b_custom )
+            {
+                if ( a->entry.steam_id[ 0 ] && b->entry.steam_id[ 0 ]
+                     && strcmp ( a->entry.steam_id, b->entry.steam_id ) == 0 )
+                {
+                    same = true;
+                }
+                else if ( !dedup_entries_conflict ( &a->entry, &b->entry ) )
+                {
+                    for ( size_t pa = 0; pa < a->path_count && !same; ++pa )
+                    {
+                        if ( a->paths[ pa ].type == SV_PATH_REG )
+                            continue;
+                        for ( size_t pb = 0; pb < b->path_count; ++pb )
+                        {
+                            if ( b->paths[ pb ].type == SV_PATH_REG )
+                                continue;
+                            if ( resolved_path_nested ( &a->paths[ pa ], &b->paths[ pb ] )
+                                 || resolved_path_nested ( &b->paths[ pb ], &a->paths[ pa ] ) )
+                            {
+                                same = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ( same )
+            {
+                merge_game_entry_into ( &a->entry, &b->entry, false );
+                if ( !a->entry.is_installed && b->entry.is_installed )
+                {
+                    a->entry.is_installed = true;
+                    sv_strlcpy ( a->entry.install_path, b->entry.install_path, sizeof ( a->entry.install_path ) );
+                }
+                if ( !a->latest_backup_str[ 0 ] && b->latest_backup_str[ 0 ] )
+                    sv_strlcpy ( a->latest_backup_str, b->latest_backup_str, sizeof ( a->latest_backup_str ) );
+                if ( b->latest_mtime_ms > a->latest_mtime_ms )
+                    a->latest_mtime_ms = b->latest_mtime_ms;
+                a->running_now = a->running_now || b->running_now;
+
+                for ( size_t pb = 0; pb < b->path_count; ++pb )
+                {
+                    const SvResolvedPath* cand   = &b->paths[ pb ];
+                    bool                  nested = false;
+                    for ( size_t pa = 0; pa < a->path_count; ++pa )
+                    {
+                        if ( cand->type == SV_PATH_REG && a->paths[ pa ].type == SV_PATH_REG )
+                        {
+                            if ( sv_strcasecmp ( cand->resolved, a->paths[ pa ].resolved ) == 0 )
+                            {
+                                nested = true;
+                                break;
+                            }
+                        }
+                        else if ( resolved_path_nested ( cand, &a->paths[ pa ] ) )
+                        {
+                            nested = true;
+                            break;
+                        }
+                        else if ( resolved_path_nested ( &a->paths[ pa ], cand ) )
+                        {
+                            a->paths[ pa ] = *cand;
+                            nested         = true;
+                            break;
+                        }
+                    }
+                    if ( !nested )
+                    {
+                        SvResolvedPath* next_p =
+                            (SvResolvedPath*) realloc ( a->paths, ( a->path_count + 1 ) * sizeof ( SvResolvedPath ) );
+                        if ( next_p )
+                        {
+                            a->paths                    = next_p;
+                            a->paths[ a->path_count++ ] = *cand;
+                        }
+                    }
+                }
+                uint64_t total_sz = 0;
+                for ( size_t pa = 0; pa < a->path_count; ++pa )
+                    total_sz += a->paths[ pa ].size_bytes;
+                a->save_size = total_sz;
+
+                sv_game_entry_free ( &b->entry );
+                free ( b->paths );
+                memmove ( res + j, res + j + 1, ( cnt - j - 1 ) * sizeof ( SvDetectedGame ) );
+                --cnt;
+            }
+            else
+            {
+                ++j;
+            }
+        }
+    }
 
     cnt = sv_names_prune_excluded ( res, cnt );
     sv_names_apply ( res, cnt );

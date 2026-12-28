@@ -624,7 +624,7 @@ static cJSON* load_json_file ( const char* path )
     char* text = nullptr;
     if ( !sv_file_exists ( path ) || !sv_read_entire_file ( path, &text, nullptr ) )
         return nullptr;
-    cJSON* j = cJSON_Parse ( text );
+    cJSON* j = sv_json_parse ( text, 0 );
     free ( text );
     return j;
 }
@@ -1382,7 +1382,7 @@ bool sv_launcher_find_compat_pfx ( const SvLauncherInfo* info, const char* steam
     return false;
 }
 
-static bool is_helper_exe ( const char* name )
+bool sv_is_ignored_helper_exe ( const char* name )
 {
     static const char* const bad[] = {
         "unins",
@@ -1399,6 +1399,10 @@ static bool is_helper_exe ( const char* name )
         "dotnet",
         "installer",
         "launcher_helper",
+        "python.exe",
+        "pythonw.exe",
+        "crs-handler",
+        "node.exe",
         nullptr
     };
     for ( size_t i = 0; bad[ i ]; ++i )
@@ -1437,7 +1441,7 @@ static void discover_exes_rec ( const char* dir, SvStrList* out_exes, int depth 
             size_t len        = strlen ( ent->d_name );
             bool   is_win_exe = ( len > 4 && sv_strcasecmp ( ent->d_name + len - 4, ".exe" ) == 0 );
             bool is_elf_exec  = ( !strchr ( ent->d_name, '.' ) && ( st.st_mode & S_IXUSR ) != 0 && st.st_size > 65536 );
-            if ( ( is_win_exe || is_elf_exec ) && !is_helper_exe ( ent->d_name ) )
+            if ( ( is_win_exe || is_elf_exec ) && !sv_is_ignored_helper_exe ( ent->d_name ) )
             {
                 sv_strlist_push_unique_ci ( out_exes, ent->d_name );
             }

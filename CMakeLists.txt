@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GameSaver VERSION 1.2.0 LANGUAGES C RC)
+project(GameSaver VERSION 1.3.0 LANGUAGES C RC)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,6 +36,7 @@ add_library(sv_core STATIC
     src/core/sv_agent_ipc.c
 )
 target_include_directories(sv_core PUBLIC src/core third_party)
+target_include_directories(sv_core PRIVATE data)
 target_compile_options(sv_core PRIVATE -O2 -Wall -Wextra -Wno-unused-function)
 target_link_libraries(sv_core PUBLIC
     kernel32 user32 shell32 advapi32 ole32 uuid comdlg32
@@ -53,10 +54,24 @@ add_executable(GameSaver WIN32
 target_include_directories(GameSaver PRIVATE src/ui src/core third_party)
 target_compile_options(GameSaver PRIVATE "$<$<COMPILE_LANGUAGE:C>:-O2>" "$<$<COMPILE_LANGUAGE:C>:-Wall>" "$<$<COMPILE_LANGUAGE:C>:-Wextra>" "$<$<COMPILE_LANGUAGE:C>:-municode>")
 target_link_options(GameSaver PRIVATE -s -municode -mwindows)
+set_property(SOURCE src/ui/savevault.rc APPEND PROPERTY OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/savevault.manifest")
+# Some MinGW GCC builds add a second resource #1 even when the RC embeds a manifest.
+# Keep the toolchain's other end files, and leave gs and the test runner untouched.
+if(MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" -dumpspecs OUTPUT_VARIABLE gcc_specs)
+    string(REGEX MATCH "\\*endfile:[\r\n]+[^\r\n]+" gcc_endfile "${gcc_specs}")
+    string(REPLACE "%{!shared:%:if-exists(default-manifest.o%s)}" "" gui_endfile "${gcc_endfile}")
+    if(NOT gui_endfile STREQUAL gcc_endfile)
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gui.specs" CONTENT "@gui_endfile@\n\n" @ONLY)
+        target_link_options(GameSaver PRIVATE "-specs=${CMAKE_CURRENT_BINARY_DIR}/gui.specs")
+    endif()
+endif()
 target_link_libraries(GameSaver PRIVATE
     sv_core d3d11 dxgi d2d1 dwrite dcomp dwmapi windowscodecs comctl32 uxtheme imm32
 )
 if(EXISTS "${CMAKE_SOURCE_DIR}/data/games_db.svdb")
+    set_property(TARGET GameSaver APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/data/games_db.svdb")
     add_custom_command(TARGET GameSaver POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:GameSaver>/data"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -70,6 +85,7 @@ add_executable(gamesaver_agent WIN32
     src/agent/agent_main.c
     src/agent/agent.rc
 )
+set_target_properties(gamesaver_agent PROPERTIES OUTPUT_NAME "gs")
 target_include_directories(gamesaver_agent PRIVATE src/core third_party)
 target_compile_options(gamesaver_agent PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Os>" "$<$<COMPILE_LANGUAGE:C>:-Wall>" "$<$<COMPILE_LANGUAGE:C>:-Wextra>" "$<$<COMPILE_LANGUAGE:C>:-municode>")
 target_link_options(gamesaver_agent PRIVATE -municode -mwindows -s)

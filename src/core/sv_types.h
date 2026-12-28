@@ -22,10 +22,10 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.2.0"
+#define SV_APP_VERSION "1.3.0"
 #endif
 #ifndef SV_APP_VERSION_TAG
-#define SV_APP_VERSION_TAG "v" SV_APP_VERSION
+#define SV_APP_VERSION_TAG "v1.3.0"
 #endif
 
 #define SV_MAX_PATH 1024
@@ -73,7 +73,7 @@ typedef enum SvSyncMode
 {
     SV_SYNC_INCREMENTAL   = 0,
     SV_SYNC_BIDIRECTIONAL = 1,
-    SV_SYNC_DOWNLOAD_ONLY = 2, // One-shot, never persisted as the default sync mode
+    SV_SYNC_DOWNLOAD_ONLY = 2, // Never upload, prune, or replace live files.
 } SvSyncMode;
 
 typedef enum SvScheduleType
@@ -84,9 +84,10 @@ typedef enum SvScheduleType
 
 typedef enum SvScheduleAction
 {
-    SV_SCHED_BACKUP_AND_UPLOAD = 0, // Local backup + upload only
-    SV_SCHED_CLOUD_UPLOAD_ONLY = 1, // Upload existing local backups only
-    SV_SCHED_CLOUD_SYNC_BIDIR  = 2, // Bidirectional cloud sync
+    SV_SCHED_BACKUP_AND_UPLOAD   = 0, // Local backup + upload only
+    SV_SCHED_CLOUD_UPLOAD_ONLY   = 1, // Upload existing local backups only
+    SV_SCHED_CLOUD_SYNC_BIDIR    = 2, // Bidirectional cloud sync
+    SV_SCHED_CLOUD_DOWNLOAD_ONLY = 3, // Download-only cloud sync
 } SvScheduleAction;
 
 typedef enum SvAutoBackupMode
@@ -235,10 +236,12 @@ typedef struct SvBackupVersion
     char              source_fingerprint[ 65 ]; // Hex fingerprint of source save content ("" for legacy backups)
     uint64_t          size_bytes;
     uint64_t          created_ms;
+    uint64_t          latest_save_mtime_ms;
     bool              is_permanent;
-    SvHashAlgo        hash_algo;       // SV_HASH_NONE for legacy backups without checksum
-    char              checksum[ 132 ]; // Hex digest of the whole version tree
-    int               verify_state;    // Session only: 0 = unchecked, 1 = OK, -1 = mismatch
+    bool              present_on_cloud; // Session only: seen while listing this sync's remote versions.
+    SvHashAlgo        hash_algo;        // SV_HASH_NONE for legacy backups without checksum
+    char              checksum[ 132 ];  // Hex digest of the whole version tree
+    int               verify_state;     // Session only: 0 = unchecked, 1 = OK, -1 = mismatch
     SvBackupPathMeta* paths;
     size_t            path_count;
 } SvBackupVersion;
@@ -275,6 +278,7 @@ typedef struct SvLauncherInfo
     SvStrList install_roots;     // e.g. D:\SteamLibrary\steamapps\common
     SvStrList installed_folders; // Pre-enumerated folder basenames under install_roots
     SvStrList installed_paths;   // Parallel: full path to each installed folder
+    SvStrList install_subdirs;   // First-level directories for matching game-relative save paths
     SvStrList steam_app_ids;     // Installed Steam AppIDs
     SvStrList steam_app_names;   // Parallel: Steam App names
     SvStrList steam_app_dirs;    // Parallel: full install dir path

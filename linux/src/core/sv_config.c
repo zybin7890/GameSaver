@@ -1,13 +1,16 @@
 #include "sv_config.h"
 
 #include "cJSON.h"
+#include "sv_agent_ipc.h"
 #include "sv_cloud.h"
 #include "sv_i18n.h"
 #include "sv_log.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 static void get_default_config_path ( char* out, size_t cap )
@@ -192,7 +195,15 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "theme" ) ) && cJSON_IsNumber ( it ) )
         cfg->theme = (SvThemeMode) it->valueint;
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "sync_mode" ) ) && cJSON_IsNumber ( it ) )
-        cfg->sync_mode = ( it->valueint == SV_SYNC_INCREMENTAL ) ? SV_SYNC_INCREMENTAL : SV_SYNC_BIDIRECTIONAL;
+    {
+        int sm = it->valueint;
+        if ( sm == SV_SYNC_DOWNLOAD_ONLY )
+            cfg->sync_mode = SV_SYNC_DOWNLOAD_ONLY;
+        else if ( sm == SV_SYNC_BIDIRECTIONAL )
+            cfg->sync_mode = SV_SYNC_BIDIRECTIONAL;
+        else
+            cfg->sync_mode = SV_SYNC_INCREMENTAL;
+    }
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "view_mode" ) ) && cJSON_IsNumber ( it ) )
         cfg->view_mode = ( it->valueint == SV_VIEW_LIST ) ? SV_VIEW_LIST : SV_VIEW_GRID;
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "sort_mode" ) ) && cJSON_IsNumber ( it ) )
@@ -230,7 +241,7 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "scheduled_action" ) ) && cJSON_IsNumber ( it ) )
     {
         int v = it->valueint;
-        if ( v >= SV_SCHED_BACKUP_AND_UPLOAD && v <= SV_SCHED_CLOUD_SYNC_BIDIR )
+        if ( v >= SV_SCHED_BACKUP_AND_UPLOAD && v <= SV_SCHED_CLOUD_DOWNLOAD_ONLY )
             cfg->scheduled_action = (SvScheduleAction) v;
     }
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "scheduled_anchor_unix" ) ) && cJSON_IsNumber ( it )
@@ -418,7 +429,7 @@ bool sv_config_load ( SvConfig* cfg, const char* path_override )
         sv_cloud_auto_resolve_modes ( cfg );
         return false;
     }
-    cJSON* root = cJSON_Parse ( text );
+    cJSON* root = sv_json_parse ( text, 0 );
     free ( text );
     if ( !root )
     {
@@ -430,20 +441,41 @@ bool sv_config_load ( SvConfig* cfg, const char* path_override )
     return ok;
 }
 
-bool sv_config_save ( const SvConfig* cfg, const char* path_override )
+// The user may edit settings while the background service is still syncing.
+// Update only the completion time of the same schedule, never a stale copy of the full config.
+static bool save_config_locked ( const SvConfig* cfg, const char* path, bool completion )
 {
-    if ( !cfg )
-        return false;
-    char path[ SV_MAX_PATH ];
-    if ( path_override && path_override[ 0 ] )
-        sv_strlcpy ( path, path_override, sizeof ( path ) );
-    else
-        get_default_config_path ( path, sizeof ( path ) );
-
-    cJSON* root = config_to_cjson ( cfg, true );
+    char*  text = nullptr;
+    cJSON* old  = nullptr;
+    if ( sv_read_entire_file ( path, &text, nullptr ) )
+    {
+        old = sv_json_parse ( text, 0 );
+        sv_secure_zero ( text, strlen ( text ) );
+        free ( text );
+    }
+    const cJSON* anchor = cJSON_GetObjectItemCaseSensitive ( old, "scheduled_anchor_unix" );
+    bool same_anchor = ( cJSON_IsNumber ( anchor ) ? anchor->valuedouble : 0 ) == (double) cfg->scheduled_anchor_unix;
+    if ( completion && ( !cJSON_IsObject ( old ) || !same_anchor ) )
+    {
+        bool changed = cJSON_IsObject ( old );
+        cJSON_Delete ( old );
+        return changed;
+    }
+    cJSON* root = completion ? old : config_to_cjson ( cfg, true );
     if ( !root )
+    {
+        cJSON_Delete ( old );
         return false;
-    char* printed = cJSON_Print ( root );
+    }
+    const cJSON* last   = cJSON_GetObjectItemCaseSensitive ( old, "last_scheduled_run_unix" );
+    double       latest = (double) cfg->last_scheduled_run_unix;
+    if ( same_anchor && cJSON_IsNumber ( last ) && last->valuedouble > latest )
+        latest = last->valuedouble;
+    if ( !completion )
+        cJSON_Delete ( old );
+    cJSON_DeleteItemFromObjectCaseSensitive ( root, "last_scheduled_run_unix" );
+    char* printed =
+        cJSON_AddNumberToObject ( root, "last_scheduled_run_unix", latest ) ? cJSON_Print ( root ) : nullptr;
     cJSON_Delete ( root );
     if ( !printed )
         return false;
@@ -451,6 +483,36 @@ bool sv_config_save ( const SvConfig* cfg, const char* path_override )
     sv_secure_zero ( printed, strlen ( printed ) );
     free ( printed );
     return ok;
+}
+
+static bool save_config ( const SvConfig* cfg, const char* path_override, bool completion )
+{
+    if ( !cfg )
+        return false;
+    char path[ SV_MAX_PATH ], dir[ SV_MAX_PATH ];
+    if ( path_override && path_override[ 0 ] )
+        sv_strlcpy ( path, path_override, sizeof ( path ) );
+    else
+        get_default_config_path ( path, sizeof ( path ) );
+    sv_path_dirname ( dir, sizeof ( dir ), path );
+    if ( dir[ 0 ] && !sv_ensure_dir ( dir ) )
+        return false;
+    int lock = open ( dir[ 0 ] ? dir : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+    if ( lock < 0 )
+        return false;
+    bool ok = flock ( lock, LOCK_EX ) == 0 && save_config_locked ( cfg, path, completion );
+    close ( lock );
+    return ok;
+}
+
+bool sv_config_save ( const SvConfig* cfg, const char* path_override )
+{
+    return save_config ( cfg, path_override, false );
+}
+
+bool sv_config_record_schedule_run ( const SvConfig* cfg )
+{
+    return save_config ( cfg, nullptr, true );
 }
 
 bool sv_config_export ( const SvConfig* cfg, const char* out_json_path, bool include_secrets )
@@ -477,7 +539,7 @@ bool sv_config_import ( SvConfig* cfg, const char* in_json_path )
     char* text = nullptr;
     if ( !sv_read_entire_file ( in_json_path, &text, nullptr ) )
         return false;
-    cJSON* root = cJSON_Parse ( text );
+    cJSON* root = sv_json_parse ( text, 0 );
     free ( text );
     if ( !root )
         return false;
@@ -531,7 +593,7 @@ bool sv_custom_games_load ( const char* path_override, SvGameEntry** out_games, 
     char* text = nullptr;
     if ( !sv_read_entire_file ( path, &text, nullptr ) )
         return false;
-    cJSON* root = cJSON_Parse ( text );
+    cJSON* root = sv_json_parse ( text, 0 );
     free ( text );
     if ( !cJSON_IsArray ( root ) )
     {
@@ -650,7 +712,7 @@ bool sv_monitor_prefs_load ( const char* path_override, SvStrList* out_enabled_i
     char* text = nullptr;
     if ( !sv_read_entire_file ( path, &text, nullptr ) )
         return false;
-    cJSON* root = cJSON_Parse ( text );
+    cJSON* root = sv_json_parse ( text, 0 );
     free ( text );
     if ( !cJSON_IsObject ( root ) )
     {
@@ -699,51 +761,140 @@ static void get_autostart_desktop_path ( char* out, size_t cap )
 {
     char home[ SV_MAX_PATH ];
     sv_get_home_dir ( home, sizeof ( home ) );
+    sv_path_join ( out, cap, home, ".config/autostart/gs.desktop" );
+}
+
+static void get_legacy_autostart_desktop_path ( char* out, size_t cap )
+{
+    char home[ SV_MAX_PATH ];
+    sv_get_home_dir ( home, sizeof ( home ) );
     sv_path_join ( out, cap, home, ".config/autostart/gamesaver-agent.desktop" );
 }
 
 bool sv_set_agent_autostart ( bool enable, const char* agent_exe_path )
 {
-    char desktop_path[ SV_MAX_PATH ];
+    char desktop_path[ SV_MAX_PATH ], legacy_path[ SV_MAX_PATH ];
     get_autostart_desktop_path ( desktop_path, sizeof ( desktop_path ) );
+    get_legacy_autostart_desktop_path ( legacy_path, sizeof ( legacy_path ) );
     if ( !enable )
     {
+        unlink ( legacy_path );
         unlink ( desktop_path );
-        const char* sc[] = { "systemctl", "--user", "disable", "gamesaver-agent.service", nullptr };
-        sv_exec_capture ( sc, nullptr, 0, 2000 );
+        const char* sc1[] = { "systemctl", "--user", "disable", "gs.service", nullptr };
+        const char* sc2[] = { "systemctl", "--user", "disable", "gamesaver-agent.service", nullptr };
+        sv_exec_capture ( sc1, nullptr, 0, 2000 );
+        sv_exec_capture ( sc2, nullptr, 0, 2000 );
         return true;
     }
-    const char* exe = ( agent_exe_path && agent_exe_path[ 0 ] ) ? agent_exe_path : "/usr/bin/gamesaver-agent";
-    char        content[ 2048 ];
+
+    char resolved_exe[ SV_MAX_PATH ] = "";
+    if ( agent_exe_path && agent_exe_path[ 0 ] )
+        sv_strlcpy ( resolved_exe, agent_exe_path, sizeof ( resolved_exe ) );
+    else if ( !sv_agent_executable ( resolved_exe, sizeof ( resolved_exe ) ) )
+        return false;
+
+    if ( !agent_exe_path && sv_file_exists ( "/usr/lib/systemd/user/gs.service" ) )
+    {
+        const char* enable_service[] = { "systemctl", "--user", "enable", "gs.service", nullptr };
+        if ( sv_exec_capture ( enable_service, nullptr, 0, 2000 ) == 0 )
+        {
+            unlink ( legacy_path );
+            unlink ( desktop_path );
+            return true;
+        }
+    }
+
+    char content[ SV_MAX_PATH + 256 ];
     snprintf (
         content,
         sizeof ( content ),
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=GameSaver Agent\n"
-        "Comment=GameSaver automatic save backup daemon\n"
-        "Exec=%s\n"
+        "Name=GameSaver\n"
+        "Comment=GameSaver automatic save backup daemon (gs)\n"
+        "Exec=\"%s\"\n"
         "Terminal=false\n"
         "X-GNOME-Autostart-enabled=true\n",
-        exe
+        resolved_exe
     );
-    bool        ok   = sv_write_entire_file_atomic ( desktop_path, content, strlen ( content ) );
-    const char* sc[] = { "systemctl", "--user", "enable", "gamesaver-agent.service", nullptr };
-    sv_exec_capture ( sc, nullptr, 0, 2000 );
+    bool ok = sv_write_entire_file_atomic ( desktop_path, content, strlen ( content ) );
+    if ( ok )
+        unlink ( legacy_path );
     return ok;
 }
 
 bool sv_is_agent_autostart_enabled ( void )
 {
-    char desktop_path[ SV_MAX_PATH ];
+    char desktop_path[ SV_MAX_PATH ], legacy_path[ SV_MAX_PATH ];
     get_autostart_desktop_path ( desktop_path, sizeof ( desktop_path ) );
-    if ( sv_file_exists ( desktop_path ) )
+    get_legacy_autostart_desktop_path ( legacy_path, sizeof ( legacy_path ) );
+    if ( sv_file_exists ( legacy_path ) || sv_file_exists ( desktop_path ) )
         return true;
     char        buf[ 128 ] = "";
-    const char* sc[]       = { "systemctl", "--user", "is-enabled", "gamesaver-agent.service", nullptr };
-    if ( sv_exec_capture ( sc, buf, sizeof ( buf ), 1500 ) == 0 && strncmp ( buf, "enabled", 7 ) == 0 )
+    const char* sc1[]      = { "systemctl", "--user", "is-enabled", "gs.service", nullptr };
+    if ( sv_exec_capture ( sc1, buf, sizeof ( buf ), 1500 ) == 0 && strncmp ( buf, "enabled", 7 ) == 0 )
+    {
+        return true;
+    }
+    buf[ 0 ]          = '\0';
+    const char* sc2[] = { "systemctl", "--user", "is-enabled", "gamesaver-agent.service", nullptr };
+    if ( sv_exec_capture ( sc2, buf, sizeof ( buf ), 1500 ) == 0 && strncmp ( buf, "enabled", 7 ) == 0 )
     {
         return true;
     }
     return false;
+}
+
+bool sv_config_set_install_override ( SvConfig* cfg, const char* game_id, const char* install_dir )
+{
+    if ( !cfg || !game_id || !game_id[ 0 ] )
+        return false;
+    if ( !install_dir || !install_dir[ 0 ] )
+        return sv_config_clear_install_override ( cfg, game_id );
+
+    char norm_dir[ SV_MAX_PATH ];
+    sv_strlcpy ( norm_dir, install_dir, sizeof ( norm_dir ) );
+    sv_path_normalize ( norm_dir );
+
+    for ( size_t i = 0; i < cfg->install_override_ids.count && i < cfg->install_override_paths.count; ++i )
+    {
+        if ( sv_strcasecmp ( cfg->install_override_ids.items[ i ], game_id ) == 0 )
+        {
+            char* copy = strdup ( norm_dir );
+            if ( !copy )
+                return false;
+            free ( cfg->install_override_paths.items[ i ] );
+            cfg->install_override_paths.items[ i ] = copy;
+            return true;
+        }
+    }
+    return sv_strlist_push ( &cfg->install_override_ids, game_id )
+        && sv_strlist_push ( &cfg->install_override_paths, norm_dir );
+}
+
+bool sv_config_clear_install_override ( SvConfig* cfg, const char* game_id )
+{
+    if ( !cfg || !game_id || !game_id[ 0 ] )
+        return false;
+    bool removed = false;
+    for ( size_t i = 0; i < cfg->install_override_ids.count && i < cfg->install_override_paths.count; )
+    {
+        if ( sv_strcasecmp ( cfg->install_override_ids.items[ i ], game_id ) == 0 )
+        {
+            free ( cfg->install_override_ids.items[ i ] );
+            free ( cfg->install_override_paths.items[ i ] );
+            for ( size_t j = i + 1; j < cfg->install_override_ids.count; ++j )
+                cfg->install_override_ids.items[ j - 1 ] = cfg->install_override_ids.items[ j ];
+            for ( size_t j = i + 1; j < cfg->install_override_paths.count; ++j )
+                cfg->install_override_paths.items[ j - 1 ] = cfg->install_override_paths.items[ j ];
+            cfg->install_override_ids.count--;
+            cfg->install_override_paths.count--;
+            removed = true;
+        }
+        else
+        {
+            ++i;
+        }
+    }
+    return removed;
 }

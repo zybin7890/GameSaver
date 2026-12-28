@@ -14,7 +14,7 @@
 static_assert ( sizeof ( void* ) == 8, "GameSaver requires 64-bit pointers" );
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.2.0"
+#define SV_APP_VERSION "1.3.0"
 #endif
 #ifndef SV_APP_VERSION_TAG
 #define SV_APP_VERSION_TAG "v" SV_APP_VERSION
@@ -39,6 +39,7 @@ typedef enum SvStatus
     SV_ERR_CONFLICT  = -7,
     SV_ERR_CANCELLED = -8,
     SV_ERR_QUOTA     = -9,
+    SV_ERR_BUSY      = -10,
 } SvStatus;
 
 typedef enum SvPathType
@@ -67,6 +68,7 @@ typedef enum SvSyncMode
 {
     SV_SYNC_INCREMENTAL   = 0,
     SV_SYNC_BIDIRECTIONAL = 1,
+    SV_SYNC_DOWNLOAD_ONLY = 2,
 } SvSyncMode;
 
 typedef enum SvScheduleType
@@ -77,9 +79,10 @@ typedef enum SvScheduleType
 
 typedef enum SvScheduleAction
 {
-    SV_SCHED_BACKUP_AND_UPLOAD = 0,
-    SV_SCHED_CLOUD_UPLOAD_ONLY = 1,
-    SV_SCHED_CLOUD_SYNC_BIDIR  = 2,
+    SV_SCHED_BACKUP_AND_UPLOAD   = 0,
+    SV_SCHED_CLOUD_UPLOAD_ONLY   = 1,
+    SV_SCHED_CLOUD_SYNC_BIDIR    = 2,
+    SV_SCHED_CLOUD_DOWNLOAD_ONLY = 3,
 } SvScheduleAction;
 
 typedef enum SvProgressPhase
@@ -203,6 +206,7 @@ typedef struct SvBackupVersion
     char              source_fingerprint[ 65 ];
     uint64_t          size_bytes;
     uint64_t          created_ms;
+    uint64_t          latest_save_mtime_ms;
     bool              is_permanent;
     SvHashAlgo        hash_algo;
     char              checksum[ 132 ];
@@ -314,6 +318,9 @@ typedef struct SvConfig
     SvStrList          install_override_ids;
     SvStrList          install_override_paths;
 } SvConfig;
+
+struct cJSON* sv_json_parse ( const char* text, size_t length );
+void sv_parallel_for ( size_t count, int limit, void ( *work ) ( void* context, size_t index ), void* context );
 
 void sv_strlist_init ( SvStrList* list );
 void sv_strlist_free ( SvStrList* list );

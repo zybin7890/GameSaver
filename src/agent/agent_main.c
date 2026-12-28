@@ -274,17 +274,37 @@ static void perform_post_exit_backup_and_sync (
     sv_launcher_detect ( &l_copy );
     SvGameDb db_copy;
     sv_gamedb_init ( &db_copy );
-    sv_gamedb_load ( &db_copy, cfg_copy.db_path );
     SvGameEntry* cust_copy = nullptr;
     size_t       cust_cnt  = 0;
     sv_custom_games_load ( nullptr, &cust_copy, &cust_cnt );
 
+    // Re-resolve just the game that exited. A full library scan here delays both
+    // the local backup and upload, especially with large multi-source databases.
+    const SvGameEntry* custom_target = nullptr;
+    for ( size_t i = 0; i < cust_cnt; ++i )
+    {
+        if ( sv_strcasecmp ( cust_copy[ i ].id, game_id ) == 0 )
+        {
+            custom_target = &cust_copy[ i ];
+            break;
+        }
+    }
+    SvGameDb target_db = { 0 };
+    if ( !custom_target && sv_gamedb_load ( &db_copy, cfg_copy.db_path ) )
+    {
+        for ( size_t i = 0; i < db_copy.count; ++i )
+        {
+            if ( sv_strcasecmp ( db_copy.entries[ i ].id, game_id ) == 0 )
+            {
+                target_db.entries = &db_copy.entries[ i ];
+                target_db.count   = 1;
+                break;
+            }
+        }
+    }
     SvDetectedGame* fresh     = nullptr;
     size_t          fresh_cnt = 0;
-    sv_scan_games ( &db_copy, &l_copy, &cfg_copy, cust_copy, cust_cnt, false, &fresh, &fresh_cnt );
-    sv_game_entries_free ( cust_copy, cust_cnt );
-    sv_gamedb_free ( &db_copy );
-    sv_launcher_free ( &l_copy );
+    sv_scan_games ( &target_db, &l_copy, &cfg_copy, custom_target, custom_target ? 1 : 0, false, &fresh, &fresh_cnt );
 
     const SvDetectedGame* target = nullptr;
     for ( size_t i = 0; i < fresh_cnt; ++i )
@@ -300,7 +320,7 @@ static void perform_post_exit_backup_and_sync (
     {
         agent_log ( "退出备份跳过: 未找到 %s 的当前存档路径", game_title );
         sv_detected_games_free ( fresh, fresh_cnt );
-        return;
+        goto cleanup;
     }
 
     // Wait up to 10s for save files to finish flushing (FILE_SHARE_READ stability probe)
@@ -344,13 +364,13 @@ static void perform_post_exit_backup_and_sync (
     {
         agent_log ( "自动备份失败 [%s]: %s", game_title, err );
         show_tray_balloon ( "Game Saver 自动备份失败", game_title );
-        return;
+        goto cleanup;
     }
 
     if ( !created )
     {
         agent_log ( "游戏已退出 [%s]，存档无变化，跳过备份与云同步", game_title );
-        return;
+        goto cleanup;
     }
 
     agent_log ( "已自动备份 [%s] -> 版本 %s", game_title, ver_id );
@@ -360,11 +380,17 @@ static void perform_post_exit_backup_and_sync (
     if ( cfg_copy.auto_sync_after_backup && any_cloud )
     {
         SvConfig sync_cfg = cfg_copy;
-        SvStatus cst      = sv_cloud_sync_game (
+        SvStatus cst      = sv_cloud_sync_game_with_db (
             &sync_cfg,
+            &target_db,
+            &l_copy,
+            custom_target,
+            custom_target ? 1 : 0,
             SV_CLOUD_NONE,
             sync_cfg.sync_mode,
             game_id,
+            nullptr,
+            nullptr,
             &up,
             &down,
             err,
@@ -374,7 +400,7 @@ static void perform_post_exit_backup_and_sync (
         {
             agent_log ( "云同步完成 [%s]: 上传 %d, 下载 %d", game_title, up, down );
             char note[ 200 ];
-            snprintf ( note, sizeof ( note ), "《%s》退出后已自动备份并同步到云端 (%s)", game_title, ver_id );
+            snprintf ( note, sizeof ( note ), "《%s》已备份，上传 %d 个，下载 %d 个", game_title, up, down );
             show_tray_balloon ( "Game Saver 备份与同步完成", note );
         }
         else
@@ -391,6 +417,10 @@ static void perform_post_exit_backup_and_sync (
         snprintf ( note, sizeof ( note ), "《%s》退出后已自动备份 (%s)", game_title, ver_id );
         show_tray_balloon ( "Game Saver 自动备份完成", note );
     }
+cleanup:
+    sv_game_entries_free ( cust_copy, cust_cnt );
+    sv_gamedb_free ( &db_copy );
+    sv_launcher_free ( &l_copy );
 }
 
 typedef struct ExitBackup
@@ -733,7 +763,9 @@ static DWORD WINAPI scheduled_task_thread ( LPVOID param )
             "开始执行定时%s任务...",
             cfg_copy.scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR
                 ? "双向同步"
-                : ( cfg_copy.scheduled_action == SV_SCHED_CLOUD_UPLOAD_ONLY ? "仅上传备份" : "备份与上传" )
+                : ( cfg_copy.scheduled_action == SV_SCHED_CLOUD_DOWNLOAD_ONLY
+                          ? "仅下载云端存档"
+                          : ( cfg_copy.scheduled_action == SV_SCHED_CLOUD_UPLOAD_ONLY ? "仅上传备份" : "备份与上传" ) )
         );
         SvStatus st = sv_run_scheduled_task (
             &cfg_copy,

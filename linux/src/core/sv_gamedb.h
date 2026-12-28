@@ -14,6 +14,23 @@ void sv_gamedb_free ( SvGameDb* db );
 bool sv_gamedb_load ( SvGameDb* db, const char* svdb_path );
 bool sv_gamedb_save ( const SvGameDb* db, const char* svdb_path );
 
+bool   sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const char* out_svdb_path );
+size_t sv_gamedb_deduplicate ( SvGameDb* db );
+bool   sv_gamedb_update_multi_source (
+    SvGameDb*   db,
+    const char* out_svdb_path,
+    size_t*     out_sources_ok,
+    size_t*     out_merged_dups,
+    char*       err_buf,
+    size_t      err_cap
+);
+
+bool sv_is_pure_config_template ( const char* tpl_or_path );
+bool sv_is_non_save_filename ( const char* filename );
+bool sv_is_non_save_child ( const char* rel_path );
+void sv_walk_gameplay_stats ( const char* path, uint64_t* size, uint64_t* mtime, uint64_t* files );
+bool sv_validate_game_install_dir ( const char* dir, const SvStrList* win_templates, const SvStrList* exe_names );
+
 // Resolves a template (including %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, <Steam-folder>,
 // <winDocuments>, {{p|...}}, Ludusavi tokens) into native Linux AND Proton compatdata paths.
 void sv_resolve_template_paths_ex (

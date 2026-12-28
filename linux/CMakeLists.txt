@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(GameSaver VERSION 1.2.0 LANGUAGES C)
+project(GameSaver VERSION 1.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ endif()
 
 find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(EXPAT REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
@@ -67,11 +68,14 @@ add_library(sv_core STATIC
     src/core/sv_agent_ipc.c
 )
 target_include_directories(sv_core PUBLIC src/core "${SV_THIRD_PARTY_DIR}")
+target_include_directories(sv_core PRIVATE ../data data)
 target_compile_options(sv_core PRIVATE -O2 -Wall -Wextra -Wno-unused-function)
 target_link_libraries(sv_core PUBLIC
     sv_third_party
     OpenSSL::Crypto
     ZLIB::ZLIB
+    EXPAT::EXPAT
+    ${CMAKE_DL_LIBS}
     Threads::Threads
 )
 
@@ -91,6 +95,11 @@ target_link_libraries(gamesaver PRIVATE
 add_executable(gamesaver-agent
     src/agent/agent_main.c
 )
+set_target_properties(gamesaver-agent PROPERTIES OUTPUT_NAME "gs")
+add_custom_command(TARGET gamesaver-agent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink gs "$<TARGET_FILE_DIR:gamesaver-agent>/gamesaver-agent"
+)
+add_dependencies(gamesaver gamesaver-agent)
 target_include_directories(gamesaver-agent PRIVATE src/core "${SV_THIRD_PARTY_DIR}")
 target_compile_options(gamesaver-agent PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(gamesaver-agent PRIVATE

@@ -16,6 +16,7 @@ bool sv_launcher_find_install (
 
 bool sv_launcher_find_compat_pfx ( const SvLauncherInfo* info, const char* steam_id, char* out_pfx, size_t out_cap );
 
+bool sv_is_ignored_helper_exe ( const char* name );
 void sv_discover_game_exes ( const char* install_dir, SvStrList* out_exes );
 
 const char* sv_launcher_detect_platform (

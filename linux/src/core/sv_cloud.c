@@ -4,10 +4,15 @@
 #include "sv_config.h"
 #include "sv_gamedb.h"
 #include "sv_log.h"
+#include "sv_names.h"
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <expat.h>
+#include <fcntl.h>
 #include <openssl/evp.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -322,7 +327,7 @@ void sv_cloud_auto_resolve_modes ( SvConfig* cfg )
         {
             cfg->gdrive.use_local_sync = true;
         }
-        else if ( sv_detect_local_gdrive ( gd, sizeof ( gd ), &app ) )
+        else if ( !cfg->gdrive.local_sync_dir[ 0 ] && sv_detect_local_gdrive ( gd, sizeof ( gd ), &app ) )
         {
             cfg->gdrive.use_local_sync = true;
             sv_strlcpy ( cfg->gdrive.local_sync_dir, gd, sizeof ( cfg->gdrive.local_sync_dir ) );
@@ -336,7 +341,10 @@ void sv_cloud_auto_resolve_modes ( SvConfig* cfg )
         {
             cfg->onedrive.use_local_sync = true;
         }
-        else if ( sv_detect_local_onedrive ( od, sizeof ( od ), em, sizeof ( em ), &app ) )
+        else if (
+            !cfg->onedrive.local_sync_dir[ 0 ]
+            && sv_detect_local_onedrive ( od, sizeof ( od ), em, sizeof ( em ), &app )
+        )
         {
             cfg->onedrive.use_local_sync = true;
             sv_strlcpy ( cfg->onedrive.local_sync_dir, od, sizeof ( cfg->onedrive.local_sync_dir ) );
@@ -427,6 +435,10 @@ static SvStatus webdav_mkcol_parents ( const char* curl_exe, const SvWebDavConfi
         build_webdav_url ( wd, acc, url, sizeof ( url ) );
         const char* argv[] = {
             curl_exe,
+            "-q",
+            "--globoff",
+            "--proto",
+            "=http,https",
             "-s",
             "-o",
             "/dev/null",
@@ -467,6 +479,10 @@ SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_ca
     char        out[ 512 ] = "";
     const char* argv[]     = {
         curl_exe,
+        "-q",
+        "--globoff",
+        "--proto",
+        "=http,https",
         "-sS",
         "-o",
         "/dev/null",
@@ -533,11 +549,17 @@ SvStatus sv_webdav_upload_file (
     snprintf ( userpass, sizeof ( userpass ), "%s:%s", wd->username, wd->password );
     const char* argv[] = {
         curl_exe,
+        "-q",
+        "--globoff",
+        "--proto",
+        "=http,https",
         "-sS",
         "-o",
         "/dev/null",
         "-w",
         "%{http_code}",
+        "-H",
+        "If-None-Match: *",
         "-T",
         local_file,
         "-u",
@@ -585,7 +607,9 @@ SvStatus sv_webdav_download_file (
     if ( parent[ 0 ] )
         sv_ensure_dir ( parent );
 
-    char tmp[ SV_MAX_PATH ];
+    char tmp[ SV_MAX_PATH + 8 ];
+    if ( strlen ( local_file ) >= SV_MAX_PATH )
+        return SV_ERR_INVALID;
     snprintf ( tmp, sizeof ( tmp ), "%s.tmp", local_file );
 
     char url[ 1024 ], userpass[ 512 ], out[ 256 ] = "";
@@ -593,6 +617,10 @@ SvStatus sv_webdav_download_file (
     snprintf ( userpass, sizeof ( userpass ), "%s:%s", wd->username, wd->password );
     const char* argv[] = {
         curl_exe,
+        "-q",
+        "--globoff",
+        "--proto",
+        "=http,https",
         "-sS",
         "-o",
         tmp,
@@ -618,6 +646,114 @@ SvStatus sv_webdav_download_file (
     return ( http == 404 ) ? SV_ERR_NOT_FOUND : SV_ERR_NET;
 }
 
+static bool valid_game_id ( const char* id )
+{
+    if ( !id || !id[ 0 ] || id[ 0 ] == '.' || strlen ( id ) >= SV_MAX_ID )
+        return false;
+    for ( const unsigned char* p = (const unsigned char*) id; *p; ++p )
+        if ( !isalnum ( *p ) && *p != '_' && *p != '-' && *p != '.' )
+            return false;
+    return true;
+}
+
+static bool version_name ( const char* file, char out[ 32 ] )
+{
+    size_t n = strlen ( file );
+    if ( n < 23 || n - 4 >= 32 || strcmp ( file + n - 4, ".zip" ) )
+        return false;
+    memcpy ( out, file, n - 4 );
+    out[ n - 4 ] = 0;
+    if ( !sv_is_timestamp_version_id ( out ) )
+        return false;
+    for ( size_t i = 19; out[ i ]; ++i )
+        if ( !isdigit ( (unsigned char) out[ i ] ) && out[ i ] != '_' )
+            return false;
+    return true;
+}
+
+typedef struct DavListing
+{
+    const char* path;
+    SvStrList*  results;
+    char        href[ 2048 ];
+    size_t      len;
+    bool        games;
+    bool        reading;
+    bool        invalid;
+} DavListing;
+
+static const char* xml_local_name ( const char* tag )
+{
+    const char* colon = strrchr ( tag, ':' );
+    return colon ? colon + 1 : tag;
+}
+
+static void XMLCALL dav_start ( void* data, const char* tag, const char** attributes )
+{
+    (void) attributes;
+    DavListing* list = data;
+    if ( !sv_strcasecmp ( xml_local_name ( tag ), "href" ) )
+    {
+        list->reading = true;
+        list->len     = 0;
+    }
+}
+
+static void XMLCALL dav_text ( void* data, const char* s, int n )
+{
+    DavListing* list = data;
+    if ( !list->reading )
+        return;
+    if ( n < 0 || (size_t) n >= sizeof ( list->href ) - list->len )
+    {
+        list->invalid = true;
+        return;
+    }
+    memcpy ( list->href + list->len, s, (size_t) n );
+    list->len += (size_t) n;
+}
+
+static const char* dav_url_path ( const char* url )
+{
+    const char* host = strstr ( url, "://" );
+    if ( !host )
+        return url;
+    const char* path = strchr ( host + 3, '/' );
+    return path ? path : "/";
+}
+
+static void XMLCALL dav_end ( void* data, const char* tag )
+{
+    DavListing* list = data;
+    if ( sv_strcasecmp ( xml_local_name ( tag ), "href" ) )
+        return;
+    list->reading           = false;
+    list->href[ list->len ] = 0;
+    if ( list->invalid )
+        return;
+    const char* path     = dav_url_path ( list->href );
+    size_t      root_len = strlen ( list->path );
+    while ( root_len && list->path[ root_len - 1 ] == '/' )
+        --root_len;
+    if ( *path == '/' )
+    {
+        if ( strncmp ( path, list->path, root_len ) || path[ root_len ] != '/' )
+            return;
+        path += root_len + 1;
+    }
+    size_t n = strlen ( path );
+    while ( n && path[ n - 1 ] == '/' )
+        --n;
+    if ( n == 0 || n >= SV_MAX_ID || memchr ( path, '/', n ) )
+        return;
+    char name[ SV_MAX_ID ], vid[ 32 ];
+    memcpy ( name, path, n );
+    name[ n ] = 0;
+    if ( list->games ? valid_game_id ( name ) : version_name ( name, vid ) )
+        if ( !sv_strlist_contains_ci ( list->results, name ) && !sv_strlist_push ( list->results, name ) )
+            list->invalid = true;
+}
+
 SvStatus sv_webdav_list_files (
     const SvWebDavConfig* wd,
     const char*           rel_dir,
@@ -626,74 +762,77 @@ SvStatus sv_webdav_list_files (
     size_t                err_cap
 )
 {
-    if ( !wd || !wd->url[ 0 ] || !out_names )
+    if ( !wd || !wd->url[ 0 ] || !out_names || ( rel_dir && rel_dir[ 0 ] && !valid_game_id ( rel_dir ) ) )
         return SV_ERR_INVALID;
-    char curl_exe[ SV_MAX_PATH ];
-    if ( !has_curl ( curl_exe, sizeof ( curl_exe ) ) )
-    {
-        if ( err_buf )
-            sv_strlcpy ( err_buf, "curl binary not found.", err_cap );
+    char curl[ SV_MAX_PATH ], url[ 1024 ], cred[ 512 ];
+    if ( !has_curl ( curl, sizeof ( curl ) ) )
         return SV_ERR_NOT_FOUND;
-    }
-    char url[ 1024 ], userpass[ 512 ];
     build_webdav_url ( wd, rel_dir, url, sizeof ( url ) );
-    snprintf ( userpass, sizeof ( userpass ), "%s:%s", wd->username, wd->password );
-    char* xml = (char*) calloc ( 1, 65536 );
-    if ( !xml )
-    {
-        sv_secure_zero ( userpass, sizeof ( userpass ) );
-        return SV_ERR_IO;
-    }
+    size_t n = strlen ( url );
+    if ( n + 2 > sizeof ( url ) )
+        return SV_ERR_INVALID;
+    url[ n++ ] = '/';
+    url[ n ]   = 0;
+    snprintf ( cred, sizeof ( cred ), "%s:%s", wd->username, wd->password );
     const char* argv[] = {
-        curl_exe,
+        curl,
+        "-q",
+        "--globoff",
+        "--proto",
+        "=http,https",
         "-sS",
         "-X",
         "PROPFIND",
         "-H",
         "Depth: 1",
+        "-H",
+        "Content-Type: application/xml; charset=utf-8",
+        "--data-binary",
+        "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:resourcetype/></D:prop></D:propfind>",
         "-u",
-        userpass,
+        cred,
         "--connect-timeout",
         "10",
         "--max-time",
-        "25",
+        "45",
+        "-w",
+        "\n%{http_code}",
         url,
         nullptr
     };
-    int rc = sv_exec_capture ( argv, xml, 65536, 30000 );
-    sv_secure_zero ( userpass, sizeof ( userpass ) );
-    if ( rc != 0 )
+    const size_t limit = 8u * 1024u * 1024u;
+    char*        xml   = malloc ( limit );
+    int          rc    = xml ? sv_exec_capture ( argv, xml, limit, 50000 ) : -1;
+    sv_secure_zero ( cred, sizeof ( cred ) );
+    SvStatus result = SV_ERR_NET;
+    char*    line   = rc == 0 ? strrchr ( xml, '\n' ) : nullptr;
+    int      status = line ? atoi ( line + 1 ) : 0;
+    if ( status == 404 && rel_dir && rel_dir[ 0 ] )
+        result = SV_OK;
+    else if ( status == 401 || status == 403 )
+        result = SV_ERR_AUTH;
+    else if ( line && status >= 200 && status < 300 && line != xml )
     {
-        free ( xml );
-        if ( err_buf )
-            sv_strlcpy ( err_buf, "WebDAV PROPFIND failed.", err_cap );
-        return SV_ERR_NET;
-    }
-    const char* p = xml;
-    while ( ( p = sv_strcasestr ( p, "href>" ) ) != nullptr )
-    {
-        p += 5;
-        const char* end = strchr ( p, '<' );
-        if ( !end )
-            break;
-        size_t len = (size_t) ( end - p );
-        if ( len > 0 && len < SV_MAX_PATH )
+        *line = 0;
+        DavListing list =
+            { .path = dav_url_path ( url ), .results = out_names, .games = ( !rel_dir || !rel_dir[ 0 ] ) };
+        XML_Parser parser = XML_ParserCreate ( nullptr );
+        result            = SV_ERR_PARSE;
+        if ( parser )
         {
-            char href[ SV_MAX_PATH ];
-            memcpy ( href, p, len );
-            href[ len ] = '\0';
-            while ( len > 0 && href[ len - 1 ] == '/' )
-                href[ --len ] = '\0';
-            const char* base = sv_path_basename ( href );
-            if ( base && base[ 0 ] && strstr ( base, ".zip" ) )
-            {
-                sv_strlist_push_unique_ci ( out_names, base );
-            }
+            XML_SetUserData ( parser, &list );
+            XML_SetElementHandler ( parser, dav_start, dav_end );
+            XML_SetCharacterDataHandler ( parser, dav_text );
+            if ( !strstr ( xml, "<!DOCTYPE" )
+                 && XML_Parse ( parser, xml, (int) ( line - xml ), XML_TRUE ) == XML_STATUS_OK && !list.invalid )
+                result = SV_OK;
+            XML_ParserFree ( parser );
         }
-        p = end;
     }
     free ( xml );
-    return SV_OK;
+    if ( result != SV_OK && err_buf )
+        snprintf ( err_buf, err_cap, "WebDAV listing failed (rc=%d, HTTP %d)", rc, status );
+    return result;
 }
 
 static void get_cloud_cache_dir ( const SvConfig* cfg, char* out, size_t cap )
@@ -705,326 +844,564 @@ static void get_cloud_cache_dir ( const SvConfig* cfg, char* out, size_t cap )
     sv_ensure_dir ( out );
 }
 
-static SvStatus sync_local_folder_provider (
-    const SvConfig*           cfg,
-    const char*               provider_name,
-    const SvOAuthCloudConfig* oc,
-    SvSyncMode                mode,
-    const char*               game_id_filter,
-    SvProgressFn              prog_fn,
-    void*                     prog_ctx,
-    int*                      out_up,
-    int*                      out_down,
-    char*                     err_buf,
-    size_t                    err_cap
-)
+typedef struct CloudStore
 {
-    if ( !oc->enabled || !oc->local_sync_dir[ 0 ] )
-        return SV_OK;
-    if ( !sv_dir_exists ( oc->local_sync_dir ) )
-    {
-        if ( err_buf )
-            snprintf ( err_buf, err_cap, "%s sync directory not found: %s", provider_name, oc->local_sync_dir );
-        return SV_ERR_NOT_FOUND;
-    }
+    const char*           name;
+    const SvWebDavConfig* dav;
+    char                  root[ SV_MAX_PATH ];
+} CloudStore;
 
-    const char* rf = oc->remote_folder[ 0 ] ? oc->remote_folder : "game_saver";
-    char        remote_root[ SV_MAX_PATH ], cache_dir[ SV_MAX_PATH ];
-    sv_path_join ( remote_root, sizeof ( remote_root ), oc->local_sync_dir, rf );
-    sv_ensure_dir ( remote_root );
-    get_cloud_cache_dir ( cfg, cache_dir, sizeof ( cache_dir ) );
+typedef struct SyncJob
+{
+    SvConfig*    cfg;
+    SvSyncMode   mode;
+    const char*  game;
+    SvProgressFn progress;
+    void*        ctx;
+    int          uploaded;
+    int          downloaded;
+    char*        error;
+    size_t       cap;
+    char         cache[ SV_MAX_PATH ];
+    // This inventory comes only from this sync. A local backup alone cannot authorize auto-restore.
+    SvStrList remote;
+} SyncJob;
 
-    SvBackupGameGroup* groups = nullptr;
-    size_t             gcnt   = 0;
-    if ( !sv_list_backups ( cfg, &groups, &gcnt ) )
-    {
-        if ( err_buf )
-            sv_strlcpy ( err_buf, "Failed to list local backups.", err_cap );
-        return SV_ERR_IO;
-    }
-
-    for ( size_t i = 0; i < gcnt; ++i )
-    {
-        if ( game_id_filter && game_id_filter[ 0 ] && strcmp ( groups[ i ].game_id, game_id_filter ) != 0 )
-            continue;
-        char g_remote[ SV_MAX_PATH ];
-        sv_path_join ( g_remote, sizeof ( g_remote ), remote_root, groups[ i ].game_id );
-        sv_ensure_dir ( g_remote );
-
-        for ( size_t j = 0; j < groups[ i ].version_count; ++j )
-        {
-            const SvBackupVersion* v = &groups[ i ].versions[ j ];
-            if ( prog_fn )
-            {
-                SvProgressInfo pi = {
-                    .phase               = SV_PROG_CLOUD_UPLOAD,
-                    .cur_done            = (int) j,
-                    .cur_total           = (int) groups[ i ].version_count,
-                    .overall_games_done  = (int) i,
-                    .overall_games_total = (int) gcnt,
-                };
-                sv_strlcpy ( pi.cur_game_title, groups[ i ].game_title, sizeof ( pi.cur_game_title ) );
-                sv_strlcpy ( pi.cur_provider, provider_name, sizeof ( pi.cur_provider ) );
-                prog_fn ( prog_ctx, &pi );
-            }
-
-            char dst_zip[ SV_MAX_PATH * 2 ];
-            snprintf ( dst_zip, sizeof ( dst_zip ), "%s/%s.zip", g_remote, v->version_id );
-            if ( sv_file_exists ( dst_zip ) )
-                continue;
-
-            char cached_zip[ SV_MAX_PATH ];
-            if ( !sv_pack_version_zip_cached ( v, cache_dir, cached_zip, sizeof ( cached_zip ), nullptr, nullptr ) )
-            {
-                if ( err_buf )
-                    snprintf ( err_buf, err_cap, "Failed to pack %s %s", v->game_id, v->version_id );
-                sv_backup_groups_free ( groups, gcnt );
-                return SV_ERR_IO;
-            }
-            char sha[ 65 ] = "";
-            if ( !sv_copy_file_atomic_sync ( cached_zip, dst_zip, sha, sizeof ( sha ) ) )
-            {
-                if ( err_buf )
-                    snprintf ( err_buf, err_cap, "Atomic sync failed for %s", dst_zip );
-                sv_backup_groups_free ( groups, gcnt );
-                return SV_ERR_IO;
-            }
-            if ( out_up )
-                ++( *out_up );
-            SV_LOG_INFO (
-                "cloud",
-                "[%s] Uploaded %s/%s.zip (sha256=%s)",
-                provider_name,
-                groups[ i ].game_id,
-                v->version_id,
-                sha
-            );
-        }
-    }
-    sv_backup_groups_free ( groups, gcnt );
-
-    if ( mode == SV_SYNC_BIDIRECTIONAL )
-    {
-        DIR* rd = opendir ( remote_root );
-        if ( rd )
-        {
-            struct dirent* gent;
-            while ( ( gent = readdir ( rd ) ) != nullptr )
-            {
-                if ( gent->d_name[ 0 ] == '.' )
-                    continue;
-                if ( game_id_filter && game_id_filter[ 0 ] && strcmp ( gent->d_name, game_id_filter ) != 0 )
-                    continue;
-                char g_remote[ SV_MAX_PATH ];
-                sv_path_join ( g_remote, sizeof ( g_remote ), remote_root, gent->d_name );
-                if ( !sv_dir_exists ( g_remote ) )
-                    continue;
-
-                DIR* vd = opendir ( g_remote );
-                if ( !vd )
-                    continue;
-                struct dirent* vent;
-                while ( ( vent = readdir ( vd ) ) != nullptr )
-                {
-                    size_t nlen = strlen ( vent->d_name );
-                    if ( vent->d_name[ 0 ] == '.' || nlen <= 4 || strcmp ( vent->d_name + nlen - 4, ".zip" ) != 0 )
-                        continue;
-                    char   ver_id[ 64 ];
-                    size_t vlen = nlen - 4;
-                    if ( vlen >= sizeof ( ver_id ) )
-                        continue;
-                    memcpy ( ver_id, vent->d_name, vlen );
-                    ver_id[ vlen ] = '\0';
-
-                    char local_vdir[ SV_MAX_PATH * 2 ];
-                    snprintf ( local_vdir, sizeof ( local_vdir ), "%s/%s/%s", cfg->backup_dir, gent->d_name, ver_id );
-                    if ( sv_dir_exists ( local_vdir ) )
-                        continue;
-
-                    char remote_zip[ SV_MAX_PATH ];
-                    sv_path_join ( remote_zip, sizeof ( remote_zip ), g_remote, vent->d_name );
-                    if ( sv_unpack_version_zip ( remote_zip, cfg->backup_dir, gent->d_name, ver_id ) )
-                    {
-                        if ( out_down )
-                            ++( *out_down );
-                        SV_LOG_INFO ( "cloud", "[%s] Downloaded %s/%s", provider_name, gent->d_name, ver_id );
-                    }
-                }
-                closedir ( vd );
-            }
-            closedir ( rd );
-        }
-    }
-    return SV_OK;
+static SvStatus sync_error ( SyncJob* job, SvStatus status, const char* message )
+{
+    if ( job->error && job->cap && !job->error[ 0 ] )
+        sv_strlcpy ( job->error, message, job->cap );
+    return status;
 }
 
-static SvStatus sync_webdav_provider (
-    const SvConfig* cfg,
-    SvSyncMode      mode,
-    const char*     game_id_filter,
-    SvProgressFn    prog_fn,
-    void*           prog_ctx,
-    int*            out_up,
-    int*            out_down,
-    char*           err_buf,
-    size_t          err_cap
+static SvStatus list_remote ( SyncJob* job, const CloudStore* store, const char* game, SvStrList* names )
+{
+    if ( store->dav )
+        return sv_webdav_list_files ( store->dav, game, names, job->error, job->cap );
+    char dir[ SV_MAX_PATH ];
+    sv_path_join ( dir, sizeof ( dir ), store->root, game ? game : "" );
+    DIR* d = opendir ( dir );
+    if ( !d )
+        return errno == ENOENT ? SV_OK : sync_error ( job, SV_ERR_IO, "Could not open the cloud folder." );
+    SvStatus       result = SV_OK;
+    struct dirent* e;
+    while ( ( e = readdir ( d ) ) != nullptr )
+    {
+        char vid[ 32 ];
+        if ( game ? !version_name ( e->d_name, vid ) : !valid_game_id ( e->d_name ) )
+            continue;
+        struct stat st;
+        if ( fstatat ( dirfd ( d ), e->d_name, &st, AT_SYMLINK_NOFOLLOW ) != 0 )
+        {
+            result = SV_ERR_IO;
+            break;
+        }
+        if ( game ? !S_ISREG ( st.st_mode ) : !S_ISDIR ( st.st_mode ) )
+            continue;
+        if ( !sv_strlist_push ( names, e->d_name ) )
+        {
+            result = SV_ERR_IO;
+            break;
+        }
+    }
+    closedir ( d );
+    return result;
+}
+
+static void transfer_progress (
+    SyncJob*          job,
+    const CloudStore* store,
+    const char*       title,
+    SvProgressPhase   phase,
+    size_t            index,
+    size_t            total
 )
 {
-    if ( !cfg->webdav.enabled || !cfg->webdav.url[ 0 ] )
+    if ( !job->progress )
+        return;
+    SvProgressInfo pi = { .phase = phase, .cur_done = (int) index, .cur_total = (int) total };
+    sv_strlcpy ( pi.cur_game_title, title, sizeof ( pi.cur_game_title ) );
+    sv_strlcpy ( pi.cur_provider, store->name, sizeof ( pi.cur_provider ) );
+    job->progress ( job->ctx, &pi );
+}
+
+static SvStatus download_one (
+    SyncJob*               job,
+    const CloudStore*      store,
+    const char*            gid,
+    const char*            name,
+    const SvBackupVersion* existing
+)
+{
+    char vid[ 32 ], rel[ 160 ], zip[ SV_MAX_PATH ];
+    if ( !version_name ( name, vid ) )
+        return SV_ERR_INVALID;
+    snprintf ( rel, sizeof ( rel ), "%s/%s", gid, name );
+    if ( existing && job->mode == SV_SYNC_DOWNLOAD_ONLY )
         return SV_OK;
-    (void) mode;
-    char cache_dir[ SV_MAX_PATH ];
-    get_cloud_cache_dir ( cfg, cache_dir, sizeof ( cache_dir ) );
-
-    SvBackupGameGroup* groups = nullptr;
-    size_t             gcnt   = 0;
-    if ( !sv_list_backups ( cfg, &groups, &gcnt ) )
-        return SV_ERR_IO;
-
-    for ( size_t i = 0; i < gcnt; ++i )
+    if ( store->dav && existing )
     {
-        if ( game_id_filter && game_id_filter[ 0 ] && strcmp ( groups[ i ].game_id, game_id_filter ) != 0 )
-            continue;
-        SvStrList remote_files;
-        sv_strlist_init ( &remote_files );
-        sv_webdav_list_files ( &cfg->webdav, groups[ i ].game_id, &remote_files, nullptr, 0 );
-
-        for ( size_t j = 0; j < groups[ i ].version_count; ++j )
-        {
-            const SvBackupVersion* v = &groups[ i ].versions[ j ];
-            char                   fname[ 96 ];
-            snprintf ( fname, sizeof ( fname ), "%s.zip", v->version_id );
-            if ( sv_strlist_contains_ci ( &remote_files, fname ) )
-                continue;
-
-            if ( prog_fn )
-            {
-                SvProgressInfo pi = {
-                    .phase     = SV_PROG_CLOUD_UPLOAD,
-                    .cur_done  = (int) j,
-                    .cur_total = (int) groups[ i ].version_count
-                };
-                sv_strlcpy ( pi.cur_game_title, groups[ i ].game_title, sizeof ( pi.cur_game_title ) );
-                sv_strlcpy ( pi.cur_provider, "WebDAV", sizeof ( pi.cur_provider ) );
-                prog_fn ( prog_ctx, &pi );
-            }
-
-            char cached_zip[ SV_MAX_PATH ], rel[ SV_MAX_PATH ];
-            if ( !sv_pack_version_zip_cached ( v, cache_dir, cached_zip, sizeof ( cached_zip ), nullptr, nullptr ) )
-                continue;
-            snprintf ( rel, sizeof ( rel ), "%s/%s", groups[ i ].game_id, fname );
-            SvStatus st = sv_webdav_upload_file ( &cfg->webdav, rel, cached_zip, err_buf, err_cap );
-            if ( st != SV_OK )
-            {
-                sv_strlist_free ( &remote_files );
-                sv_backup_groups_free ( groups, gcnt );
-                return st;
-            }
-            if ( out_up )
-                ++( *out_up );
-        }
-        sv_strlist_free ( &remote_files );
+        // WebDAV confirms an immutable (game,version) pair. Do not download all old ZIPs on every sync.
+        if ( !sv_strlist_contains_ci ( &job->remote, rel ) && !sv_strlist_push ( &job->remote, rel ) )
+            return SV_ERR_IO;
+        return SV_OK;
     }
-    sv_backup_groups_free ( groups, gcnt );
-    (void) out_down;
-    return SV_OK;
+    if ( store->dav )
+    {
+        sv_path_join ( zip, sizeof ( zip ), job->cache, "download-XXXXXX" );
+        int fd = mkstemp ( zip );
+        if ( fd < 0 )
+            return SV_ERR_IO;
+        close ( fd );
+        SvStatus st = sv_webdav_download_file ( store->dav, rel, zip, job->error, job->cap );
+        if ( st != SV_OK )
+        {
+            unlink ( zip );
+            return st;
+        }
+    }
+    else
+        sv_path_join ( zip, sizeof ( zip ), store->root, rel );
+    SvStatus st      = SV_OK;
+    bool     replace = false;
+    if ( existing )
+    {
+        char     fp[ 65 ];
+        uint64_t cloud_ms;
+        if ( !sv_zip_progress ( zip, gid, &cloud_ms, fp ) )
+            st = sync_error ( job, SV_ERR_PARSE, "Cannot read cloud backup metadata." );
+        else if ( !fp[ 0 ] || !existing->source_fingerprint[ 0 ] || !cloud_ms || !existing->latest_save_mtime_ms )
+            return SV_OK;
+        else if ( strcmp ( fp, existing->source_fingerprint ) )
+        {
+            if ( !existing->is_permanent && existing->latest_save_mtime_ms
+                 && cloud_ms > existing->latest_save_mtime_ms + 2000 )
+                replace = true;
+            else if ( cloud_ms && existing->latest_save_mtime_ms > cloud_ms + 2000 )
+                return SV_OK; // The upload pass will retain a safety copy of the displaced archive.
+            else
+                st = sync_error (
+                    job,
+                    SV_ERR_CONFLICT,
+                    "Different saves share the same version. Neither was overwritten."
+                );
+        }
+    }
+    if ( st == SV_OK && ( !existing || replace ) )
+    {
+        if ( !sv_unpack_version_zip_ex ( zip, job->cfg->backup_dir, gid, vid, replace ) )
+            st = sync_error ( job, SV_ERR_IO, "Cannot unpack or verify cloud save. Original files kept." );
+        else
+        {
+            ++job->downloaded;
+            SV_LOG_INFO ( "cloud", "[%s] Downloaded %s", store->name, rel );
+        }
+    }
+    if ( store->dav )
+        unlink ( zip );
+    if ( st == SV_OK && !sv_strlist_contains_ci ( &job->remote, rel ) && !sv_strlist_push ( &job->remote, rel ) )
+        st = SV_ERR_IO;
+    return st;
+}
+
+static const SvBackupGameGroup* find_group ( const SvBackupGameGroup* groups, size_t n, const char* id )
+{
+    for ( size_t i = 0; i < n; ++i )
+        if ( !strcmp ( groups[ i ].game_id, id ) )
+            return &groups[ i ];
+    return nullptr;
+}
+
+static SvStatus download_game ( SyncJob* job, const CloudStore* store, const char* id, const SvBackupGameGroup* g )
+{
+    SvStatus  st    = SV_OK;
+    SvStrList files = { 0 };
+    st              = list_remote ( job, store, id, &files );
+    for ( size_t j = 0; st == SV_OK && j < files.count; ++j )
+    {
+        const SvBackupVersion* old = nullptr;
+        char                   vid[ 32 ];
+        if ( !version_name ( files.items[ j ], vid ) )
+            continue;
+        for ( size_t k = 0; g && k < g->version_count; ++k )
+            if ( !strcmp ( vid, g->versions[ k ].version_id ) )
+            {
+                old = &g->versions[ k ];
+                break;
+            }
+        transfer_progress ( job, store, id, SV_PROG_CLOUD_DOWNLOAD, j, files.count );
+        st = download_one ( job, store, id, files.items[ j ], old );
+    }
+
+    sv_strlist_free ( &files );
+    return st;
+}
+
+static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBackupGameGroup* g )
+{
+    SvStatus  st    = SV_OK;
+    SvStrList names = { 0 };
+    st              = list_remote ( job, store, g->game_id, &names );
+    for ( size_t j = 0; st == SV_OK && j < g->version_count; ++j )
+    {
+        SvBackupVersion* v = &g->versions[ j ];
+        if ( !v->path_count || !v->size_bytes )
+            continue;
+        char name[ 64 ], vid[ 32 ], rel[ 160 ], dst[ SV_MAX_PATH ];
+        snprintf ( name, sizeof ( name ), "%s.zip", v->version_id );
+        if ( !version_name ( name, vid ) )
+            continue;
+        snprintf ( rel, sizeof ( rel ), "%s/%s", g->game_id, name );
+        sv_path_join ( dst, sizeof ( dst ), store->root, rel );
+        bool replace = false;
+        if ( sv_strlist_contains_ci ( &names, name ) )
+        {
+            if ( job->mode != SV_SYNC_BIDIRECTIONAL || store->dav )
+                continue;
+            char     fp[ 65 ];
+            uint64_t remote_ms;
+            if ( !sv_zip_progress ( dst, g->game_id, &remote_ms, fp ) )
+            {
+                st = sync_error ( job, SV_ERR_PARSE, "Cannot read existing cloud archive." );
+                break;
+            }
+            if ( !fp[ 0 ] || !v->source_fingerprint[ 0 ] || !strcmp ( fp, v->source_fingerprint ) || !remote_ms
+                 || v->latest_save_mtime_ms <= remote_ms + 2000 )
+                continue;
+            replace = true;
+        }
+        transfer_progress ( job, store, g->game_title, SV_PROG_CLOUD_UPLOAD, j, g->version_count );
+        char packed[ SV_MAX_PATH ];
+        if ( !sv_verify_backup_version ( v, job->error, job->cap )
+             || !sv_pack_version_zip_cached ( v, job->cache, packed, sizeof ( packed ), nullptr, nullptr ) )
+        {
+            st = sync_error ( job, SV_ERR_IO, "Could not verify or pack local save." );
+            break;
+        }
+        if ( store->dav )
+            st = sv_webdav_upload_file ( store->dav, rel, packed, job->error, job->cap );
+        else if (
+            ( replace && !sv_preserve_cloud_zip ( g->game_id, dst ) ) || ( !replace && sv_path_exists ( dst ) )
+            || !sv_copy_file_atomic_sync ( packed, dst, nullptr, 0 )
+        )
+            st = sync_error ( job, SV_ERR_IO, "Could not safely copy backup to the cloud folder." );
+        if ( st == SV_OK )
+        {
+            ++job->uploaded;
+            SV_LOG_INFO ( "cloud", "[%s] Uploaded %s", store->name, rel );
+        }
+    }
+
+    sv_strlist_free ( &names );
+    return st;
+}
+
+typedef struct TransferBatch
+{
+    SyncJob*                 job;
+    const CloudStore*        store;
+    const SvStrList*         games;
+    const SvBackupGameGroup* groups;
+    size_t                   group_count;
+    SvStatus                 status;
+    pthread_mutex_t          lock;
+} TransferBatch;
+
+// Providers and versions of the same game stay ordered. Only distinct games run in parallel.
+static void transfer_game ( void* data, size_t i )
+{
+    TransferBatch* batch    = data;
+    SyncJob*       parent   = batch->job;
+    bool           download = batch->games != nullptr;
+    const char*    id       = download ? batch->games->items[ i ] : batch->groups[ i ].game_id;
+    if ( !valid_game_id ( id ) || ( parent->game && strcmp ( parent->game, id ) )
+         || ( !parent->game && sv_names_is_excluded_game_id ( id ) ) )
+        return;
+    pthread_mutex_lock ( &batch->lock );
+    if ( batch->status != SV_OK )
+    {
+        pthread_mutex_unlock ( &batch->lock );
+        return;
+    }
+    SyncJob child = *parent;
+    pthread_mutex_unlock ( &batch->lock );
+    char err[ 256 ] = "";
+    child.error     = err;
+    child.cap       = sizeof ( err );
+    child.uploaded = child.downloaded = 0;
+    sv_strlist_init ( &child.remote );
+    SvStatus status =
+        download ? download_game ( &child, batch->store, id, find_group ( batch->groups, batch->group_count, id ) )
+                 : upload_game ( &child, batch->store, &batch->groups[ i ] );
+    pthread_mutex_lock ( &batch->lock );
+    parent->uploaded += child.uploaded;
+    parent->downloaded += child.downloaded;
+    if ( batch->status == SV_OK && status != SV_OK )
+        batch->status = sync_error ( parent, status, err[ 0 ] ? err : "Could not transfer game saves." );
+    for ( size_t j = 0; batch->status == SV_OK && j < child.remote.count; ++j )
+        if ( !sv_strlist_push ( &parent->remote, child.remote.items[ j ] ) )
+            batch->status = sync_error ( parent, SV_ERR_IO, "Not enough memory for the cloud listing." );
+    pthread_mutex_unlock ( &batch->lock );
+    sv_strlist_free ( &child.remote );
+}
+
+static SvStatus transfer_store ( SyncJob* job, const CloudStore* store, bool download )
+{
+    SvStrList          games  = { 0 };
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    SvStatus           st     = SV_OK;
+    if ( download )
+    {
+        if ( job->game )
+        {
+            if ( !sv_strlist_push ( &games, job->game ) )
+                st = SV_ERR_IO;
+        }
+        else
+            st = list_remote ( job, store, nullptr, &games );
+    }
+    if ( st == SV_OK && !sv_list_backups ( job->cfg, &groups, &n ) )
+        st = SV_ERR_IO;
+    if ( st == SV_OK )
+    {
+        TransferBatch batch = {
+            .job         = job,
+            .store       = store,
+            .groups      = groups,
+            .games       = download ? &games : nullptr,
+            .group_count = n,
+            .status      = SV_OK,
+            .lock        = PTHREAD_MUTEX_INITIALIZER
+        };
+        int limit = download ? job->cfg->cloud_download_concurrency : job->cfg->cloud_upload_concurrency;
+        sv_parallel_for (
+            download ? games.count : n,
+            ( job->progress || job->game ) ? 1 : limit,
+            transfer_game,
+            &batch
+        );
+        pthread_mutex_destroy ( &batch.lock );
+        st = batch.status;
+    }
+    sv_strlist_free ( &games );
+    sv_backup_groups_free ( groups, n );
+    return st;
+}
+
+static SvStatus reconcile_live (
+    SyncJob*              job,
+    const SvGameDb*       db,
+    const SvLauncherInfo* launcher,
+    const SvGameEntry*    custom,
+    size_t                count
+)
+{
+    if ( !launcher )
+        return SV_OK;
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    if ( !sv_list_backups ( job->cfg, &groups, &n ) )
+        return SV_ERR_IO;
+    SvDetectedGame* games = nullptr;
+    size_t          total = 0;
+    sv_scan_games ( db, launcher, job->cfg, custom, count, false, &games, &total );
+    SvStatus status = SV_OK;
+    for ( size_t i = 0; i < total && status == SV_OK; ++i )
+    {
+        const SvDetectedGame* game = &games[ i ];
+        const char*           id   = game->entry.id;
+        if ( job->game && strcmp ( job->game, id ) )
+            continue;
+        if ( !game->path_count || !game->save_size || !game->latest_mtime_ms || sv_game_is_running ( game ) )
+            continue;
+        const SvBackupGameGroup* group  = find_group ( groups, n, id );
+        const SvBackupVersion*   newest = nullptr;
+        for ( size_t j = 0; group && j < group->version_count; ++j )
+        {
+            const SvBackupVersion* v = &group->versions[ j ];
+            if ( !v->path_count || !v->size_bytes || !v->latest_save_mtime_ms )
+                continue;
+            if ( !newest || v->latest_save_mtime_ms > newest->latest_save_mtime_ms )
+                newest = v;
+        }
+        char live_fp[ 65 ];
+        if ( !sv_compute_source_fingerprint ( game, live_fp, sizeof ( live_fp ) ) )
+        {
+            status = sync_error ( job, SV_ERR_IO, "Could not read live saves." );
+            break;
+        }
+        if ( newest && !strcmp ( newest->source_fingerprint, live_fp ) )
+            continue;
+        if ( !newest || game->latest_mtime_ms > newest->latest_save_mtime_ms + 2000 )
+        {
+            char vid[ 32 ];
+            status = sv_backup_game ( job->cfg, game, vid, sizeof ( vid ), job->error, job->cap );
+        }
+        else if ( newest->latest_save_mtime_ms > game->latest_mtime_ms + 2000 )
+        {
+            char rel[ 160 ];
+            snprintf ( rel, sizeof ( rel ), "%s/%s.zip", id, newest->version_id );
+            if ( !sv_strlist_contains_ci ( &job->remote, rel ) || !newest->source_fingerprint[ 0 ]
+                 || !sv_restore_matches_game ( job->cfg, launcher, newest, game ) )
+                continue;
+            if ( !sv_verify_gameplay ( newest ) )
+            {
+                status = sync_error (
+                    job,
+                    SV_ERR_CONFLICT,
+                    "Backup contents differ from the recorded progress. Live save kept."
+                );
+                break;
+            }
+            if ( sv_game_is_running ( game ) )
+                continue;
+            status = sv_restore_game ( job->cfg, launcher, newest, false, nullptr, job->error, job->cap );
+        }
+    }
+    sv_detected_games_free ( games, total );
+    sv_backup_groups_free ( groups, n );
+    return status;
+}
+
+static SvStatus run_sync (
+    SvConfig*             cfg,
+    const SvGameDb*       db,
+    const SvLauncherInfo* launcher,
+    const SvGameEntry*    custom,
+    size_t                count,
+    SvCloudProvider       provider,
+    SvSyncMode            mode,
+    const char*           gid,
+    SvProgressFn          fn,
+    void*                 ctx,
+    int*                  up,
+    int*                  down,
+    char*                 err,
+    size_t                cap
+)
+{
+    if ( up )
+        *up = 0;
+    if ( down )
+        *down = 0;
+    if ( err && cap )
+        *err = 0;
+    if ( !cfg || ( gid && !valid_game_id ( gid ) )
+         || ( mode != SV_SYNC_INCREMENTAL && mode != SV_SYNC_BIDIRECTIONAL && mode != SV_SYNC_DOWNLOAD_ONLY ) )
+        return SV_ERR_INVALID;
+    SyncJob    job = { .cfg = cfg, .mode = mode, .game = gid, .progress = fn, .ctx = ctx, .error = err, .cap = cap };
+    CloudStore stores[ 3 ]               = { 0 };
+    static const SvCloudProvider order[] = { SV_CLOUD_GDRIVE, SV_CLOUD_ONEDRIVE, SV_CLOUD_WEBDAV };
+    size_t                       n       = 0;
+    for ( size_t i = 0; i < 3; ++i )
+    {
+        SvCloudProvider p = order[ i ];
+        if ( provider != SV_CLOUD_NONE && provider != p )
+            continue;
+        if ( provider == SV_CLOUD_NONE && !cfg->redundant_cloud_backup && cfg->active_cloud != SV_CLOUD_NONE
+             && cfg->active_cloud != p )
+            continue;
+        if ( p == SV_CLOUD_WEBDAV )
+        {
+            if ( !cfg->webdav.enabled )
+                continue;
+            if ( !cfg->webdav.url[ 0 ] )
+                return sync_error ( &job, SV_ERR_INVALID, "WebDAV URL is empty." );
+            stores[ n ].dav    = &cfg->webdav;
+            stores[ n++ ].name = "WebDAV";
+        }
+        else
+        {
+            const SvOAuthCloudConfig* oc = p == SV_CLOUD_GDRIVE ? &cfg->gdrive : &cfg->onedrive;
+            if ( !oc->enabled )
+                continue;
+            const char* folder = oc->remote_folder[ 0 ] ? oc->remote_folder : "game_saver";
+            if ( !sv_dir_exists ( oc->local_sync_dir ) || strstr ( folder, ".." )
+                 || strlen ( oc->local_sync_dir ) + strlen ( folder ) + 160 >= SV_MAX_PATH )
+                return sync_error ( &job, SV_ERR_NOT_FOUND, "Cloud sync folder is not mounted or is invalid." );
+            sv_path_join ( stores[ n ].root, sizeof ( stores[ n ].root ), oc->local_sync_dir, folder );
+            stores[ n++ ].name = p == SV_CLOUD_GDRIVE ? "Google Drive" : "OneDrive";
+        }
+    }
+    if ( !n )
+        return provider == SV_CLOUD_NONE ? SV_OK
+                                         : sync_error ( &job, SV_ERR_NOT_FOUND, "Selected provider is not enabled." );
+    get_cloud_cache_dir ( cfg, job.cache, sizeof ( job.cache ) );
+    if ( strlen ( job.cache ) + 96 >= SV_MAX_PATH || !sv_dir_exists ( job.cache ) )
+        return sync_error ( &job, SV_ERR_IO, "Cloud cache is not available." );
+    SvStatus st = SV_OK;
+    if ( mode != SV_SYNC_INCREMENTAL )
+        for ( size_t i = 0; i < n && st == SV_OK; ++i )
+            st = transfer_store ( &job, &stores[ i ], true );
+    if ( st == SV_OK && mode == SV_SYNC_BIDIRECTIONAL )
+        st = reconcile_live ( &job, db, launcher, custom, count );
+    if ( mode != SV_SYNC_DOWNLOAD_ONLY )
+        for ( size_t i = 0; i < n && st == SV_OK; ++i )
+            st = transfer_store ( &job, &stores[ i ], false );
+    if ( up )
+        *up = job.uploaded;
+    if ( down )
+        *down = job.downloaded;
+    sv_strlist_free ( &job.remote );
+    return st;
+}
+
+SvStatus sv_cloud_sync_game_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom,
+    size_t                 count,
+    SvCloudProvider        provider,
+    SvSyncMode             mode,
+    const char*            gid,
+    SvProgressFn           fn,
+    void*                  ctx,
+    int*                   up,
+    int*                   down,
+    char*                  err,
+    size_t                 cap
+)
+{
+    if ( !gid || !gid[ 0 ] )
+        return SV_ERR_INVALID;
+    return run_sync ( cfg, db, launcher, custom, count, provider, mode, gid, fn, ctx, up, down, err, cap );
+}
+
+SvStatus sv_cloud_sync_all_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom,
+    size_t                 count,
+    SvCloudProvider        provider,
+    SvSyncMode             mode,
+    SvProgressFn           fn,
+    void*                  ctx,
+    int*                   up,
+    int*                   down,
+    char*                  err,
+    size_t                 cap
+)
+{
+    return run_sync ( cfg, db, launcher, custom, count, provider, mode, nullptr, fn, ctx, up, down, err, cap );
 }
 
 SvStatus sv_cloud_sync_game_ex (
     SvConfig*       cfg,
-    SvCloudProvider provider_filter,
+    SvCloudProvider provider,
     SvSyncMode      mode,
-    const char*     game_id,
-    SvProgressFn    prog_fn,
-    void*           prog_ctx,
-    int*            out_uploaded,
-    int*            out_downloaded,
-    char*           err_buf,
-    size_t          err_cap
+    const char*     gid,
+    SvProgressFn    fn,
+    void*           ctx,
+    int*            up,
+    int*            down,
+    char*           err,
+    size_t          cap
 )
 {
-    if ( out_uploaded )
-        *out_uploaded = 0;
-    if ( out_downloaded )
-        *out_downloaded = 0;
-    if ( !cfg )
-        return SV_ERR_INVALID;
-
-    // Ordered Google Drive -> OneDrive -> WebDAV
-    static const SvCloudProvider order[ 3 ] = { SV_CLOUD_GDRIVE, SV_CLOUD_ONEDRIVE, SV_CLOUD_WEBDAV };
-    SvStatus                     first_err  = SV_OK;
-    bool                         ran_any    = false;
-
-    for ( size_t i = 0; i < 3; ++i )
-    {
-        SvCloudProvider p = order[ i ];
-        if ( provider_filter != SV_CLOUD_NONE && provider_filter != p )
-            continue;
-        if ( provider_filter == SV_CLOUD_NONE && !cfg->redundant_cloud_backup && cfg->active_cloud != SV_CLOUD_NONE
-             && cfg->active_cloud != p )
-            continue;
-
-        SvStatus st = SV_OK;
-        if ( p == SV_CLOUD_GDRIVE && cfg->gdrive.enabled )
-        {
-            ran_any = true;
-            st      = sync_local_folder_provider (
-                cfg,
-                "Google Drive",
-                &cfg->gdrive,
-                mode,
-                game_id,
-                prog_fn,
-                prog_ctx,
-                out_uploaded,
-                out_downloaded,
-                err_buf,
-                err_cap
-            );
-        }
-        else if ( p == SV_CLOUD_ONEDRIVE && cfg->onedrive.enabled )
-        {
-            ran_any = true;
-            st      = sync_local_folder_provider (
-                cfg,
-                "OneDrive",
-                &cfg->onedrive,
-                mode,
-                game_id,
-                prog_fn,
-                prog_ctx,
-                out_uploaded,
-                out_downloaded,
-                err_buf,
-                err_cap
-            );
-        }
-        else if ( p == SV_CLOUD_WEBDAV && cfg->webdav.enabled )
-        {
-            ran_any = true;
-            st      = sync_webdav_provider (
-                cfg,
-                mode,
-                game_id,
-                prog_fn,
-                prog_ctx,
-                out_uploaded,
-                out_downloaded,
-                err_buf,
-                err_cap
-            );
-        }
-        if ( st != SV_OK && first_err == SV_OK )
-            first_err = st;
-    }
-
-    if ( !ran_any && provider_filter != SV_CLOUD_NONE )
-    {
-        if ( err_buf )
-            sv_strlcpy ( err_buf, "Selected cloud provider is not enabled.", err_cap );
-        return SV_ERR_NOT_FOUND;
-    }
-    return first_err;
+    return run_sync ( cfg, nullptr, nullptr, nullptr, 0, provider, mode, gid, fn, ctx, up, down, err, cap );
 }
 
 SvStatus sv_cloud_sync_game (
@@ -1149,7 +1526,8 @@ bool sv_schedule_is_due ( const SvConfig* cfg, uint64_t now_unix_sec )
     tm_loc.tm_min       = cfg->scheduled_minute;
     tm_loc.tm_sec       = 0;
     time_t today_target = mktime ( &tm_loc );
-    return now_unix_sec >= (uint64_t) today_target && cfg->last_scheduled_run_unix < (uint64_t) today_target;
+    return now_unix_sec >= (uint64_t) today_target && cfg->last_scheduled_run_unix < (uint64_t) today_target
+        && cfg->scheduled_anchor_unix < (uint64_t) today_target;
 }
 
 SvStatus sv_run_scheduled_task (
@@ -1175,38 +1553,20 @@ SvStatus sv_run_scheduled_task (
         SvDetectedGame* games = nullptr;
         size_t          cnt   = 0;
         sv_scan_games ( db, launcher, cfg, custom_games, custom_count, false, &games, &cnt );
-        for ( size_t i = 0; i < cnt; ++i )
-        {
-            bool created   = false;
-            char ver[ 32 ] = "";
-            if ( sv_backup_game_ex2 (
-                     cfg,
-                     &games[ i ],
-                     ver,
-                     sizeof ( ver ),
-                     prog_fn,
-                     prog_ctx,
-                     (int) i,
-                     (int) cnt,
-                     &created,
-                     true,
-                     nullptr,
-                     0
-                 )
-                 == SV_OK )
-            {
-                ++res.games_backed_up;
-                if ( created )
-                    ++res.games_created;
-            }
-        }
+        sv_backup_games ( cfg, games, cnt, prog_fn, prog_ctx, &res.games_backed_up, &res.games_created );
         sv_detected_games_free ( games, cnt );
     }
 
     SvSyncMode sm =
-        ( cfg->scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR ) ? SV_SYNC_BIDIRECTIONAL : SV_SYNC_INCREMENTAL;
-    st = sv_cloud_sync_all_ex (
+        cfg->scheduled_action == SV_SCHED_CLOUD_DOWNLOAD_ONLY
+            ? SV_SYNC_DOWNLOAD_ONLY
+            : ( cfg->scheduled_action == SV_SCHED_CLOUD_SYNC_BIDIR ? SV_SYNC_BIDIRECTIONAL : SV_SYNC_INCREMENTAL );
+    st = sv_cloud_sync_all_with_db (
         cfg,
+        db,
+        launcher,
+        custom_games,
+        custom_count,
         SV_CLOUD_NONE,
         sm,
         prog_fn,
@@ -1217,7 +1577,12 @@ SvStatus sv_run_scheduled_task (
         err_cap
     );
     cfg->last_scheduled_run_unix = sv_now_unix_sec ();
-    sv_config_save ( cfg, nullptr );
+    if ( !sv_config_record_schedule_run ( cfg ) && st == SV_OK )
+    {
+        st = SV_ERR_IO;
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "Could not record schedule completion.", err_cap );
+    }
     if ( out_res )
         *out_res = res;
     return st;

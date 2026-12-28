@@ -18,6 +18,23 @@ bool sv_gamedb_save ( const SvGameDb* db, const char* svdb_path );
 // Parses Ludusavi/PCGamingWiki manifest.yaml into SvGameDb and saves svdb_path.
 bool sv_gamedb_import_manifest_yaml ( SvGameDb* db, const char* yaml_path, const char* out_svdb_path );
 
+// Canonically deduplicates entries in-place by steam_id -> gog_id -> normalized title,
+// merging unique pure-save templates/exes and preserving zh_cn & install_folder. Returns merged count or SIZE_MAX on
+// allocation failure.
+size_t sv_gamedb_deduplicate ( SvGameDb* db );
+
+// Updates SvGameDb by preserving existing svdb_path (verified zh_cn), fetching & merging
+// Ludusavi manifest + Game-Save-Manager upstream DB (tolerating 1 source failure if >=1 succeeds),
+// canonically deduplicating, and saving to out_svdb_path.
+bool sv_gamedb_update_multi_source (
+    SvGameDb*   db,
+    const char* out_svdb_path,
+    size_t*     out_sources_ok,
+    size_t*     out_merged_dups,
+    char*       err_buf,
+    size_t      err_cap
+);
+
 // Pure gameplay save vs config/log/cache filtering helpers.
 bool sv_is_pure_config_template ( const char* tpl_or_path );
 bool sv_is_non_save_filename ( const char* filename );

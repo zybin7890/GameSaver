@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <utime.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -154,6 +155,18 @@ static void test_svdb_and_names ( void )
     );
     CHECK ( sv_names_classify_steam_excluded ( 1, false, sp_and_mp, 3, nullptr, 0 ), "Non-game app type excluded" );
 
+    CHECK (
+        sv_names_is_excluded ( "570" ) && sv_names_is_excluded ( "730" ) && sv_names_is_excluded ( "1517290" )
+            && sv_names_is_excluded_game_id ( "steam_730" ) && sv_names_is_excluded_game_id ( "steam:570" )
+            && !sv_names_is_excluded_game_id ( "custom_730" ) && !sv_names_is_excluded ( "1245620" ),
+        "Clean profiles exclude Dota 2, CS2 and Battlefield 2042 but keep games with a local campaign"
+    );
+    CHECK (
+        sv_is_non_save_filename ( "user_convars.vcfg" ) && sv_is_non_save_filename ( "voice_ban.dt" )
+            && !sv_is_non_save_filename ( "machine_convars.vcfg" ) && !sv_is_non_save_filename ( "slot1.sav" ),
+        "Steam client preferences are not game progress"
+    );
+
     sv_names_cache_set ( "999999", "网络竞技场", "Online Arena", true );
     SvDetectedGame arr[ 2 ] = { 0 };
     sv_strlcpy ( arr[ 0 ].entry.id, "steam_999999", sizeof ( arr[ 0 ].entry.id ) );
@@ -195,6 +208,11 @@ static void test_steam_proton_and_linux_resolution ( const char* root )
     sv_path_join ( rem_f, sizeof ( rem_f ), ud_remote, "run.save" );
     sv_write_entire_file ( sl2, "PROTON_SAVE_V1", 14 );
     sv_write_entire_file ( rem_f, "CLOUD_SAVE_V1", 13 );
+    char online_dir[ SV_MAX_PATH ], online_file[ SV_MAX_PATH ];
+    sv_path_join ( online_dir, sizeof ( online_dir ), steam, "userdata/123456/730/remote/cfg" );
+    sv_ensure_dir ( online_dir );
+    sv_path_join ( online_file, sizeof ( online_file ), online_dir, "cs2_preferred_items.txt" );
+    CHECK ( sv_write_entire_file ( online_file, "preference", 10 ), "Set up a Steam preferences-only directory" );
 
     char lf_path[ SV_MAX_PATH ], acf_path[ SV_MAX_PATH ], lu_path[ SV_MAX_PATH ];
     sv_path_join ( lf_path, sizeof ( lf_path ), sa_dir, "libraryfolders.vdf" );
@@ -281,7 +299,7 @@ static void test_steam_proton_and_linux_resolution ( const char* root )
     SvDetectedGame* det     = nullptr;
     size_t          det_cnt = 0;
     sv_scan_games ( &db, &li, &cfg, loaded_cust, loaded_cust_cnt, false, &det, &det_cnt );
-    bool found_elden = false, found_ud = false, found_custom = false;
+    bool found_elden = false, found_ud = false, found_custom = false, found_online = false;
     for ( size_t i = 0; i < det_cnt; ++i )
     {
         if ( strcmp ( det[ i ].entry.id, "steam_1245620" ) == 0 )
@@ -290,7 +308,10 @@ static void test_steam_proton_and_linux_resolution ( const char* root )
             found_ud = true;
         if ( strcmp ( det[ i ].entry.id, "custom_linux_1" ) == 0 )
             found_custom = true;
+        if ( strcmp ( det[ i ].entry.id, "steam_730" ) == 0 )
+            found_online = true;
     }
+    CHECK ( !found_online, "Ignore online-only preferences during Steam userdata discovery" );
     CHECK ( found_elden, "Scan detects Proton game from games_db.svdb" );
     CHECK ( found_ud, "Scan detects Steam userdata/<uid>/<appid>/remote" );
     CHECK ( found_custom, "Scan detects custom_games.json entry" );
@@ -704,6 +725,505 @@ static void test_external_launchers ( const char* root )
     sv_launcher_free ( &li );
 }
 
+static void set_file_mtime_sec ( const char* path, time_t sec )
+{
+    struct utimbuf ut = { .actime = sec, .modtime = sec };
+    utime ( path, &ut );
+}
+
+static bool file_is ( const char* path, const char* expected )
+{
+    char* data = nullptr;
+    bool  ok   = sv_read_entire_file ( path, &data, nullptr ) && !strcmp ( data, expected );
+    free ( data );
+    return ok;
+}
+
+static bool snapshot_contains ( const char* parent, const char* expected )
+{
+    DIR* d = opendir ( parent );
+    if ( !d )
+        return false;
+    bool           ok = false;
+    struct dirent* entry;
+    while ( ( entry = readdir ( d ) ) )
+    {
+        if ( entry->d_name[ 0 ] == '.' )
+            continue;
+        char path[ SV_MAX_PATH ], file[ SV_MAX_PATH ], meta[ SV_MAX_PATH ];
+        sv_path_join ( path, sizeof ( path ), parent, entry->d_name );
+        sv_path_join ( file, sizeof ( file ), path, "path1/slot1.sav" );
+        sv_path_join ( meta, sizeof ( meta ), path, "backup_info.json" );
+        if ( file_is ( file, expected ) && sv_file_exists ( meta ) )
+        {
+            ok = true;
+            break;
+        }
+    }
+    closedir ( d );
+    return ok;
+}
+
+static void test_v130_dedup_and_three_mode_newest_wins_sync ( const char* root )
+{
+    printf ( "[TEST] v1.3.0 GameDB deduplicate, Download-Only & Newest-Wins Bidirectional Sync\n" );
+
+    // 1. Canonical GameDB deduplication
+    SvGameDb db;
+    sv_gamedb_init ( &db );
+    db.count   = 3;
+    db.entries = (SvGameEntry*) calloc ( 3, sizeof ( SvGameEntry ) );
+    sv_strlcpy ( db.entries[ 0 ].id, "steam_1245620", sizeof ( db.entries[ 0 ].id ) );
+    sv_strlcpy ( db.entries[ 0 ].title, "ELDEN RING", sizeof ( db.entries[ 0 ].title ) );
+    sv_strlcpy ( db.entries[ 0 ].zh_cn, "艾尔登法环", sizeof ( db.entries[ 0 ].zh_cn ) );
+    sv_strlcpy ( db.entries[ 0 ].steam_id, "1245620", sizeof ( db.entries[ 0 ].steam_id ) );
+    sv_strlist_push ( &db.entries[ 0 ].win_templates, "{{p|appdata}}/EldenRing/{{p|uid}}" );
+
+    sv_strlcpy ( db.entries[ 1 ].id, "ludu_elden_ring", sizeof ( db.entries[ 1 ].id ) );
+    sv_strlcpy ( db.entries[ 1 ].title, "Elden Ring™", sizeof ( db.entries[ 1 ].title ) );
+    sv_strlcpy ( db.entries[ 1 ].steam_id, "1245620", sizeof ( db.entries[ 1 ].steam_id ) );
+    sv_strlist_push ( &db.entries[ 1 ].win_templates, "{{p|appdata}}/EldenRing/GraphicsConfig.xml" );
+    sv_strlist_push ( &db.entries[ 1 ].win_templates, "{{p|appdata}}/EldenRing/{{p|uid}}" );
+    sv_strlist_push ( &db.entries[ 1 ].exe_names, "eldenring.exe" );
+
+    sv_strlcpy ( db.entries[ 2 ].id, "gsm_elden_ring", sizeof ( db.entries[ 2 ].id ) );
+    sv_strlcpy ( db.entries[ 2 ].title, "Elden Ring", sizeof ( db.entries[ 2 ].title ) );
+    sv_strlist_push ( &db.entries[ 2 ].exe_names, "eldenring_alt.exe" );
+
+    size_t merged = sv_gamedb_deduplicate ( &db );
+    CHECK ( merged == 2 && db.count == 1, "Deduplicated 3 Elden Ring entries into 1 canonical entry" );
+    CHECK ( strcmp ( db.entries[ 0 ].zh_cn, "艾尔登法环" ) == 0, "Preserved verified zh_cn title" );
+    CHECK ( db.entries[ 0 ].exe_names.count == 2, "Merged unique exe_names across sources" );
+    sv_gamedb_free ( &db );
+
+    CHECK (
+        sv_is_non_save_filename ( "ServerManager_V2.sav" ) && sv_is_non_save_filename ( "chapter.save.upload" )
+            && sv_is_non_save_filename ( "config.py" ) && !sv_is_non_save_filename ( "profile.sav" ),
+        "Skip management and upload markers, keep game saves"
+    );
+    db.count             = 4;
+    db.entries           = calloc ( db.count, sizeof ( SvGameEntry ) );
+    const char* titles[] = { "Resident Evil 4", "Resident Evil 4 Remake", "N", "N++" };
+    for ( size_t i = 0; i < db.count; ++i )
+    {
+        SvGameEntry* e = &db.entries[ i ];
+        sv_strlcpy ( e->title, titles[ i ], sizeof ( e->title ) );
+        sv_strlcpy ( e->zh_cn, "中文同名", sizeof ( e->zh_cn ) );
+        if ( i < 2 )
+            sv_strlcpy ( e->gog_id, "12345", sizeof ( e->gog_id ) );
+        sv_strlist_push ( &e->win_templates, "{{p|appdata}}/Game/Save" );
+    }
+    CHECK (
+        sv_gamedb_deduplicate ( &db ) == 0 && db.count == 4,
+        "GOG bundles, localizations and plus signs cannot conflate different games"
+    );
+    sv_gamedb_free ( &db );
+    // 2. 3-mode sync: Download-Only & Bidirectional Newest-Wins
+    char save_dir[ SV_MAX_PATH ], save_file[ SV_MAX_PATH ], bk_a[ SV_MAX_PATH ], bk_b[ SV_MAX_PATH ],
+        cld_dir[ SV_MAX_PATH ];
+    sv_path_join ( save_dir, sizeof ( save_dir ), root, "v130_saves" );
+    sv_path_join ( save_file, sizeof ( save_file ), save_dir, "slot1.sav" );
+    sv_path_join ( bk_a, sizeof ( bk_a ), root, "v130_bk_a" );
+    sv_path_join ( bk_b, sizeof ( bk_b ), root, "v130_bk_b" );
+    sv_path_join ( cld_dir, sizeof ( cld_dir ), root, "v130_cloud" );
+    sv_ensure_dir ( save_dir );
+    sv_ensure_dir ( bk_a );
+    sv_ensure_dir ( bk_b );
+    sv_ensure_dir ( cld_dir );
+
+    SvGameEntry cust = { 0 };
+    sv_strlcpy ( cust.id, "custom_v130_sync", sizeof ( cust.id ) );
+    sv_strlcpy ( cust.title, "V130 Sync Quest", sizeof ( cust.title ) );
+    sv_strlcpy ( cust.platform, "Custom", sizeof ( cust.platform ) );
+    sv_strlist_push ( &cust.win_templates, save_dir );
+    cust.is_installed = true;
+
+    SvLauncherInfo li;
+    sv_launcher_init ( &li );
+
+    // Create newer cloud backup from machine A (mtime = 1800000500)
+    const char* cloud_payload = "CLOUD_NEWER_SAVE_PAYLOAD_V2";
+    sv_write_entire_file ( save_file, cloud_payload, strlen ( cloud_payload ) );
+    set_file_mtime_sec ( save_file, (time_t) 1800000500 );
+
+    SvConfig cfg_a;
+    sv_config_defaults ( &cfg_a );
+    sv_strlcpy ( cfg_a.backup_dir, bk_a, sizeof ( cfg_a.backup_dir ) );
+    cfg_a.gdrive.enabled = true;
+    sv_strlcpy ( cfg_a.gdrive.local_sync_dir, cld_dir, sizeof ( cfg_a.gdrive.local_sync_dir ) );
+
+    SvDetectedGame* det_a = nullptr;
+    size_t          cnt_a = 0;
+    sv_scan_games ( nullptr, &li, &cfg_a, &cust, 1, false, &det_a, &cnt_a );
+    CHECK ( cnt_a == 1, "Detected custom_v130_sync on machine A" );
+    char ver_cloud[ 64 ] = "";
+    CHECK (
+        sv_backup_game ( &cfg_a, &det_a[ 0 ], ver_cloud, sizeof ( ver_cloud ), nullptr, 0 ) == SV_OK,
+        "Machine A backup"
+    );
+    sv_detected_games_free ( det_a, cnt_a );
+
+    int up = 0, dn = 0;
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_a,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_INCREMENTAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK
+            && up == 1,
+        "Uploaded machine A backup to cloud"
+    );
+
+    // Machine B has an OLDER local backup + older live save (mtime = 1800000100)
+    const char* old_local = "LOCAL_OLDER_SAVE_V1";
+    sv_write_entire_file ( save_file, old_local, strlen ( old_local ) );
+    set_file_mtime_sec ( save_file, (time_t) 1800000100 );
+
+    SvConfig cfg_b;
+    sv_config_defaults ( &cfg_b );
+    sv_strlcpy ( cfg_b.backup_dir, bk_b, sizeof ( cfg_b.backup_dir ) );
+    cfg_b.gdrive.enabled = true;
+    sv_strlcpy ( cfg_b.gdrive.local_sync_dir, cld_dir, sizeof ( cfg_b.gdrive.local_sync_dir ) );
+
+    // Create a local-only version on B to verify SV_SYNC_DOWNLOAD_ONLY does NOT upload it!
+    char local_only_ver[ 64 ] = "2025-01-01_00-00-01";
+    char local_only_dir[ SV_MAX_PATH + 128 ], local_only_info[ SV_MAX_PATH + 160 ];
+    snprintf ( local_only_dir, sizeof ( local_only_dir ), "%s/%s/%s", bk_b, cust.id, local_only_ver );
+    sv_ensure_dir ( local_only_dir );
+    sv_path_join ( local_only_info, sizeof ( local_only_info ), local_only_dir, "backup_info.json" );
+    const char* dummy_meta =
+        "{\"game_id\":\"custom_v130_sync\",\"title\":\"V130 Sync "
+        "Quest\",\"created_ms\":1735689601000,\"latest_save_mtime_ms\":1735689601000,\"backup_paths\":[]}";
+    sv_write_entire_file ( local_only_info, dummy_meta, strlen ( dummy_meta ) );
+
+    up = 0;
+    dn = 0;
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_DOWNLOAD_ONLY,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK,
+        "SV_SYNC_DOWNLOAD_ONLY succeeded"
+    );
+    CHECK ( up == 0 && dn == 1, "Download-only downloaded 1 cloud version and uploaded 0 local versions" );
+    char should_not_exist_zip[ SV_MAX_PATH + 160 ];
+    snprintf (
+        should_not_exist_zip,
+        sizeof ( should_not_exist_zip ),
+        "%s/game_saver/%s/%s.zip",
+        cld_dir,
+        cust.id,
+        local_only_ver
+    );
+    CHECK ( !sv_file_exists ( should_not_exist_zip ), "Download-only did not upload local-only version to cloud" );
+
+    CHECK ( file_is ( save_file, old_local ), "Download-only leaves live progress unchanged" );
+    cfg_b.sync_mode              = SV_SYNC_DOWNLOAD_ONLY;
+    cfg_b.scheduled_action       = SV_SCHED_CLOUD_DOWNLOAD_ONLY;
+    cfg_b.scheduled_sync_enabled = true;
+    cfg_b.scheduled_anchor_unix  = 1800001000;
+    CHECK ( sv_config_save ( &cfg_b, nullptr ), "Save download-only schedule before executing" );
+    SvScheduleResult scheduled         = { 0 };
+    char             sync_error[ 256 ] = "";
+    CHECK (
+        sv_run_scheduled_task (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            nullptr,
+            nullptr,
+            &scheduled,
+            sync_error,
+            sizeof ( sync_error )
+        ) == SV_OK
+            && scheduled.uploaded == 0 && file_is ( save_file, old_local ) && !sv_file_exists ( should_not_exist_zip ),
+        "Scheduled download-only does not restore or upload"
+    );
+    SvConfig saved;
+    CHECK (
+        sv_config_load ( &saved, nullptr ) && saved.sync_mode == SV_SYNC_DOWNLOAD_ONLY
+            && saved.scheduled_action == SV_SCHED_CLOUD_DOWNLOAD_ONLY && saved.last_scheduled_run_unix > 0,
+        "Download-only settings and scheduled run time survive reload"
+    );
+    SvConfig old_session = saved;
+    saved.max_backups    = 11;
+    CHECK (
+        sv_config_save ( &saved, nullptr ) && sv_config_record_schedule_run ( &old_session ),
+        "Background schedule completion updates only the timestamp"
+    );
+    SvConfig persisted;
+    CHECK (
+        sv_config_load ( &persisted, nullptr ) && persisted.max_backups == 11,
+        "Schedule completion keeps settings edited during sync"
+    );
+    sv_strlist_free ( &persisted.install_override_ids );
+    sv_strlist_free ( &persisted.install_override_paths );
+    sv_strlist_free ( &saved.install_override_ids );
+    sv_strlist_free ( &saved.install_override_paths );
+    char pre[ SV_MAX_PATH ];
+    sv_path_join ( pre, sizeof ( pre ), getenv ( "GAMESAVER_DATA_DIR" ), "PreRestore/custom_v130_sync" );
+    CHECK ( sv_write_entire_file ( pre, "block", 5 ), "Created PreRestore failure fixture" );
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            sync_error,
+            sizeof ( sync_error )
+        ) != SV_OK
+            && sync_error[ 0 ] && file_is ( save_file, old_local ),
+        "Snapshot failure stops restore before live files change"
+    );
+    unlink ( pre );
+    char config_file[ SV_MAX_PATH ], stale[ SV_MAX_PATH ];
+    sv_path_join ( config_file, sizeof ( config_file ), save_dir, "GraphicsConfig.xml" );
+    sv_write_entire_file ( config_file, "display", 7 );
+    set_file_mtime_sec ( config_file, 1800001400 );
+    sv_path_join ( stale, sizeof ( stale ), save_dir, "stale.sav" );
+    sv_write_entire_file ( stale, "old", 3 );
+    set_file_mtime_sec ( stale, 1800000100 );
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            sync_error,
+            sizeof ( sync_error )
+        ) == SV_OK
+            && !dn && file_is ( save_file, cloud_payload ),
+        "Switching from download-only restores an already downloaded version that is still remote"
+    );
+    CHECK (
+        snapshot_contains ( pre, old_local ) && file_is ( config_file, "display" ) && !sv_file_exists ( stale ),
+        "PreRestore keeps the previous save and exact replacement preserves unrelated configuration"
+    );
+    sv_write_entire_file ( save_file, old_local, strlen ( old_local ) );
+    set_file_mtime_sec ( save_file, 1800000499 );
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK
+            && !up && !dn && file_is ( save_file, old_local ),
+        "Conflicting saves one second apart do not overwrite one another"
+    );
+    set_file_mtime_sec ( save_file, 1800000100 );
+    char missing_cloud[ SV_MAX_PATH ];
+    sv_path_join ( missing_cloud, sizeof ( missing_cloud ), root, "empty_provider" );
+    sv_ensure_dir ( missing_cloud );
+    sv_strlcpy ( cfg_b.gdrive.local_sync_dir, missing_cloud, sizeof ( cfg_b.gdrive.local_sync_dir ) );
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_b,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK
+            && file_is ( save_file, old_local ),
+        "A local-only historical version cannot replace live progress"
+    );
+    sv_strlcpy ( cfg_b.gdrive.local_sync_dir, cld_dir, sizeof ( cfg_b.gdrive.local_sync_dir ) );
+    // Now test Bidirectional Newest-Wins on fresh machine C where cloud is newer than live save -> auto-restores live
+    // save!
+    char bk_c[ SV_MAX_PATH ];
+    sv_path_join ( bk_c, sizeof ( bk_c ), root, "v130_bk_c" );
+    sv_ensure_dir ( bk_c );
+    SvConfig cfg_c = cfg_b;
+    sv_strlcpy ( cfg_c.backup_dir, bk_c, sizeof ( cfg_c.backup_dir ) );
+
+    sv_write_entire_file ( save_file, old_local, strlen ( old_local ) );
+    set_file_mtime_sec ( save_file, (time_t) 1800000100 );
+
+    up = 0;
+    dn = 0;
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_c,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK
+            && dn == 1,
+        "Bidirectional newest-wins sync downloaded cloud version"
+    );
+    char*  live_after = nullptr;
+    size_t live_len   = 0;
+    CHECK (
+        sv_read_entire_file ( save_file, &live_after, &live_len ) && live_after
+            && strcmp ( live_after, cloud_payload ) == 0,
+        "Bidirectional newest-wins auto-restored newer cloud save over older local save"
+    );
+    free ( live_after );
+
+    // Finally make local live save EVEN NEWER (mtime = 1800000900) -> Bidirectional sync auto-backups & uploads it!
+    const char* newest_local = "LOCAL_NEWEST_SAVE_PAYLOAD_V3";
+    sv_write_entire_file ( save_file, newest_local, strlen ( newest_local ) );
+    set_file_mtime_sec ( save_file, (time_t) 1800000900 );
+    sleep ( 1 );
+    up = 0;
+    dn = 0;
+    CHECK (
+        sv_cloud_sync_all_with_db (
+            &cfg_c,
+            nullptr,
+            &li,
+            &cust,
+            1,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            nullptr,
+            0
+        ) == SV_OK
+            && up >= 1,
+        "Bidirectional newest-wins auto-backed-up and uploaded newer local live save"
+    );
+
+    sv_game_entry_free ( &cust );
+    sv_launcher_free ( &li );
+}
+
+static void test_parallel_batch ( const char* root )
+{
+    enum
+    {
+        COUNT = 4
+    };
+    SvGameEntry custom[ COUNT ] = { 0 };
+    SvConfig    cfg;
+    sv_config_defaults ( &cfg );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "batch-local" );
+    sv_path_join ( cfg.gdrive.local_sync_dir, sizeof ( cfg.gdrive.local_sync_dir ), root, "batch-cloud" );
+    cfg.gdrive.enabled             = true;
+    cfg.cloud_download_concurrency = cfg.cloud_upload_concurrency = cfg.local_backup_concurrency = 3;
+    sv_ensure_dir ( cfg.gdrive.local_sync_dir );
+    for ( int i = 0; i < COUNT; ++i )
+    {
+        char dir[ SV_MAX_PATH ], file[ SV_MAX_PATH ];
+        snprintf ( custom[ i ].id, sizeof ( custom[ i ].id ), "custom_batch_%d", i );
+        snprintf ( custom[ i ].title, sizeof ( custom[ i ].title ), "Batch Game %d", i );
+        custom[ i ].is_custom = custom[ i ].is_installed = true;
+        sv_path_join ( dir, sizeof ( dir ), root, custom[ i ].id );
+        sv_ensure_dir ( dir );
+        sv_path_join ( file, sizeof ( file ), dir, "game.sav" );
+        sv_write_entire_file ( file, custom[ i ].title, strlen ( custom[ i ].title ) );
+        sv_strlist_push ( &custom[ i ].win_templates, dir );
+    }
+    SvLauncherInfo li;
+    sv_launcher_init ( &li );
+    SvDetectedGame* games = nullptr;
+    size_t          count = 0;
+    sv_scan_games ( nullptr, &li, &cfg, custom, COUNT, false, &games, &count );
+    int ok = 0, created = 0, up = 0, dn = 0;
+    sv_backup_games ( &cfg, games, count, nullptr, nullptr, &ok, &created );
+    CHECK ( ok == COUNT && created == COUNT, "Parallel backup creates one version per game" );
+    sv_backup_games ( &cfg, games, count, nullptr, nullptr, &ok, &created );
+    CHECK ( ok == COUNT && created == 0, "Parallel backup skips unchanged progress" );
+    if ( count )
+    {
+        SvDetectedGame legacy = games[ 0 ];
+        sv_strlcpy ( legacy.entry.id, "steam_730", sizeof ( legacy.entry.id ) );
+        legacy.entry.is_custom = false;
+        CHECK (
+            sv_backup_game ( &cfg, &legacy, nullptr, 0, nullptr, 0 ) == SV_OK,
+            "Seed a legacy online-only backup next to the local saves"
+        );
+    }
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_GDRIVE, SV_SYNC_INCREMENTAL, &up, &dn, nullptr, 0 ) == SV_OK && up == COUNT
+            && !dn,
+        "Parallel upload includes all local games and skips legacy online-only backups"
+    );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "batch-download" );
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_GDRIVE, SV_SYNC_DOWNLOAD_ONLY, &up, &dn, nullptr, 0 ) == SV_OK && !up
+            && dn == COUNT,
+        "Parallel download retrieves all game versions without uploading"
+    );
+    SvBackupGameGroup* groups = nullptr;
+    size_t             n      = 0;
+    bool               valid  = sv_list_backups ( &cfg, &groups, &n ) && n == COUNT;
+    for ( size_t i = 0; i < n; ++i )
+        valid = valid && groups[ i ].version_count == 1 && sv_verify_gameplay ( &groups[ i ].versions[ 0 ] );
+    CHECK ( valid, "Downloaded batch passes gameplay fingerprint verification" );
+    sv_backup_groups_free ( groups, n );
+    sv_detected_games_free ( games, count );
+    sv_launcher_free ( &li );
+    for ( int i = 0; i < COUNT; ++i )
+        sv_game_entry_free ( &custom[ i ] );
+}
+
 int main ( void )
 {
     char root[ SV_MAX_PATH ];
@@ -715,6 +1235,8 @@ int main ( void )
     test_backup_dedup_pin_prune_restore_export_cloud ( root );
     test_external_launchers ( root );
     test_log_rotation ( root );
+    test_v130_dedup_and_three_mode_newest_wins_sync ( root );
+    test_parallel_batch ( root );
 
     sv_remove_tree ( root );
     printf ( "RESULTS: %d passed, %d failed\n", g_pass, g_fail );

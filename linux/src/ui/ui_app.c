@@ -40,6 +40,7 @@ typedef struct UiApp
     GtkWidget* lib_content_stack;
 
     // History widgets
+    GtkWidget* hist_nav;
     GtkWidget* hist_games_list;
     GtkWidget* hist_vers_list;
     char       selected_hist_gid[ SV_MAX_ID ];
@@ -51,7 +52,9 @@ typedef struct UiApp
     GtkWidget* cust_list_box;
 
     // Cloud widgets
-    GtkWidget* cloud_mode_combo;
+    GtkWidget* cloud_mode_btns[ 3 ];
+    GtkWidget* cloud_sync_all_btn;
+    GtkWidget* cloud_mode_hint_lbl;
     GtkWidget* cloud_gd_dir;
     GtkWidget* cloud_gd_chk;
     GtkWidget* cloud_od_dir;
@@ -61,12 +64,26 @@ typedef struct UiApp
     GtkWidget* cloud_wd_user;
     GtkWidget* cloud_wd_pass;
     GtkWidget* cloud_status_lbl;
+    GtkWidget* schedule_enabled;
+    GtkWidget* schedule_action;
+    GtkWidget* schedule_type;
+    GtkWidget* schedule_time;
+    GtkWidget* schedule_interval;
+    GtkWidget* schedule_hour;
+    GtkWidget* schedule_minute;
+    GtkWidget* set_db_update;
 
     // Settings / Agent widgets
     GtkWidget* set_agent_lbl;
     GtkWidget* set_lang_combo;
     GtkWidget* set_backup_dir;
     GtkWidget* set_max_spin;
+    GtkWidget* set_log_days_spin;
+    GtkWidget* set_log_mb_spin;
+    GtkWidget* set_conc_local_spin;
+    GtkWidget* set_conc_up_spin;
+    GtkWidget* set_conc_dn_spin;
+    GtkWidget* set_autostart_chk;
     GtkWidget* set_autosync_chk;
     GtkWidget* set_allacct_chk;
 
@@ -89,6 +106,16 @@ typedef struct UiApp
 } UiApp;
 
 static const char* DARK_MICA_CSS =
+    "button, button:active, button:checked, button:hover, combobox button, spinbutton button { background-image: none; "
+    "box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
+    "button:disabled { opacity: 0.55; }\n"
+    "list, list row, flowboxchild { background-color: transparent; color: #F1F5F9; }\n"
+    "list row:selected { background-color: #1F3766; border-radius: 6px; }\n"
+    "spinbutton entry, spinbutton button { border: none; color: #E2E8F0; background-color: transparent; padding: 0 "
+    "4px; }\n"
+    "spinbutton button:hover { background-color: #294675; }\n"
+    "combobox button, combobox button:hover, combobox button:checked { color: #F1F5F9; background-color: #1D2638; }\n"
+    "dialog.sv-modal > box { padding: 0 8px 10px; }\n"
     "window { background-color: #0C0F16; color: #F1F5F9; font-family: 'Noto Sans CJK SC', 'Ubuntu', sans-serif; }\n"
     ".sv-sidebar { background-color: #111622; border-right: 1px solid #1E293B; padding: 14px 10px; }\n"
     ".sv-brand-title { font-size: 18px; font-weight: 700; color: #F8FAFC; }\n"
@@ -115,10 +142,24 @@ static const char* DARK_MICA_CSS =
     ".sv-sec-btn:hover { background-color: #27324A; }\n"
     "entry, spinbutton, combobox button { background-color: #111622; color: #F1F5F9; border: 1px solid #334155; "
     "border-radius: 6px; padding: 5px 8px; }\n"
-    "textview, textview text { background-color: #0B0E14; color: #CBD5E1; font-family: monospace; font-size: 12px; }\n";
+    "textview, textview text { background-color: #0B0E14; color: #CBD5E1; font-family: monospace; font-size: 12px; }\n"
+    "dialog.sv-modal, dialog.sv-modal > box { background-color: #131824; color: #F1F5F9; }\n"
+    ".sv-modal-card { background-color: #171E2E; border: 1px solid #2A3854; border-radius: 12px; padding: 18px; }\n"
+    ".sv-modal-title { font-size: 17px; font-weight: 700; color: #F8FAFC; }\n"
+    ".sv-warn-box { background-color: #2C1E12; border: 1px solid #D97706; border-radius: 8px; padding: 8px 12px; "
+    "color: #FCD34D; font-size: 12px; }\n"
+    ".sv-danger-btn { background-color: #DC2626; color: #FFFFFF; border-radius: 7px; padding: 6px 14px; border: none; "
+    "font-weight: 600; }\n"
+    ".sv-danger-btn:hover { background-color: #EF4444; }\n"
+    ".sv-seg-box { background-color: #111622; border: 1px solid #26344D; border-radius: 8px; padding: 3px; }\n"
+    ".sv-seg-btn { background: transparent; border: none; border-radius: 6px; padding: 5px 12px; color: #94A3B8; "
+    "font-weight: 600; }\n"
+    ".sv-seg-btn:checked { background-color: #2563EB; color: #FFFFFF; }\n"
+    ".sv-section-hdr { font-size: 14px; font-weight: 700; color: #E2E8F0; }\n";
 
 static void apply_css ( void )
 {
+    g_object_set ( gtk_settings_get_default (), "gtk-application-prefer-dark-theme", TRUE, nullptr );
     GtkCssProvider* prov = gtk_css_provider_new ();
     gtk_css_provider_load_from_data ( prov, DARK_MICA_CSS, -1, nullptr );
     GdkScreen* scr = gdk_screen_get_default ();
@@ -158,6 +199,269 @@ static void populate_custom_list ( UiApp* app );
 static void refresh_logs_view ( UiApp* app );
 static void refresh_agent_status ( UiApp* app );
 
+static void rescan_games ( UiApp* app );
+
+static bool run_styled_confirm_modal (
+    GtkWindow*  parent,
+    const char* title_txt,
+    const char* meta_line,
+    const char* body_txt,
+    const char* warn_txt,
+    const char* confirm_txt,
+    bool        is_danger
+)
+{
+    GtkWidget* dlg = gtk_dialog_new ();
+    gtk_window_set_title ( GTK_WINDOW ( dlg ), title_txt ? title_txt : "Game Saver" );
+    if ( parent )
+    {
+        gtk_window_set_transient_for ( GTK_WINDOW ( dlg ), parent );
+        gtk_window_set_modal ( GTK_WINDOW ( dlg ), TRUE );
+    }
+    gtk_window_set_resizable ( GTK_WINDOW ( dlg ), FALSE );
+    gtk_window_set_default_size ( GTK_WINDOW ( dlg ), 460, -1 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( dlg ), "sv-modal" );
+
+    GtkWidget* content = gtk_dialog_get_content_area ( GTK_DIALOG ( dlg ) );
+    gtk_container_set_border_width ( GTK_CONTAINER ( content ), 14 );
+
+    GtkWidget* card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 10 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( card ), "sv-modal-card" );
+
+    GtkWidget* hdr = gtk_label_new ( title_txt ? title_txt : "" );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( hdr ), "sv-modal-title" );
+    gtk_label_set_xalign ( GTK_LABEL ( hdr ), 0.0f );
+    gtk_box_pack_start ( GTK_BOX ( card ), hdr, FALSE, FALSE, 0 );
+
+    if ( meta_line && meta_line[ 0 ] )
+    {
+        GtkWidget* ml = gtk_label_new ( meta_line );
+        gtk_style_context_add_class ( gtk_widget_get_style_context ( ml ), "sv-muted" );
+        gtk_label_set_xalign ( GTK_LABEL ( ml ), 0.0f );
+        gtk_label_set_line_wrap ( GTK_LABEL ( ml ), TRUE );
+        gtk_label_set_max_width_chars ( GTK_LABEL ( ml ), 54 );
+        gtk_box_pack_start ( GTK_BOX ( card ), ml, FALSE, FALSE, 0 );
+    }
+
+    if ( warn_txt && warn_txt[ 0 ] )
+    {
+        GtkWidget* wl = gtk_label_new ( warn_txt );
+        gtk_style_context_add_class ( gtk_widget_get_style_context ( wl ), "sv-warn-box" );
+        gtk_label_set_xalign ( GTK_LABEL ( wl ), 0.0f );
+        gtk_label_set_line_wrap ( GTK_LABEL ( wl ), TRUE );
+        gtk_label_set_max_width_chars ( GTK_LABEL ( wl ), 54 );
+        gtk_box_pack_start ( GTK_BOX ( card ), wl, FALSE, FALSE, 0 );
+    }
+
+    if ( body_txt && body_txt[ 0 ] )
+    {
+        GtkWidget* bl = gtk_label_new ( body_txt );
+        gtk_label_set_xalign ( GTK_LABEL ( bl ), 0.0f );
+        gtk_label_set_line_wrap ( GTK_LABEL ( bl ), TRUE );
+        gtk_label_set_max_width_chars ( GTK_LABEL ( bl ), 54 );
+        gtk_box_pack_start ( GTK_BOX ( card ), bl, FALSE, FALSE, 0 );
+    }
+
+    GtkWidget* act_cancel =
+        gtk_dialog_add_button ( GTK_DIALOG ( dlg ), sv_tr ( STR_MODAL_CANCEL ), GTK_RESPONSE_CANCEL );
+    GtkWidget* act_ok =
+        gtk_dialog_add_button ( GTK_DIALOG ( dlg ), confirm_txt ? confirm_txt : "OK", GTK_RESPONSE_ACCEPT );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( act_cancel ), "sv-sec-btn" );
+    gtk_style_context_add_class (
+        gtk_widget_get_style_context ( act_ok ),
+        is_danger ? "sv-danger-btn" : "sv-primary-btn"
+    );
+
+    gtk_widget_set_margin_bottom ( card, 10 );
+    gtk_box_pack_start ( GTK_BOX ( content ), card, TRUE, TRUE, 0 );
+    gtk_widget_show_all ( dlg );
+    int resp = gtk_dialog_run ( GTK_DIALOG ( dlg ) );
+    gtk_widget_destroy ( dlg );
+    return resp == GTK_RESPONSE_ACCEPT;
+}
+
+typedef struct GameDetailsCtx
+{
+    UiApp*     app;
+    char       game_id[ SV_MAX_ID ];
+    GtkWidget* dlg;
+    GtkWidget* save_lbl;
+    GtkWidget* inst_lbl;
+    GtkWidget* ov_lbl;
+    GtkWidget* mon_chk;
+} GameDetailsCtx;
+
+static const SvDetectedGame* find_detected_game_by_id ( const UiApp* app, const char* gid )
+{
+    if ( !app || !gid )
+        return nullptr;
+    for ( size_t i = 0; i < app->game_count; ++i )
+    {
+        if ( strcmp ( app->games[ i ].entry.id, gid ) == 0 )
+            return &app->games[ i ];
+    }
+    return nullptr;
+}
+
+static void refresh_game_details_labels ( GameDetailsCtx* ctx )
+{
+    const SvDetectedGame* g = find_detected_game_by_id ( ctx->app, ctx->game_id );
+    if ( !g )
+        return;
+
+    char save_buf[ SV_MAX_PATH * 2 ] = "";
+    if ( g->path_count > 0 )
+    {
+        for ( size_t i = 0; i < g->path_count && i < 3; ++i )
+        {
+            if ( i > 0 )
+                strncat ( save_buf, "\n", sizeof ( save_buf ) - strlen ( save_buf ) - 1 );
+            strncat ( save_buf, g->paths[ i ].resolved, sizeof ( save_buf ) - strlen ( save_buf ) - 1 );
+        }
+    }
+    else
+    {
+        sv_strlcpy ( save_buf, sv_tr ( STR_LIB_NONE ), sizeof ( save_buf ) );
+    }
+    gtk_label_set_text ( GTK_LABEL ( ctx->save_lbl ), save_buf );
+
+    const char* inst = g->entry.install_path[ 0 ] ? g->entry.install_path : sv_tr ( STR_MODAL_INSTALL_NOT_FOUND );
+    gtk_label_set_text ( GTK_LABEL ( ctx->inst_lbl ), inst );
+
+    char sz[ 32 ], bk[ 64 ], ov[ 256 ];
+    sv_format_size ( g->save_size, sz, sizeof ( sz ) );
+    if ( g->latest_backup_str[ 0 ] )
+        sv_format_version_display ( g->latest_backup_str, bk, sizeof ( bk ) );
+    else
+        sv_strlcpy ( bk, sv_tr ( STR_LIB_NONE ), sizeof ( bk ) );
+    snprintf (
+        ov,
+        sizeof ( ov ),
+        "%s: %s   |   %s: %s",
+        sv_tr ( STR_LIB_SAVE_LBL ),
+        sz,
+        sv_tr ( STR_LIB_LATEST_BACKUP_LBL ),
+        bk
+    );
+    gtk_label_set_text ( GTK_LABEL ( ctx->ov_lbl ), ov );
+}
+
+static void on_details_mon_toggled ( GtkToggleButton* tb, gpointer user_data )
+{
+    GameDetailsCtx* ctx = (GameDetailsCtx*) user_data;
+    bool            en  = gtk_toggle_button_get_active ( tb );
+    SvStrList       en_ids, dis_ids;
+    sv_strlist_init ( &en_ids );
+    sv_strlist_init ( &dis_ids );
+    sv_monitor_prefs_load ( nullptr, &en_ids, &dis_ids );
+
+    SvStrList new_en, new_dis;
+    sv_strlist_init ( &new_en );
+    sv_strlist_init ( &new_dis );
+    for ( size_t i = 0; i < en_ids.count; ++i )
+        if ( sv_strcasecmp ( en_ids.items[ i ], ctx->game_id ) != 0 )
+            sv_strlist_push ( &new_en, en_ids.items[ i ] );
+    for ( size_t i = 0; i < dis_ids.count; ++i )
+        if ( sv_strcasecmp ( dis_ids.items[ i ], ctx->game_id ) != 0 )
+            sv_strlist_push ( &new_dis, dis_ids.items[ i ] );
+    if ( en )
+        sv_strlist_push_unique_ci ( &new_en, ctx->game_id );
+    else
+        sv_strlist_push_unique_ci ( &new_dis, ctx->game_id );
+
+    sv_monitor_prefs_save ( nullptr, &new_en, &new_dis );
+    sv_strlist_free ( &en_ids );
+    sv_strlist_free ( &dis_ids );
+    sv_strlist_free ( &new_en );
+    sv_strlist_free ( &new_dis );
+    sv_agent_send_cmd ( "RELOAD", nullptr, 0 );
+    rescan_games ( ctx->app );
+}
+
+static void on_details_change_dir ( GtkButton* btn, gpointer user_data )
+{
+    (void) btn;
+    GameDetailsCtx*       ctx = (GameDetailsCtx*) user_data;
+    const SvDetectedGame* g   = find_detected_game_by_id ( ctx->app, ctx->game_id );
+    if ( !g )
+        return;
+
+    GtkFileChooserNative* fc = gtk_file_chooser_native_new (
+        sv_tr ( STR_MODAL_CHANGE_DIR ),
+        GTK_WINDOW ( ctx->dlg ),
+        GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+        "Select",
+        sv_tr ( STR_MODAL_CANCEL )
+    );
+    if ( gtk_native_dialog_run ( GTK_NATIVE_DIALOG ( fc ) ) == GTK_RESPONSE_ACCEPT )
+    {
+        char* folder = gtk_file_chooser_get_filename ( GTK_FILE_CHOOSER ( fc ) );
+        if ( folder )
+        {
+            if ( sv_validate_game_install_dir ( folder, &g->entry.win_templates, &g->entry.exe_names ) )
+            {
+                sv_config_set_install_override ( &ctx->app->cfg, ctx->game_id, folder );
+                sv_config_save ( &ctx->app->cfg, nullptr );
+                rescan_games ( ctx->app );
+                refresh_game_details_labels ( ctx );
+            }
+            else
+            {
+                set_status ( ctx->app, "Selected folder does not match game executables or save layout." );
+            }
+            g_free ( folder );
+        }
+    }
+    g_object_unref ( fc );
+}
+
+static void on_details_reset_dir ( GtkButton* btn, gpointer user_data )
+{
+    (void) btn;
+    GameDetailsCtx* ctx = (GameDetailsCtx*) user_data;
+    if ( sv_config_clear_install_override ( &ctx->app->cfg, ctx->game_id ) )
+    {
+        sv_config_save ( &ctx->app->cfg, nullptr );
+        rescan_games ( ctx->app );
+        refresh_game_details_labels ( ctx );
+    }
+}
+
+static void on_details_sync_game ( GtkButton* btn, gpointer user_data )
+{
+    (void) btn;
+    GameDetailsCtx* ctx = (GameDetailsCtx*) user_data;
+    int             up = 0, dn = 0;
+    char            err[ 256 ] = "", msg[ 320 ];
+    SvStatus        st         = sv_cloud_sync_game_with_db (
+        &ctx->app->cfg,
+        &ctx->app->db,
+        &ctx->app->launcher,
+        ctx->app->custom_games,
+        ctx->app->custom_count,
+        SV_CLOUD_NONE,
+        ctx->app->cfg.sync_mode,
+        ctx->game_id,
+        nullptr,
+        nullptr,
+        &up,
+        &dn,
+        err,
+        sizeof ( err )
+    );
+    rescan_games ( ctx->app );
+    refresh_game_details_labels ( ctx );
+    snprintf (
+        msg,
+        sizeof ( msg ),
+        st == SV_OK ? "Synced %s (%d up, %d down)" : "Sync error: %s",
+        st == SV_OK ? ctx->game_id : err,
+        up,
+        dn
+    );
+    set_status ( ctx->app, msg );
+}
+
 static void rescan_games ( UiApp* app )
 {
     sv_detected_games_free ( app->games, app->game_count );
@@ -183,7 +487,7 @@ static void rescan_games ( UiApp* app )
     reload_backups ( app );
 
     char msg[ 128 ];
-    snprintf ( msg, sizeof ( msg ), "Scanned %zu games (DB: %zu)", app->game_count, app->db.count );
+    snprintf ( msg, sizeof ( msg ), sv_tr ( STR_SCANNED_F ), app->game_count, app->db.count );
     set_status ( app, msg );
 }
 
@@ -219,7 +523,22 @@ static void on_backup_one_clicked ( GtkButton* btn, gpointer user_data )
                 if ( created && app->cfg.auto_sync_after_backup )
                 {
                     int up = 0, dn = 0;
-                    sv_cloud_sync_game ( &app->cfg, SV_CLOUD_NONE, app->cfg.sync_mode, gid, &up, &dn, nullptr, 0 );
+                    sv_cloud_sync_game_with_db (
+                        &app->cfg,
+                        &app->db,
+                        &app->launcher,
+                        app->custom_games,
+                        app->custom_count,
+                        SV_CLOUD_NONE,
+                        app->cfg.sync_mode,
+                        gid,
+                        nullptr,
+                        nullptr,
+                        &up,
+                        &dn,
+                        err,
+                        sizeof ( err )
+                    );
                 }
                 snprintf (
                     msg,
@@ -227,8 +546,10 @@ static void on_backup_one_clicked ( GtkButton* btn, gpointer user_data )
                     "%s: %s (%s)",
                     sv_game_display_name ( &app->games[ i ].entry ),
                     ver,
-                    created ? "backed up" : "unchanged"
+                    sv_tr ( created ? STR_LIB_BACKUP_OK : STR_LIB_UNCHANGED )
                 );
+                if ( err[ 0 ] )
+                    sv_strlcpy ( msg, err, sizeof ( msg ) );
                 populate_library ( app );
                 reload_backups ( app );
             }
@@ -278,12 +599,138 @@ static void on_goto_restore_clicked ( GtkButton* btn, gpointer user_data )
     if ( gid )
         sv_strlcpy ( app->selected_hist_gid, gid, sizeof ( app->selected_hist_gid ) );
     reload_backups ( app );
-    gtk_stack_set_visible_child_name ( GTK_STACK ( app->stack ), "history" );
+    gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->hist_nav ), TRUE );
 }
 
 static int             g_sort_cmp_ctx = 0;
 static SvDetectedGame* g_sort_arr     = nullptr;
-static int             cmp_idx_for_ui ( const void* a, const void* b )
+
+static void on_game_details_clicked ( GtkButton* btn, gpointer user_data )
+{
+    UiApp*      app = (UiApp*) user_data;
+    const char* gid = (const char*) g_object_get_data ( G_OBJECT ( btn ), "game_id" );
+    if ( !gid )
+        return;
+    const SvDetectedGame* g = find_detected_game_by_id ( app, gid );
+    if ( !g )
+        return;
+
+    GameDetailsCtx ctx = { 0 };
+    ctx.app            = app;
+    sv_strlcpy ( ctx.game_id, gid, sizeof ( ctx.game_id ) );
+
+    ctx.dlg = gtk_dialog_new ();
+    gtk_window_set_title ( GTK_WINDOW ( ctx.dlg ), sv_tr ( STR_MODAL_GAME_DETAILS_TITLE ) );
+    gtk_window_set_transient_for ( GTK_WINDOW ( ctx.dlg ), GTK_WINDOW ( app->window ) );
+    gtk_window_set_modal ( GTK_WINDOW ( ctx.dlg ), TRUE );
+    gtk_window_set_default_size ( GTK_WINDOW ( ctx.dlg ), 580, -1 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ctx.dlg ), "sv-modal" );
+
+    GtkWidget* content = gtk_dialog_get_content_area ( GTK_DIALOG ( ctx.dlg ) );
+    gtk_container_set_border_width ( GTK_CONTAINER ( content ), 14 );
+
+    GtkWidget* card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 10 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( card ), "sv-modal-card" );
+
+    GtkWidget* hdr_row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
+    GtkWidget* t_lbl   = gtk_label_new ( sv_game_display_name ( &g->entry ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( t_lbl ), "sv-modal-title" );
+    gtk_label_set_xalign ( GTK_LABEL ( t_lbl ), 0.0f );
+    GtkWidget* p_lbl = gtk_label_new ( g->entry.platform );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( p_lbl ), "sv-pill" );
+    gtk_box_pack_start ( GTK_BOX ( hdr_row ), t_lbl, TRUE, TRUE, 0 );
+    gtk_box_pack_end ( GTK_BOX ( hdr_row ), p_lbl, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), hdr_row, FALSE, FALSE, 0 );
+
+    GtkWidget* sp_hdr = gtk_label_new ( sv_tr ( STR_MODAL_SAVE_PATH ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( sp_hdr ), "sv-section-hdr" );
+    gtk_label_set_xalign ( GTK_LABEL ( sp_hdr ), 0.0f );
+    ctx.save_lbl = gtk_label_new ( "" );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ctx.save_lbl ), "sv-muted" );
+    gtk_label_set_xalign ( GTK_LABEL ( ctx.save_lbl ), 0.0f );
+    gtk_label_set_selectable ( GTK_LABEL ( ctx.save_lbl ), TRUE );
+    gtk_label_set_line_wrap ( GTK_LABEL ( ctx.save_lbl ), TRUE );
+    gtk_box_pack_start ( GTK_BOX ( card ), sp_hdr, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), ctx.save_lbl, FALSE, FALSE, 0 );
+
+    GtkWidget* ip_hdr = gtk_label_new ( sv_tr ( STR_MODAL_INSTALL_PATH ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ip_hdr ), "sv-section-hdr" );
+    gtk_label_set_xalign ( GTK_LABEL ( ip_hdr ), 0.0f );
+    ctx.inst_lbl = gtk_label_new ( "" );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ctx.inst_lbl ), "sv-muted" );
+    gtk_label_set_xalign ( GTK_LABEL ( ctx.inst_lbl ), 0.0f );
+    gtk_label_set_selectable ( GTK_LABEL ( ctx.inst_lbl ), TRUE );
+    gtk_label_set_line_wrap ( GTK_LABEL ( ctx.inst_lbl ), TRUE );
+
+    GtkWidget* ip_btns  = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
+    GtkWidget* b_chgdir = gtk_button_new_with_label ( sv_tr ( STR_MODAL_CHANGE_DIR ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_chgdir ), "sv-sec-btn" );
+    g_signal_connect ( b_chgdir, "clicked", G_CALLBACK ( on_details_change_dir ), &ctx );
+    GtkWidget* b_rstdir = gtk_button_new_with_label ( sv_tr ( STR_MODAL_RESET_DIR ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_rstdir ), "sv-sec-btn" );
+    g_signal_connect ( b_rstdir, "clicked", G_CALLBACK ( on_details_reset_dir ), &ctx );
+    gtk_box_pack_start ( GTK_BOX ( ip_btns ), b_chgdir, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( ip_btns ), b_rstdir, FALSE, FALSE, 0 );
+
+    gtk_box_pack_start ( GTK_BOX ( card ), ip_hdr, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), ctx.inst_lbl, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), ip_btns, FALSE, FALSE, 0 );
+
+    GtkWidget* ov_hdr = gtk_label_new ( sv_tr ( STR_MODAL_BACKUP_OVERVIEW ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ov_hdr ), "sv-section-hdr" );
+    gtk_label_set_xalign ( GTK_LABEL ( ov_hdr ), 0.0f );
+    ctx.ov_lbl = gtk_label_new ( "" );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ctx.ov_lbl ), "sv-muted" );
+    gtk_label_set_xalign ( GTK_LABEL ( ctx.ov_lbl ), 0.0f );
+    gtk_box_pack_start ( GTK_BOX ( card ), ov_hdr, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), ctx.ov_lbl, FALSE, FALSE, 0 );
+
+    ctx.mon_chk = gtk_check_button_new_with_label ( sv_tr ( STR_MODAL_AUTO_BACKUP_GAME ) );
+    gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( ctx.mon_chk ), g->entry.auto_monitor );
+    g_signal_connect ( ctx.mon_chk, "toggled", G_CALLBACK ( on_details_mon_toggled ), &ctx );
+    GtkWidget* mon_desc = gtk_label_new ( sv_tr ( STR_MODAL_AUTO_BACKUP_DESC ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( mon_desc ), "sv-muted" );
+    gtk_label_set_xalign ( GTK_LABEL ( mon_desc ), 0.0f );
+    gtk_box_pack_start ( GTK_BOX ( card ), ctx.mon_chk, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), mon_desc, FALSE, FALSE, 0 );
+
+    GtkWidget* act_row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
+    GtkWidget* b_bk    = gtk_button_new_with_label ( sv_tr ( STR_LIB_BACKUP_NOW ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_bk ), "sv-primary-btn" );
+    g_object_set_data_full ( G_OBJECT ( b_bk ), "game_id", g_strdup ( gid ), g_free );
+    g_signal_connect ( b_bk, "clicked", G_CALLBACK ( on_backup_one_clicked ), app );
+
+    GtkWidget* b_sync = gtk_button_new_with_label ( sv_tr ( STR_MODAL_SYNC_THIS_GAME ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_sync ), "sv-sec-btn" );
+    g_signal_connect ( b_sync, "clicked", G_CALLBACK ( on_details_sync_game ), &ctx );
+
+    gtk_box_pack_start ( GTK_BOX ( act_row ), b_bk, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( act_row ), b_sync, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), act_row, FALSE, FALSE, 0 );
+
+    GtkWidget* b_hist =
+        gtk_dialog_add_button ( GTK_DIALOG ( ctx.dlg ), sv_tr ( STR_MODAL_VIEW_HISTORY ), GTK_RESPONSE_YES );
+    GtkWidget* b_close =
+        gtk_dialog_add_button ( GTK_DIALOG ( ctx.dlg ), sv_tr ( STR_MODAL_CLOSE ), GTK_RESPONSE_CLOSE );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_hist ), "sv-sec-btn" );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_close ), "sv-primary-btn" );
+
+    refresh_game_details_labels ( &ctx );
+    gtk_widget_set_margin_bottom ( card, 10 );
+    gtk_box_pack_start ( GTK_BOX ( content ), card, TRUE, TRUE, 0 );
+    gtk_widget_show_all ( ctx.dlg );
+    int resp = gtk_dialog_run ( GTK_DIALOG ( ctx.dlg ) );
+    gtk_widget_destroy ( ctx.dlg );
+
+    if ( resp == GTK_RESPONSE_YES )
+    {
+        sv_strlcpy ( app->selected_hist_gid, ctx.game_id, sizeof ( app->selected_hist_gid ) );
+        reload_backups ( app );
+        gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->hist_nav ), TRUE );
+    }
+}
+
+static int cmp_idx_for_ui ( const void* a, const void* b )
 {
     size_t ia = *(const size_t*) a;
     size_t ib = *(const size_t*) b;
@@ -309,6 +756,13 @@ static void make_title_monogram ( const char* title, char* out, size_t cap )
         {
             prev_sep = true;
         }
+    }
+    if ( w == 0 && title && title[ 0 ] && g_utf8_validate ( title, -1, nullptr ) )
+    {
+        char* chars = g_utf8_substring ( title, 0, MIN ( 2, g_utf8_strlen ( title, -1 ) ) );
+        sv_strlcpy ( out, chars, cap );
+        g_free ( chars );
+        return;
     }
     if ( w == 0 )
         out[ w++ ] = 'G';
@@ -351,7 +805,7 @@ static GtkWidget* make_poster_widget ( const UiApp* app, const SvDetectedGame* g
     gtk_widget_set_size_request ( badge, width, height );
     gtk_widget_set_valign ( badge, GTK_ALIGN_CENTER );
 
-    char mono[ 4 ] = "G";
+    char mono[ 12 ] = "G";
     make_title_monogram ( sv_game_display_name ( &g->entry ), mono, sizeof ( mono ) );
     GtkWidget* m_lbl = gtk_label_new ( mono );
     gtk_style_context_add_class (
@@ -385,7 +839,7 @@ static GtkWidget* make_game_card ( UiApp* app, const SvDetectedGame* g, bool lis
     GtkWidget* card = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, list_row ? 10 : 12 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( card ), "sv-card" );
     if ( !list_row )
-        gtk_widget_set_size_request ( card, 340, 152 );
+        gtk_widget_set_size_request ( card, 368, 156 );
 
     GtkWidget* poster_w = make_poster_widget ( app, g, list_row );
     gtk_box_pack_start ( GTK_BOX ( card ), poster_w, FALSE, FALSE, 0 );
@@ -393,6 +847,7 @@ static GtkWidget* make_game_card ( UiApp* app, const SvDetectedGame* g, bool lis
     GtkWidget* header = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
     GtkWidget* title  = gtk_label_new ( sv_game_display_name ( &g->entry ) );
     gtk_label_set_xalign ( GTK_LABEL ( title ), 0.0f );
+    gtk_widget_set_tooltip_text ( title, sv_game_display_name ( &g->entry ) );
     gtk_label_set_ellipsize ( GTK_LABEL ( title ), PANGO_ELLIPSIZE_END );
     gtk_widget_set_hexpand ( title, TRUE );
 
@@ -437,9 +892,15 @@ static GtkWidget* make_game_card ( UiApp* app, const SvDetectedGame* g, bool lis
     g_object_set_data_full ( G_OBJECT ( b_rst ), "game_id", g_strdup ( g->entry.id ), g_free );
     g_signal_connect ( b_rst, "clicked", G_CALLBACK ( on_goto_restore_clicked ), app );
 
+    GtkWidget* b_det = gtk_button_new_with_label ( sv_tr ( STR_LIB_DETAIL_SETTINGS ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_det ), "sv-sec-btn" );
+    g_object_set_data_full ( G_OBJECT ( b_det ), "game_id", g_strdup ( g->entry.id ), g_free );
+    g_signal_connect ( b_det, "clicked", G_CALLBACK ( on_game_details_clicked ), app );
+
     gtk_box_pack_start ( GTK_BOX ( btns ), b_bk, FALSE, FALSE, 0 );
-    gtk_box_pack_start ( GTK_BOX ( btns ), b_exp, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( btns ), b_rst, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( btns ), b_exp, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( btns ), b_det, FALSE, FALSE, 0 );
 
     GtkWidget* col = gtk_box_new ( GTK_ORIENTATION_VERTICAL, list_row ? 4 : 6 );
     gtk_box_pack_start ( GTK_BOX ( col ), header, FALSE, FALSE, 0 );
@@ -614,41 +1075,31 @@ static void on_lib_backup_all ( GtkButton* btn, gpointer user_data )
     (void) btn;
     UiApp* app         = (UiApp*) user_data;
     int    created_cnt = 0, ok_cnt = 0;
-    for ( size_t i = 0; i < app->game_count; ++i )
-    {
-        bool created   = false;
-        char ver[ 32 ] = "";
-        if ( sv_backup_game_ex2 (
-                 &app->cfg,
-                 &app->games[ i ],
-                 ver,
-                 sizeof ( ver ),
-                 nullptr,
-                 nullptr,
-                 (int) i,
-                 (int) app->game_count,
-                 &created,
-                 true,
-                 nullptr,
-                 0
-             )
-             == SV_OK )
-        {
-            ++ok_cnt;
-            if ( created )
-                ++created_cnt;
-        }
-    }
+    sv_backup_games ( &app->cfg, app->games, app->game_count, nullptr, nullptr, &ok_cnt, &created_cnt );
+    char sync_error[ 256 ] = "";
     if ( created_cnt > 0 && app->cfg.auto_sync_after_backup )
     {
         int up = 0, dn = 0;
-        sv_cloud_sync_all ( &app->cfg, SV_CLOUD_NONE, app->cfg.sync_mode, &up, &dn, nullptr, 0 );
+        sv_cloud_sync_all_with_db (
+            &app->cfg,
+            &app->db,
+            &app->launcher,
+            app->custom_games,
+            app->custom_count,
+            SV_CLOUD_NONE,
+            app->cfg.sync_mode,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            sync_error,
+            sizeof ( sync_error )
+        );
     }
-    populate_library ( app );
-    reload_backups ( app );
+    rescan_games ( app );
     char msg[ 128 ];
     snprintf ( msg, sizeof ( msg ), "Backup All: %d checked, %d new versions created", ok_cnt, created_cnt );
-    set_status ( app, msg );
+    set_status ( app, sync_error[ 0 ] ? sync_error : msg );
 }
 
 static void on_open_backup_dir ( GtkButton* btn, gpointer user_data )
@@ -703,39 +1154,57 @@ static void on_hist_restore ( GtkButton* btn, gpointer user_data )
     size_t vi  = GPOINTER_TO_SIZE ( g_object_get_data ( G_OBJECT ( btn ), "vi" ) );
     if ( gi < app->group_count && vi < app->groups[ gi ].version_count )
     {
+        const SvBackupVersion* ver  = &app->groups[ gi ].versions[ vi ];
+        const SvDetectedGame*  live = find_detected_game_by_id ( app, ver->game_id );
+        if ( live && sv_game_is_running ( live ) )
+        {
+            set_status ( app, "Close the game before restoring." );
+            return;
+        }
+        char meta[ 512 ], vdisp[ 64 ];
+        sv_format_version_display ( ver->version_id, vdisp, sizeof ( vdisp ) );
+        snprintf (
+            meta,
+            sizeof ( meta ),
+            "%s %s   ·   %s %s",
+            sv_tr ( STR_MODAL_RESTORE_GAME_LBL ),
+            app->groups[ gi ].game_title,
+            sv_tr ( STR_MODAL_RESTORE_VER_LBL ),
+            vdisp
+        );
+        if ( !run_styled_confirm_modal (
+                 GTK_WINDOW ( app->window ),
+                 sv_tr ( STR_MODAL_RESTORE_TITLE ),
+                 meta,
+                 sv_tr ( STR_MODAL_RESTORE_BODY ),
+                 nullptr,
+                 sv_tr ( STR_MODAL_CONFIRM_RESTORE_BTN ),
+                 false
+             ) )
+        {
+            return;
+        }
+
         bool     conflict   = false;
         char     err[ 256 ] = "", msg[ 320 ];
-        SvStatus st         = sv_restore_game (
-            &app->cfg,
-            &app->launcher,
-            &app->groups[ gi ].versions[ vi ],
-            false,
-            &conflict,
-            err,
-            sizeof ( err )
-        );
+        SvStatus st         = sv_restore_game ( &app->cfg, &app->launcher, ver, false, &conflict, err, sizeof ( err ) );
         if ( st == SV_ERR_CONFLICT && conflict )
         {
-            GtkWidget* dlg = gtk_message_dialog_new (
-                GTK_WINDOW ( app->window ),
-                GTK_DIALOG_MODAL,
-                GTK_MESSAGE_QUESTION,
-                GTK_BUTTONS_YES_NO,
-                "Local save files are newer than this backup. Overwrite?"
-            );
-            int resp = gtk_dialog_run ( GTK_DIALOG ( dlg ) );
-            gtk_widget_destroy ( dlg );
-            if ( resp == GTK_RESPONSE_YES )
+            if ( run_styled_confirm_modal (
+                     GTK_WINDOW ( app->window ),
+                     sv_tr ( STR_MODAL_RESTORE_CONFLICT_TITLE ),
+                     meta,
+                     sv_tr ( STR_MODAL_RESTORE_BODY ),
+                     sv_tr ( STR_MODAL_RESTORE_NEWER_WARN ),
+                     sv_tr ( STR_MODAL_CONFIRM_RESTORE_BTN ),
+                     false
+                 ) )
             {
-                st = sv_restore_game (
-                    &app->cfg,
-                    &app->launcher,
-                    &app->groups[ gi ].versions[ vi ],
-                    true,
-                    nullptr,
-                    err,
-                    sizeof ( err )
-                );
+                st = sv_restore_game ( &app->cfg, &app->launcher, ver, true, nullptr, err, sizeof ( err ) );
+            }
+            else
+            {
+                return;
             }
         }
         snprintf (
@@ -743,8 +1212,10 @@ static void on_hist_restore ( GtkButton* btn, gpointer user_data )
             sizeof ( msg ),
             st == SV_OK ? "Restored %s (%s)" : "Restore failed: %s",
             st == SV_OK ? app->groups[ gi ].game_title : err,
-            app->groups[ gi ].versions[ vi ].version_id
+            ver->version_id
         );
+        if ( st == SV_OK )
+            rescan_games ( app );
         set_status ( app, msg );
     }
 }
@@ -756,6 +1227,21 @@ static void on_hist_delete ( GtkButton* btn, gpointer user_data )
     size_t vi  = GPOINTER_TO_SIZE ( g_object_get_data ( G_OBJECT ( btn ), "vi" ) );
     if ( gi < app->group_count && vi < app->groups[ gi ].version_count )
     {
+        char meta[ 512 ], vdisp[ 64 ];
+        sv_format_version_display ( app->groups[ gi ].versions[ vi ].version_id, vdisp, sizeof ( vdisp ) );
+        snprintf ( meta, sizeof ( meta ), "%s · %s", app->groups[ gi ].game_title, vdisp );
+        if ( !run_styled_confirm_modal (
+                 GTK_WINDOW ( app->window ),
+                 sv_tr ( STR_MODAL_DELETE_TITLE ),
+                 meta,
+                 sv_tr ( STR_MODAL_DELETE_BODY ),
+                 nullptr,
+                 sv_tr ( STR_MODAL_DELETE_BTN ),
+                 true
+             ) )
+        {
+            return;
+        }
         char gid[ SV_MAX_ID ];
         sv_strlcpy ( gid, app->groups[ gi ].game_id, sizeof ( gid ) );
         sv_delete_backup_version ( &app->groups[ gi ].versions[ vi ] );
@@ -807,7 +1293,7 @@ static void populate_history_versions ( UiApp* app, const char* game_id )
             g_object_set_data ( G_OBJECT ( b_pin ), "vi", GSIZE_TO_POINTER ( vi ) );
             g_signal_connect ( b_pin, "clicked", G_CALLBACK ( on_hist_pin ), app );
 
-            GtkWidget* b_ver = gtk_button_new_with_label ( "Verify" );
+            GtkWidget* b_ver = gtk_button_new_with_label ( sv_tr ( STR_HIST_VERIFY ) );
             gtk_style_context_add_class ( gtk_widget_get_style_context ( b_ver ), "sv-sec-btn" );
             g_object_set_data ( G_OBJECT ( b_ver ), "gi", GSIZE_TO_POINTER ( gi ) );
             g_object_set_data ( G_OBJECT ( b_ver ), "vi", GSIZE_TO_POINTER ( vi ) );
@@ -1031,13 +1517,86 @@ static void populate_custom_list ( UiApp* app )
     gtk_widget_show_all ( app->cust_list_box );
 }
 
+static void change_schedule_type ( GtkComboBox* type, gpointer data )
+{
+    UiApp* app = data;
+    gtk_stack_set_visible_child_name (
+        GTK_STACK ( app->schedule_time ),
+        gtk_combo_box_get_active ( type ) == SV_SCHED_TYPE_DAILY_AT ? "daily" : "interval"
+    );
+}
+
+static void read_schedule ( UiApp* app )
+{
+    SvConfig*        cfg      = &app->cfg;
+    bool             enabled  = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->schedule_enabled ) );
+    SvScheduleType   type     = (SvScheduleType) gtk_combo_box_get_active ( GTK_COMBO_BOX ( app->schedule_type ) );
+    int              interval = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->schedule_interval ) );
+    int              hour     = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->schedule_hour ) );
+    int              minute   = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->schedule_minute ) );
+    SvScheduleAction action   = (SvScheduleAction) gtk_combo_box_get_active ( GTK_COMBO_BOX ( app->schedule_action ) );
+    if ( enabled
+         && ( !cfg->scheduled_sync_enabled || type != cfg->scheduled_type || interval != cfg->scheduled_interval_min
+              || hour != cfg->scheduled_hour || minute != cfg->scheduled_minute || action != cfg->scheduled_action ) )
+    {
+        cfg->scheduled_anchor_unix   = sv_now_unix_sec ();
+        cfg->last_scheduled_run_unix = 0;
+    }
+    cfg->scheduled_sync_enabled = enabled;
+    cfg->scheduled_action       = action;
+    cfg->scheduled_type         = type;
+    cfg->scheduled_interval_min = interval;
+    cfg->scheduled_hour         = hour;
+    cfg->scheduled_minute       = minute;
+}
+
+static const char* sync_mode_hint ( SvSyncMode mode )
+{
+    return sv_tr (
+        mode == SV_SYNC_BIDIRECTIONAL   ? STR_CLOUD_BIDIR_NEWEST_HINT
+        : mode == SV_SYNC_DOWNLOAD_ONLY ? STR_CLOUD_DOWNLOAD_HINT
+                                        : STR_CLOUD_UPLOAD_HINT
+    );
+}
+
+static SvStrId sync_mode_action_str ( SvSyncMode mode )
+{
+    if ( mode == SV_SYNC_DOWNLOAD_ONLY )
+        return STR_CLOUD_DOWNLOAD_ALL;
+    if ( mode == SV_SYNC_BIDIRECTIONAL )
+        return STR_CLOUD_SYNC_ALL;
+    return STR_CLOUD_UPLOAD_ALL;
+}
+
+static void on_cloud_mode_toggled ( GtkToggleButton* tb, gpointer user_data )
+{
+    if ( !gtk_toggle_button_get_active ( tb ) )
+        return;
+    UiApp*     app     = (UiApp*) user_data;
+    SvSyncMode mode    = (SvSyncMode) GPOINTER_TO_INT ( g_object_get_data ( G_OBJECT ( tb ), "sync_mode" ) );
+    app->cfg.sync_mode = mode;
+    if ( app->cloud_sync_all_btn )
+        gtk_button_set_label ( GTK_BUTTON ( app->cloud_sync_all_btn ), sv_tr ( sync_mode_action_str ( mode ) ) );
+    if ( app->cloud_mode_hint_lbl )
+    {
+        gtk_label_set_text ( GTK_LABEL ( app->cloud_mode_hint_lbl ), sync_mode_hint ( mode ) );
+    }
+}
+
 static void on_cloud_save_and_sync ( GtkButton* btn, gpointer user_data )
 {
-    UiApp* app              = (UiApp*) user_data;
-    bool   do_sync          = GPOINTER_TO_INT ( g_object_get_data ( G_OBJECT ( btn ), "do_sync" ) ) != 0;
-    app->cfg.sync_mode      = gtk_combo_box_get_active ( GTK_COMBO_BOX ( app->cloud_mode_combo ) ) == 1
-                                ? SV_SYNC_BIDIRECTIONAL
-                                : SV_SYNC_INCREMENTAL;
+    UiApp* app     = (UiApp*) user_data;
+    bool   do_sync = GPOINTER_TO_INT ( g_object_get_data ( G_OBJECT ( btn ), "do_sync" ) ) != 0;
+    for ( int i = 0; i < 3; ++i )
+    {
+        if ( app->cloud_mode_btns[ i ]
+             && gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->cloud_mode_btns[ i ] ) ) )
+        {
+            app->cfg.sync_mode = (SvSyncMode) GPOINTER_TO_INT (
+                g_object_get_data ( G_OBJECT ( app->cloud_mode_btns[ i ] ), "sync_mode" )
+            );
+        }
+    }
     app->cfg.gdrive.enabled = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->cloud_gd_chk ) );
     sv_strlcpy (
         app->cfg.gdrive.local_sync_dir,
@@ -1071,23 +1630,54 @@ static void on_cloud_save_and_sync ( GtkButton* btn, gpointer user_data )
         sizeof ( app->cfg.webdav.password )
     );
     app->cfg.redundant_cloud_backup = true;
-    sv_config_save ( &app->cfg, nullptr );
+    read_schedule ( app );
+    if ( !sv_config_save ( &app->cfg, nullptr ) )
+    {
+        set_status ( app, sv_tr ( STR_SAVE_FAIL ) );
+        return;
+    }
+    bool run_now   = g_object_get_data ( G_OBJECT ( btn ), "run_now" ) != nullptr;
+    bool has_agent = sv_agent_send_cmd ( "RELOAD", nullptr, 0 );
+    if ( !has_agent && ( app->cfg.scheduled_sync_enabled || run_now ) )
+        has_agent = sv_agent_launch_if_needed ();
+    if ( run_now || ( !has_agent && app->cfg.scheduled_sync_enabled && !do_sync ) )
+    {
+        bool sent = has_agent && sv_agent_send_cmd ( "RUN_SCHED", nullptr, 0 );
+        set_status ( app, sv_tr ( sent ? STR_SCHEDULE_READY : STR_SCHEDULE_FAILED ) );
+        return;
+    }
 
     if ( do_sync )
     {
         int      up = 0, dn = 0;
         char     err[ 256 ] = "", msg[ 320 ];
-        SvStatus st = sv_cloud_sync_all ( &app->cfg, SV_CLOUD_NONE, app->cfg.sync_mode, &up, &dn, err, sizeof ( err ) );
+        SvStatus st         = sv_cloud_sync_all_with_db (
+            &app->cfg,
+            &app->db,
+            &app->launcher,
+            app->custom_games,
+            app->custom_count,
+            SV_CLOUD_NONE,
+            app->cfg.sync_mode,
+            nullptr,
+            nullptr,
+            &up,
+            &dn,
+            err,
+            sizeof ( err )
+        );
+        rescan_games ( app );
         if ( st == SV_OK )
-            snprintf ( msg, sizeof ( msg ), "Cloud sync complete: %d uploaded, %d downloaded", up, dn );
+            snprintf ( msg, sizeof ( msg ), sv_tr ( STR_CLOUD_DONE_F ), up, dn );
         else
-            snprintf ( msg, sizeof ( msg ), "Cloud sync error: %s", err );
+            snprintf ( msg, sizeof ( msg ), "%s", err );
         gtk_label_set_text ( GTK_LABEL ( app->cloud_status_lbl ), msg );
+        gtk_widget_show ( app->cloud_status_lbl );
         set_status ( app, msg );
     }
     else
     {
-        set_status ( app, "Cloud settings saved." );
+        set_status ( app, sv_tr ( STR_SETTINGS_SAVED ) );
     }
 }
 
@@ -1148,8 +1738,21 @@ static void on_logs_refresh ( GtkWidget* w, gpointer user_data )
 static void on_logs_clear ( GtkButton* btn, gpointer user_data )
 {
     (void) btn;
+    UiApp* app = (UiApp*) user_data;
+    if ( !run_styled_confirm_modal (
+             GTK_WINDOW ( app->window ),
+             sv_tr ( STR_MODAL_CLEAR_LOGS_TITLE ),
+             nullptr,
+             sv_tr ( STR_MODAL_CLEAR_LOGS_BODY ),
+             nullptr,
+             sv_tr ( STR_LOG_CLEAR ),
+             true
+         ) )
+    {
+        return;
+    }
     sv_log_clear ();
-    refresh_logs_view ( (UiApp*) user_data );
+    refresh_logs_view ( app );
 }
 
 static void refresh_agent_status ( UiApp* app )
@@ -1202,19 +1805,36 @@ static void on_settings_save ( GtkButton* btn, gpointer user_data )
     (void) btn;
     UiApp* app      = (UiApp*) user_data;
     int    lang_idx = gtk_combo_box_get_active ( GTK_COMBO_BOX ( app->set_lang_combo ) );
-    sv_strlcpy ( app->cfg.language, ( lang_idx == 1 ) ? "en_US" : "zh_CN", sizeof ( app->cfg.language ) );
-    sv_i18n_set_lang ( sv_i18n_from_code ( app->cfg.language ) );
+    if ( lang_idx < 0 || lang_idx >= (int) SV_LANG_COUNT )
+        lang_idx = 0;
+    SvLang chosen = (SvLang) lang_idx;
+    sv_strlcpy ( app->cfg.language, sv_i18n_code ( chosen ), sizeof ( app->cfg.language ) );
+    sv_i18n_set_lang ( chosen );
     sv_strlcpy (
         app->cfg.backup_dir,
         gtk_entry_get_text ( GTK_ENTRY ( app->set_backup_dir ) ),
         sizeof ( app->cfg.backup_dir )
     );
-    app->cfg.max_backups            = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_max_spin ) );
+    app->cfg.max_backups      = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_max_spin ) );
+    app->cfg.log_max_days     = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_log_days_spin ) );
+    app->cfg.log_max_total_mb = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_log_mb_spin ) );
+    app->cfg.local_backup_concurrency =
+        gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_conc_local_spin ) );
+    app->cfg.cloud_upload_concurrency = gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_conc_up_spin ) );
+    app->cfg.cloud_download_concurrency =
+        gtk_spin_button_get_value_as_int ( GTK_SPIN_BUTTON ( app->set_conc_dn_spin ) );
+    app->cfg.monitor_autostart      = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->set_autostart_chk ) );
     app->cfg.auto_sync_after_backup = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->set_autosync_chk ) );
     app->cfg.backup_all_accounts    = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->set_allacct_chk ) );
-    sv_config_save ( &app->cfg, nullptr );
+    if ( !sv_config_save ( &app->cfg, nullptr ) )
+    {
+        set_status ( app, sv_tr ( STR_SAVE_FAIL ) );
+        return;
+    }
+    sv_log_set_retention ( app->cfg.log_max_days, app->cfg.log_max_total_mb );
+    sv_set_agent_autostart ( app->cfg.monitor_autostart, nullptr );
     sv_agent_send_cmd ( "RELOAD", nullptr, 0 );
-    set_status ( app, "Settings saved." );
+    set_status ( app, sv_tr ( STR_SETTINGS_SAVED ) );
 }
 
 static void on_nav_toggled ( GtkToggleButton* btn, gpointer user_data )
@@ -1248,7 +1868,7 @@ static GtkWidget* build_library_page ( UiApp* app )
     gtk_style_context_add_class ( gtk_widget_get_style_context ( b_rescan ), "sv-sec-btn" );
     g_signal_connect ( b_rescan, "clicked", G_CALLBACK ( on_lib_rescan ), app );
 
-    GtkWidget* b_posters = gtk_button_new_with_label ( "Posters" );
+    GtkWidget* b_posters = gtk_button_new_with_label ( sv_tr ( STR_LIB_POSTERS ) );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( b_posters ), "sv-sec-btn" );
     g_signal_connect ( b_posters, "clicked", G_CALLBACK ( on_lib_fetch_posters ), app );
 
@@ -1273,10 +1893,10 @@ static GtkWidget* build_library_page ( UiApp* app )
     g_signal_connect ( app->lib_search, "search-changed", G_CALLBACK ( on_lib_filter_changed ), app );
 
     app->lib_sort = gtk_combo_box_text_new ();
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), "Name A-Z" );
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), "Name Z-A" );
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), "Save Updated" );
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), "Latest Backup" );
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), sv_tr ( STR_LIB_ASC ) );
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), sv_tr ( STR_LIB_DESC ) );
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), sv_tr ( STR_LIB_UPDATED_LBL ) );
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->lib_sort ), sv_tr ( STR_LIB_LATEST_BACKUP_LBL ) );
     gtk_combo_box_set_active ( GTK_COMBO_BOX ( app->lib_sort ), 0 );
     g_signal_connect ( app->lib_sort, "changed", G_CALLBACK ( on_lib_filter_changed ), app );
 
@@ -1310,6 +1930,7 @@ static GtkWidget* build_library_page ( UiApp* app )
     app->lib_content_stack = gtk_stack_new ();
     app->lib_flow          = gtk_flow_box_new ();
     gtk_flow_box_set_selection_mode ( GTK_FLOW_BOX ( app->lib_flow ), GTK_SELECTION_NONE );
+    gtk_widget_set_valign ( app->lib_flow, GTK_ALIGN_START );
     gtk_flow_box_set_column_spacing ( GTK_FLOW_BOX ( app->lib_flow ), 10 );
     gtk_flow_box_set_row_spacing ( GTK_FLOW_BOX ( app->lib_flow ), 10 );
 
@@ -1418,6 +2039,53 @@ static GtkWidget* build_custom_page ( UiApp* app )
     return vbox;
 }
 
+static GtkWidget* schedule_card ( UiApp* app )
+{
+    GtkWidget* card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 8 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( card ), "sv-card" );
+    GtkWidget* top        = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 12 );
+    app->schedule_enabled = gtk_check_button_new_with_label ( sv_tr ( STR_SCHEDULE_ON ) );
+    gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->schedule_enabled ), app->cfg.scheduled_sync_enabled );
+    gtk_box_pack_start ( GTK_BOX ( top ), app->schedule_enabled, TRUE, TRUE, 0 );
+    GtkWidget* now = gtk_button_new_with_label ( sv_tr ( STR_SCHED_RUN_NOW ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( now ), "sv-sec-btn" );
+    g_object_set_data ( G_OBJECT ( now ), "run_now", GINT_TO_POINTER ( 1 ) );
+    g_signal_connect ( now, "clicked", G_CALLBACK ( on_cloud_save_and_sync ), app );
+    gtk_box_pack_end ( GTK_BOX ( top ), now, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), top, FALSE, FALSE, 0 );
+    GtkWidget* fields    = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 12 );
+    app->schedule_action = gtk_combo_box_text_new ();
+    static const SvStrId actions[] =
+        { STR_SCHED_ACT_BACKUP_UP, STR_SCHED_ACT_UP_ONLY, STR_SCHED_ACT_BIDIR, STR_SCHED_ACT_CLOUD_DL };
+    for ( size_t i = 0; i < G_N_ELEMENTS ( actions ); ++i )
+        gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->schedule_action ), sv_tr ( actions[ i ] ) );
+    gtk_combo_box_set_active ( GTK_COMBO_BOX ( app->schedule_action ), app->cfg.scheduled_action );
+    gtk_box_pack_start ( GTK_BOX ( fields ), app->schedule_action, TRUE, TRUE, 0 );
+    app->schedule_type = gtk_combo_box_text_new ();
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->schedule_type ), sv_tr ( STR_SCHED_BY_INTERVAL ) );
+    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->schedule_type ), sv_tr ( STR_SCHED_DAILY_AT ) );
+    gtk_combo_box_set_active ( GTK_COMBO_BOX ( app->schedule_type ), app->cfg.scheduled_type );
+    gtk_box_pack_start ( GTK_BOX ( fields ), app->schedule_type, FALSE, FALSE, 0 );
+    app->schedule_time     = gtk_stack_new ();
+    app->schedule_interval = gtk_spin_button_new_with_range ( 1, 1440, 1 );
+    gtk_spin_button_set_value ( GTK_SPIN_BUTTON ( app->schedule_interval ), app->cfg.scheduled_interval_min );
+    gtk_stack_add_named ( GTK_STACK ( app->schedule_time ), app->schedule_interval, "interval" );
+    GtkWidget* time      = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 6 );
+    app->schedule_hour   = gtk_spin_button_new_with_range ( 0, 23, 1 );
+    app->schedule_minute = gtk_spin_button_new_with_range ( 0, 59, 1 );
+    gtk_spin_button_set_value ( GTK_SPIN_BUTTON ( app->schedule_hour ), app->cfg.scheduled_hour );
+    gtk_spin_button_set_value ( GTK_SPIN_BUTTON ( app->schedule_minute ), app->cfg.scheduled_minute );
+    gtk_box_pack_start ( GTK_BOX ( time ), app->schedule_hour, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( time ), gtk_label_new ( ":" ), FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( time ), app->schedule_minute, FALSE, FALSE, 0 );
+    gtk_stack_add_named ( GTK_STACK ( app->schedule_time ), time, "daily" );
+    gtk_box_pack_start ( GTK_BOX ( fields ), app->schedule_time, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( card ), fields, FALSE, FALSE, 0 );
+    g_signal_connect ( app->schedule_type, "changed", G_CALLBACK ( change_schedule_type ), app );
+    change_schedule_type ( GTK_COMBO_BOX ( app->schedule_type ), app );
+    return card;
+}
+
 static GtkWidget* build_cloud_page ( UiApp* app )
 {
     GtkWidget* scr  = gtk_scrolled_window_new ( nullptr, nullptr );
@@ -1429,35 +2097,64 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     gtk_style_context_add_class ( gtk_widget_get_style_context ( title ), "sv-page-title" );
     gtk_box_pack_start ( GTK_BOX ( top ), title, FALSE, FALSE, 0 );
 
-    app->cloud_mode_combo = gtk_combo_box_text_new ();
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->cloud_mode_combo ), sv_tr ( STR_CLOUD_MODE_UPLOAD ) );
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->cloud_mode_combo ), sv_tr ( STR_CLOUD_MODE_BIDIR ) );
-    gtk_combo_box_set_active (
-        GTK_COMBO_BOX ( app->cloud_mode_combo ),
-        app->cfg.sync_mode == SV_SYNC_BIDIRECTIONAL ? 1 : 0
-    );
+    GtkWidget* seg_box = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 4 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( seg_box ), "sv-seg-box" );
+    static const struct
+    {
+        SvSyncMode mode;
+        SvStrId    lbl;
+    } modes[ 3 ] = {
+        { SV_SYNC_INCREMENTAL, STR_CLOUD_MODE_UPLOAD },
+        { SV_SYNC_DOWNLOAD_ONLY, STR_CLOUD_MODE_DOWNLOAD },
+        { SV_SYNC_BIDIRECTIONAL, STR_CLOUD_MODE_BIDIR },
+    };
+    GSList* grp = nullptr;
+    for ( int i = 0; i < 3; ++i )
+    {
+        GtkWidget* rb = gtk_radio_button_new_with_label ( grp, sv_tr ( modes[ i ].lbl ) );
+        grp           = gtk_radio_button_get_group ( GTK_RADIO_BUTTON ( rb ) );
+        gtk_toggle_button_set_mode ( GTK_TOGGLE_BUTTON ( rb ), FALSE );
+        gtk_style_context_add_class ( gtk_widget_get_style_context ( rb ), "sv-seg-btn" );
+        g_object_set_data ( G_OBJECT ( rb ), "sync_mode", GINT_TO_POINTER ( (int) modes[ i ].mode ) );
+        if ( app->cfg.sync_mode == modes[ i ].mode )
+            gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( rb ), TRUE );
+        g_signal_connect ( rb, "toggled", G_CALLBACK ( on_cloud_mode_toggled ), app );
+        gtk_box_pack_start ( GTK_BOX ( seg_box ), rb, FALSE, FALSE, 0 );
+        app->cloud_mode_btns[ i ] = rb;
+    }
 
-    GtkWidget* b_sync = gtk_button_new_with_label ( sv_tr ( STR_CLOUD_SYNC_ALL ) );
-    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_sync ), "sv-primary-btn" );
-    g_object_set_data ( G_OBJECT ( b_sync ), "do_sync", GINT_TO_POINTER ( 1 ) );
-    g_signal_connect ( b_sync, "clicked", G_CALLBACK ( on_cloud_save_and_sync ), app );
+    app->cloud_sync_all_btn = gtk_button_new_with_label ( sv_tr ( sync_mode_action_str ( app->cfg.sync_mode ) ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( app->cloud_sync_all_btn ), "sv-primary-btn" );
+    g_object_set_data ( G_OBJECT ( app->cloud_sync_all_btn ), "do_sync", GINT_TO_POINTER ( 1 ) );
+    g_signal_connect ( app->cloud_sync_all_btn, "clicked", G_CALLBACK ( on_cloud_save_and_sync ), app );
 
-    gtk_box_pack_end ( GTK_BOX ( top ), b_sync, FALSE, FALSE, 0 );
-    gtk_box_pack_end ( GTK_BOX ( top ), app->cloud_mode_combo, FALSE, FALSE, 0 );
+    gtk_box_pack_end ( GTK_BOX ( top ), app->cloud_sync_all_btn, FALSE, FALSE, 0 );
+    gtk_box_pack_end ( GTK_BOX ( top ), seg_box, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( vbox ), top, FALSE, FALSE, 0 );
 
-    app->cloud_status_lbl = gtk_label_new ( sv_tr ( STR_CLOUD_HERO_SUB ) );
+    app->cloud_mode_hint_lbl = gtk_label_new ( sync_mode_hint ( app->cfg.sync_mode ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( app->cloud_mode_hint_lbl ), "sv-muted" );
+    gtk_label_set_xalign ( GTK_LABEL ( app->cloud_mode_hint_lbl ), 0.0f );
+    gtk_label_set_line_wrap ( GTK_LABEL ( app->cloud_mode_hint_lbl ), TRUE );
+    gtk_label_set_max_width_chars ( GTK_LABEL ( app->cloud_mode_hint_lbl ), 84 );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), app->cloud_mode_hint_lbl, FALSE, FALSE, 0 );
+
+    app->cloud_status_lbl = gtk_label_new ( "" );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( app->cloud_status_lbl ), "sv-muted" );
     gtk_label_set_xalign ( GTK_LABEL ( app->cloud_status_lbl ), 0.0f );
+    gtk_label_set_ellipsize ( GTK_LABEL ( app->cloud_status_lbl ), PANGO_ELLIPSIZE_END );
     gtk_box_pack_start ( GTK_BOX ( vbox ), app->cloud_status_lbl, FALSE, FALSE, 0 );
+    gtk_widget_set_no_show_all ( app->cloud_status_lbl, TRUE );
 
     // 1. Google Drive
     GtkWidget* gd_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 6 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( gd_card ), "sv-card" );
-    app->cloud_gd_chk = gtk_check_button_new_with_label ( "1. Google Drive (Local / GVFS / rclone mount)" );
+    char label[ 256 ];
+    snprintf ( label, sizeof ( label ), "Google Drive · %s", sv_tr ( STR_CLOUD_DIR ) );
+    app->cloud_gd_chk = gtk_check_button_new_with_label ( label );
     gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->cloud_gd_chk ), app->cfg.gdrive.enabled );
     app->cloud_gd_dir = gtk_entry_new ();
-    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_gd_dir ), "~/GoogleDrive/GameSaver" );
+    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_gd_dir ), "/home/user/GoogleDrive/GameSaver" );
     gtk_entry_set_text ( GTK_ENTRY ( app->cloud_gd_dir ), app->cfg.gdrive.local_sync_dir );
     gtk_box_pack_start ( GTK_BOX ( gd_card ), app->cloud_gd_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( gd_card ), app->cloud_gd_dir, FALSE, FALSE, 0 );
@@ -1466,10 +2163,11 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     // 2. OneDrive
     GtkWidget* od_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 6 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( od_card ), "sv-card" );
-    app->cloud_od_chk = gtk_check_button_new_with_label ( "2. OneDrive (Local / rclone mount)" );
+    snprintf ( label, sizeof ( label ), "OneDrive · %s", sv_tr ( STR_CLOUD_DIR ) );
+    app->cloud_od_chk = gtk_check_button_new_with_label ( label );
     gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->cloud_od_chk ), app->cfg.onedrive.enabled );
     app->cloud_od_dir = gtk_entry_new ();
-    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_od_dir ), "~/OneDrive/GameSaver" );
+    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_od_dir ), "/home/user/OneDrive/GameSaver" );
     gtk_entry_set_text ( GTK_ENTRY ( app->cloud_od_dir ), app->cfg.onedrive.local_sync_dir );
     gtk_box_pack_start ( GTK_BOX ( od_card ), app->cloud_od_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( od_card ), app->cloud_od_dir, FALSE, FALSE, 0 );
@@ -1478,7 +2176,7 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     // 3. WebDAV
     GtkWidget* wd_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 6 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( wd_card ), "sv-card" );
-    app->cloud_wd_chk = gtk_check_button_new_with_label ( "3. WebDAV (Nextcloud / Jianguoyun / rclone / curl)" );
+    app->cloud_wd_chk = gtk_check_button_new_with_label ( "WebDAV · Nextcloud / Jianguoyun" );
     gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->cloud_wd_chk ), app->cfg.webdav.enabled );
     app->cloud_wd_url = gtk_entry_new ();
     gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_wd_url ), sv_tr ( STR_CLOUD_WD_URL_LBL ) );
@@ -1500,7 +2198,6 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     g_object_set_data ( G_OBJECT ( b_save ), "do_sync", GINT_TO_POINTER ( 0 ) );
     g_signal_connect ( b_save, "clicked", G_CALLBACK ( on_cloud_save_and_sync ), app );
     gtk_box_pack_start ( GTK_BOX ( wd_btns ), b_test, FALSE, FALSE, 0 );
-    gtk_box_pack_start ( GTK_BOX ( wd_btns ), b_save, FALSE, FALSE, 0 );
 
     gtk_box_pack_start ( GTK_BOX ( wd_card ), app->cloud_wd_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( wd_card ), app->cloud_wd_url, FALSE, FALSE, 0 );
@@ -1508,6 +2205,9 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     gtk_box_pack_start ( GTK_BOX ( wd_card ), app->cloud_wd_pass, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( wd_card ), wd_btns, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( vbox ), wd_card, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), schedule_card ( app ), FALSE, FALSE, 0 );
+    gtk_widget_set_halign ( b_save, GTK_ALIGN_START );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), b_save, FALSE, FALSE, 0 );
 
     gtk_container_add ( GTK_CONTAINER ( scr ), vbox );
     return scr;
@@ -1553,20 +2253,114 @@ static GtkWidget* build_logs_page ( UiApp* app )
     return vbox;
 }
 
+static GtkWidget* make_stepper_row ( const char* label_txt, int min_v, int max_v, int cur_v, GtkWidget** out_spin )
+{
+    GtkWidget* row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 12 );
+    GtkWidget* lbl = gtk_label_new ( label_txt );
+    gtk_label_set_xalign ( GTK_LABEL ( lbl ), 0.0f );
+    gtk_widget_set_hexpand ( lbl, TRUE );
+    GtkWidget* spin = gtk_spin_button_new_with_range ( min_v, max_v, 1 );
+    gtk_spin_button_set_value ( GTK_SPIN_BUTTON ( spin ), cur_v );
+    gtk_widget_set_size_request ( spin, 118, -1 );
+    gtk_box_pack_start ( GTK_BOX ( row ), lbl, TRUE, TRUE, 0 );
+    gtk_box_pack_end ( GTK_BOX ( row ), spin, FALSE, FALSE, 0 );
+    *out_spin = spin;
+    return row;
+}
+
+typedef struct DbUpdate
+{
+    SvGameDb db;
+    size_t   merged;
+    char     path[ SV_MAX_PATH ], err[ 256 ];
+} DbUpdate;
+
+static void db_update_free ( gpointer data )
+{
+    DbUpdate* update = data;
+    sv_gamedb_free ( &update->db );
+    g_free ( update );
+}
+
+static void db_update_worker ( GTask* task, gpointer source, gpointer data, GCancellable* cancel )
+{
+    (void) source;
+    (void) cancel;
+    DbUpdate* update = data;
+    bool      ok     = sv_gamedb_update_multi_source (
+        &update->db,
+        update->path,
+        nullptr,
+        &update->merged,
+        update->err,
+        sizeof ( update->err )
+    );
+    g_task_return_boolean ( task, ok );
+}
+
+static void db_update_finish ( GObject* obj, GAsyncResult* result, gpointer data )
+{
+    (void) obj;
+    UiApp* app = data;
+    if ( app != g_active_ui )
+        return;
+    gtk_widget_set_sensitive ( app->set_db_update, TRUE );
+    DbUpdate* update = g_task_get_task_data ( G_TASK ( result ) );
+    if ( !g_task_propagate_boolean ( G_TASK ( result ), nullptr ) )
+    {
+        set_status ( app, update->err );
+        return;
+    }
+    sv_gamedb_free ( &app->db );
+    app->db = update->db;
+    sv_gamedb_init ( &update->db );
+    sv_agent_send_cmd ( "RELOAD", nullptr, 0 );
+    rescan_games ( app );
+    char msg[ 256 ];
+    snprintf ( msg, sizeof ( msg ), sv_tr ( STR_DB_DONE ), app->db.count, update->merged );
+    set_status ( app, msg );
+}
+
+static void on_update_db ( GtkButton* btn, gpointer data )
+{
+    UiApp* app = data;
+    gtk_widget_set_sensitive ( GTK_WIDGET ( btn ), FALSE );
+    set_status ( app, sv_tr ( STR_DB_BUSY ) );
+    DbUpdate* update = g_new0 ( DbUpdate, 1 );
+    sv_strlcpy ( update->path, app->cfg.db_path, sizeof ( update->path ) );
+    GTask* task = g_task_new ( nullptr, nullptr, db_update_finish, app );
+    g_task_set_task_data ( task, update, db_update_free );
+    g_task_run_in_thread ( task, db_update_worker );
+    g_object_unref ( task );
+}
+
 static GtkWidget* build_settings_page ( UiApp* app )
 {
-    GtkWidget* vbox = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 12 );
-    gtk_container_set_border_width ( GTK_CONTAINER ( vbox ), 16 );
+    GtkWidget* scr   = gtk_scrolled_window_new ( nullptr, nullptr );
+    GtkWidget* outer = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 0 );
+    GtkWidget* vbox  = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 12 );
+    gtk_widget_set_size_request ( vbox, 880, -1 );
+    gtk_widget_set_halign ( vbox, GTK_ALIGN_CENTER );
+    gtk_container_set_border_width ( GTK_CONTAINER ( vbox ), 18 );
+    gtk_box_pack_start ( GTK_BOX ( outer ), vbox, TRUE, FALSE, 0 );
+    gtk_container_add ( GTK_CONTAINER ( scr ), outer );
 
-    GtkWidget* title = gtk_label_new ( sv_tr ( STR_SET_TITLE ) );
+    GtkWidget* header = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 12 );
+    GtkWidget* title  = gtk_label_new ( sv_tr ( STR_SET_TITLE ) );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( title ), "sv-page-title" );
     gtk_label_set_xalign ( GTK_LABEL ( title ), 0.0f );
-    gtk_box_pack_start ( GTK_BOX ( vbox ), title, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( header ), title, FALSE, FALSE, 0 );
+    app->set_db_update = gtk_button_new_with_label ( sv_tr ( STR_DB_UPDATE ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( app->set_db_update ), "sv-sec-btn" );
+    g_signal_connect ( app->set_db_update, "clicked", G_CALLBACK ( on_update_db ), app );
+    gtk_box_pack_end ( GTK_BOX ( header ), app->set_db_update, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), header, FALSE, FALSE, 0 );
 
-    // Agent card
+    // Agent (gs) card
     GtkWidget* ag_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 8 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( ag_card ), "sv-card" );
     GtkWidget* ag_hdr = gtk_label_new ( sv_tr ( STR_SET_AGENT_CARD ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( ag_hdr ), "sv-section-hdr" );
     gtk_label_set_xalign ( GTK_LABEL ( ag_hdr ), 0.0f );
     app->set_agent_lbl = gtk_label_new ( sv_tr ( STR_AGENT_STOPPED ) );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( app->set_agent_lbl ), "sv-muted" );
@@ -1595,26 +2389,114 @@ static GtkWidget* build_settings_page ( UiApp* app )
     gtk_box_pack_start ( GTK_BOX ( ag_card ), ag_btns, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( vbox ), ag_card, FALSE, FALSE, 0 );
 
-    // General card
-    GtkWidget* gen_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 8 );
+    // General & Steppers card
+    GtkWidget* gen_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 10 );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( gen_card ), "sv-card" );
-    GtkWidget* l_row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
-    gtk_box_pack_start ( GTK_BOX ( l_row ), gtk_label_new ( sv_tr ( STR_SET_LANGUAGE ) ), FALSE, FALSE, 0 );
-    app->set_lang_combo = gtk_combo_box_text_new ();
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->set_lang_combo ), "简体中文" );
-    gtk_combo_box_text_append_text ( GTK_COMBO_BOX_TEXT ( app->set_lang_combo ), "English" );
-    gtk_combo_box_set_active ( GTK_COMBO_BOX ( app->set_lang_combo ), sv_i18n_get_lang () == SV_LANG_EN ? 1 : 0 );
-    gtk_box_pack_start ( GTK_BOX ( l_row ), app->set_lang_combo, FALSE, FALSE, 0 );
+    GtkWidget* gen_hdr = gtk_label_new ( sv_tr ( STR_SET_GENERAL_CARD ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( gen_hdr ), "sv-section-hdr" );
+    gtk_label_set_xalign ( GTK_LABEL ( gen_hdr ), 0.0f );
+    gtk_box_pack_start ( GTK_BOX ( gen_card ), gen_hdr, FALSE, FALSE, 0 );
 
+    GtkWidget* l_row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 12 );
+    GtkWidget* l_lbl = gtk_label_new ( sv_tr ( STR_SET_LANGUAGE ) );
+    gtk_label_set_xalign ( GTK_LABEL ( l_lbl ), 0.0f );
+    gtk_widget_set_hexpand ( l_lbl, TRUE );
+    app->set_lang_combo = gtk_combo_box_text_new ();
+    for ( int li = 0; li < (int) SV_LANG_COUNT; ++li )
+        gtk_combo_box_text_append_text (
+            GTK_COMBO_BOX_TEXT ( app->set_lang_combo ),
+            sv_i18n_display_name ( (SvLang) li )
+        );
+    gtk_combo_box_set_active ( GTK_COMBO_BOX ( app->set_lang_combo ), (int) sv_i18n_get_lang () );
+    gtk_box_pack_start ( GTK_BOX ( l_row ), l_lbl, TRUE, TRUE, 0 );
+    gtk_box_pack_end ( GTK_BOX ( l_row ), app->set_lang_combo, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( gen_card ), l_row, FALSE, FALSE, 0 );
+
+    GtkWidget* bd_lbl = gtk_label_new ( sv_tr ( STR_SET_BACKUP_DIR ) );
+    gtk_label_set_xalign ( GTK_LABEL ( bd_lbl ), 0.0f );
     app->set_backup_dir = gtk_entry_new ();
     gtk_entry_set_text ( GTK_ENTRY ( app->set_backup_dir ), app->cfg.backup_dir );
+    gtk_box_pack_start ( GTK_BOX ( gen_card ), bd_lbl, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( gen_card ), app->set_backup_dir, FALSE, FALSE, 0 );
 
-    GtkWidget* m_row = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
-    gtk_box_pack_start ( GTK_BOX ( m_row ), gtk_label_new ( sv_tr ( STR_SET_MAX_BACKUPS ) ), FALSE, FALSE, 0 );
-    app->set_max_spin = gtk_spin_button_new_with_range ( 1, 100, 1 );
-    gtk_spin_button_set_value ( GTK_SPIN_BUTTON ( app->set_max_spin ), app->cfg.max_backups );
-    gtk_box_pack_start ( GTK_BOX ( m_row ), app->set_max_spin, FALSE, FALSE, 0 );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row ( sv_tr ( STR_SET_MAX_BACKUPS ), 1, 100, app->cfg.max_backups, &app->set_max_spin ),
+        FALSE,
+        FALSE,
+        0
+    );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row (
+            sv_tr ( STR_SET_LOG_DAYS ),
+            1,
+            90,
+            app->cfg.log_max_days > 0 ? app->cfg.log_max_days : 7,
+            &app->set_log_days_spin
+        ),
+        FALSE,
+        FALSE,
+        0
+    );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row (
+            sv_tr ( STR_SET_LOG_MB ),
+            1,
+            100,
+            app->cfg.log_max_total_mb > 0 ? app->cfg.log_max_total_mb : 10,
+            &app->set_log_mb_spin
+        ),
+        FALSE,
+        FALSE,
+        0
+    );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row (
+            sv_tr ( STR_SET_LOCAL_JOBS ),
+            1,
+            32,
+            app->cfg.local_backup_concurrency > 0 ? app->cfg.local_backup_concurrency : 4,
+            &app->set_conc_local_spin
+        ),
+        FALSE,
+        FALSE,
+        0
+    );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row (
+            sv_tr ( STR_SET_UPLOAD_JOBS ),
+            1,
+            32,
+            app->cfg.cloud_upload_concurrency > 0 ? app->cfg.cloud_upload_concurrency : 3,
+            &app->set_conc_up_spin
+        ),
+        FALSE,
+        FALSE,
+        0
+    );
+    gtk_box_pack_start (
+        GTK_BOX ( gen_card ),
+        make_stepper_row (
+            sv_tr ( STR_SET_DOWNLOAD_JOBS ),
+            1,
+            32,
+            app->cfg.cloud_download_concurrency > 0 ? app->cfg.cloud_download_concurrency : 3,
+            &app->set_conc_dn_spin
+        ),
+        FALSE,
+        FALSE,
+        0
+    );
 
+    app->set_autostart_chk = gtk_check_button_new_with_label ( sv_tr ( STR_SET_AUTOSTART ) );
+    gtk_toggle_button_set_active (
+        GTK_TOGGLE_BUTTON ( app->set_autostart_chk ),
+        app->cfg.monitor_autostart || sv_is_agent_autostart_enabled ()
+    );
     app->set_autosync_chk = gtk_check_button_new_with_label ( sv_tr ( STR_SET_AUTO_SYNC ) );
     gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->set_autosync_chk ), app->cfg.auto_sync_after_backup );
     app->set_allacct_chk = gtk_check_button_new_with_label ( sv_tr ( STR_SET_ALL_ACCOUNTS ) );
@@ -1622,12 +2504,10 @@ static GtkWidget* build_settings_page ( UiApp* app )
 
     GtkWidget* b_save = gtk_button_new_with_label ( sv_tr ( STR_CLOUD_SAVE_BTN ) );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( b_save ), "sv-primary-btn" );
+    gtk_widget_set_halign ( b_save, GTK_ALIGN_START );
     g_signal_connect ( b_save, "clicked", G_CALLBACK ( on_settings_save ), app );
 
-    gtk_box_pack_start ( GTK_BOX ( gen_card ), l_row, FALSE, FALSE, 0 );
-    gtk_box_pack_start ( GTK_BOX ( gen_card ), gtk_label_new ( sv_tr ( STR_SET_BACKUP_DIR ) ), FALSE, FALSE, 0 );
-    gtk_box_pack_start ( GTK_BOX ( gen_card ), app->set_backup_dir, FALSE, FALSE, 0 );
-    gtk_box_pack_start ( GTK_BOX ( gen_card ), m_row, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( gen_card ), app->set_autostart_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( gen_card ), app->set_autosync_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( gen_card ), app->set_allacct_chk, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( gen_card ), b_save, FALSE, FALSE, 0 );
@@ -1635,8 +2515,9 @@ static GtkWidget* build_settings_page ( UiApp* app )
 
     GtkWidget* about = gtk_label_new ( sv_tr ( STR_SET_ABOUT_CARD ) );
     gtk_style_context_add_class ( gtk_widget_get_style_context ( about ), "sv-muted" );
-    gtk_box_pack_end ( GTK_BOX ( vbox ), about, FALSE, FALSE, 0 );
-    return vbox;
+    gtk_label_set_xalign ( GTK_LABEL ( about ), 0.0f );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), about, FALSE, FALSE, 0 );
+    return scr;
 }
 
 static gboolean poll_ui_ipc_cb ( gpointer user_data )
@@ -1735,6 +2616,8 @@ static void build_main_window ( UiApp* app )
         grp           = gtk_radio_button_get_group ( GTK_RADIO_BUTTON ( rb ) );
         gtk_toggle_button_set_mode ( GTK_TOGGLE_BUTTON ( rb ), FALSE );
         gtk_style_context_add_class ( gtk_widget_get_style_context ( rb ), "sv-nav-btn" );
+        if ( !strcmp ( tabs[ i ].name, "history" ) )
+            app->hist_nav = rb;
         g_object_set_data ( G_OBJECT ( rb ), "page", (gpointer) tabs[ i ].name );
         g_signal_connect ( rb, "toggled", G_CALLBACK ( on_nav_toggled ), app );
         gtk_box_pack_start ( GTK_BOX ( sidebar ), rb, FALSE, FALSE, 0 );
@@ -1783,6 +2666,8 @@ static void free_app_data ( UiApp* app )
     sv_game_entries_free ( app->custom_games, app->custom_count );
     sv_gamedb_free ( &app->db );
     sv_launcher_free ( &app->launcher );
+    sv_strlist_free ( &app->cfg.install_override_ids );
+    sv_strlist_free ( &app->cfg.install_override_paths );
 }
 
 int sv_ui_run ( int argc, char** argv )

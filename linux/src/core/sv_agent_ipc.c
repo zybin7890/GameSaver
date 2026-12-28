@@ -164,7 +164,7 @@ bool sv_agent_query_status ( SvAgentStatus* out_status )
     if ( !sv_agent_send_cmd ( "STATUS", buf, sizeof ( buf ) ) || !buf[ 0 ] )
         return false;
 
-    cJSON* root = cJSON_Parse ( buf );
+    cJSON* root = sv_json_parse ( buf, 0 );
     if ( !cJSON_IsObject ( root ) )
     {
         cJSON_Delete ( root );
@@ -196,6 +196,18 @@ bool sv_agent_query_status ( SvAgentStatus* out_status )
     return true;
 }
 
+// The public "gs" command belongs to Ghostscript. Only launch a GameSaver-specific path.
+bool sv_agent_executable ( char* out, size_t cap )
+{
+    char dir[ SV_MAX_PATH ];
+    sv_get_exe_dir ( dir, sizeof ( dir ) );
+    sv_path_join ( out, cap, dir, "gamesaver-agent" );
+    if ( access ( out, X_OK ) == 0 )
+        return true;
+    sv_strlcpy ( out, "/usr/lib/gamesaver/gs", cap );
+    return access ( out, X_OK ) == 0 || sv_which_exe ( "gamesaver-agent", out, cap );
+}
+
 bool sv_agent_launch_if_needed ( void )
 {
     char reply[ 128 ] = "";
@@ -203,14 +215,9 @@ bool sv_agent_launch_if_needed ( void )
     {
         return true;
     }
-    char exe_dir[ SV_MAX_PATH ], agent_exe[ SV_MAX_PATH ];
-    sv_get_exe_dir ( exe_dir, sizeof ( exe_dir ) );
-    sv_path_join ( agent_exe, sizeof ( agent_exe ), exe_dir, "gamesaver-agent" );
-    if ( access ( agent_exe, X_OK ) != 0 )
-    {
-        if ( !sv_which_exe ( "gamesaver-agent", agent_exe, sizeof ( agent_exe ) ) )
-            return false;
-    }
+    char agent_exe[ SV_MAX_PATH ];
+    if ( !sv_agent_executable ( agent_exe, sizeof ( agent_exe ) ) )
+        return false;
     pid_t pid = fork ();
     if ( pid < 0 )
         return false;
@@ -229,7 +236,7 @@ bool sv_agent_launch_if_needed ( void )
             return true;
         }
     }
-    return true;
+    return false;
 }
 
 bool sv_ui_send_raise ( void )

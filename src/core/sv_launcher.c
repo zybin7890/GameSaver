@@ -15,6 +15,7 @@ void sv_launcher_init ( SvLauncherInfo* info )
     sv_strlist_init ( &info->install_roots );
     sv_strlist_init ( &info->installed_folders );
     sv_strlist_init ( &info->installed_paths );
+    sv_strlist_init ( &info->install_subdirs );
     sv_strlist_init ( &info->steam_app_ids );
     sv_strlist_init ( &info->steam_app_names );
     sv_strlist_init ( &info->steam_app_dirs );
@@ -36,6 +37,7 @@ void sv_launcher_free ( SvLauncherInfo* info )
     sv_strlist_free ( &info->install_roots );
     sv_strlist_free ( &info->installed_folders );
     sv_strlist_free ( &info->installed_paths );
+    sv_strlist_free ( &info->install_subdirs );
     sv_strlist_free ( &info->steam_app_ids );
     sv_strlist_free ( &info->steam_app_names );
     sv_strlist_free ( &info->steam_app_dirs );
@@ -1315,9 +1317,9 @@ void sv_launcher_detect ( SvLauncherInfo* info )
         {
             const char* dir = lst->items[ i ];
             const char* bn  = sv_path_basename ( dir );
+            char        parent[ SV_MAX_PATH ];
             if ( sv_strcasecmp ( bn, "Content" ) == 0 )
             {
-                char parent[ SV_MAX_PATH ];
                 sv_path_dirname ( parent, sizeof ( parent ), dir );
                 bn = sv_path_basename ( parent );
             }
@@ -1330,6 +1332,34 @@ void sv_launcher_detect ( SvLauncherInfo* info )
         }
     }
     index_registered_installs ( info );
+
+    // Index each install once. A bulk scan can have thousands of game-relative templates.
+    for ( size_t i = 0; i < info->installed_paths.count; ++i )
+    {
+        const char* dir = info->installed_paths.items[ i ];
+        char        pattern[ SV_MAX_PATH ];
+        sv_path_join ( pattern, sizeof ( pattern ), dir, "*" );
+        wchar_t* wp = sv_utf8_to_wide ( pattern );
+        if ( !wp )
+            continue;
+        WIN32_FIND_DATAW fd;
+        HANDLE           h = FindFirstFileExW ( wp, FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0 );
+        free ( wp );
+        if ( h == INVALID_HANDLE_VALUE )
+            continue;
+        do
+        {
+            if ( !( fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) || !wcscmp ( fd.cFileName, L"." )
+                 || !wcscmp ( fd.cFileName, L".." ) )
+                continue;
+            char name[ SV_MAX_NAME ], full[ SV_MAX_PATH ];
+            sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
+            sv_path_join ( full, sizeof ( full ), dir, name );
+            sv_strlist_push ( &info->install_subdirs, full );
+        }
+        while ( FindNextFileW ( h, &fd ) );
+        FindClose ( h );
+    }
 }
 
 static bool path_matches_list ( const SvStrList* list, const char* install_path )
@@ -1500,6 +1530,7 @@ static bool is_generic_game_subpath_seg1 ( const char* seg )
         "settings",
         "binaries",
         "engine",
+        "renpy",
         "game",
         "common",
         "steam",
@@ -1591,6 +1622,20 @@ bool sv_launcher_find_install_for_entry (
         if ( !extract_probe_seg1 ( win_templates->items[ t ], seg1, sizeof ( seg1 ) ) )
             continue;
 
+        if ( info->install_subdirs.count )
+        {
+            for ( size_t i = 0; i < info->install_subdirs.count; ++i )
+            {
+                const char* subdir = info->install_subdirs.items[ i ];
+                if ( !sv_strcasecmp ( sv_path_basename ( subdir ), seg1 ) && sv_dir_exists ( subdir ) )
+                {
+                    sv_path_dirname ( out_path, out_cap, subdir );
+                    return true;
+                }
+            }
+            continue;
+        }
+
         for ( size_t i = 0; i < info->installed_paths.count; ++i )
         {
             const char* cand_dir = info->installed_paths.items[ i ];
@@ -1654,7 +1699,9 @@ bool sv_is_ignored_helper_exe ( const char* exe_name )
 {
     if ( !exe_name || !exe_name[ 0 ] )
         return false;
-    const char*              bn        = sv_path_basename ( exe_name );
+    const char* bn = sv_path_basename ( exe_name );
+    if ( sv_strcasecmp ( bn, "BugSplatt.exe" ) == 0 )
+        return false; // Bug Splatt is a game. The BugSplat crash reporter has only one trailing t.
     static const char* const ignored[] = {
         "unins000.exe",
         "uninstall.exe",

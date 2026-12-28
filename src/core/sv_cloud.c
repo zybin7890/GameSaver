@@ -813,7 +813,59 @@ static void local_cloud_list_subdirs ( const SvOAuthCloudConfig* cfg, SvStrList*
         local_cloud_collect_subdirs ( legacy, nullptr, out_names );
 }
 
-static void local_cloud_collect_files ( const char* root, const char* rel_dir, SvStrList* out_names )
+static uint64_t cloud_filetime_to_unix_ms ( FILETIME ft )
+{
+    ULARGE_INTEGER uli;
+    uli.LowPart               = ft.dwLowDateTime;
+    uli.HighPart              = ft.dwHighDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    if ( uli.QuadPart < epoch_diff )
+        return 0;
+    return ( uli.QuadPart - epoch_diff ) / 10000ULL;
+}
+
+static uint64_t parse_iso8601_utc_ms ( const char* s )
+{
+    if ( !s || !s[ 0 ] )
+        return 0;
+    int yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    if ( sscanf ( s, "%4d-%2d-%2dT%2d:%2d:%2d", &yr, &mo, &dy, &hr, &mn, &sc ) != 6 )
+    {
+        if ( sscanf ( s, "%4d-%2d-%2d %2d:%2d:%2d", &yr, &mo, &dy, &hr, &mn, &sc ) != 6 )
+            return 0;
+    }
+    struct tm ut = { 0 };
+    ut.tm_year   = yr - 1900;
+    ut.tm_mon    = mo - 1;
+    ut.tm_mday   = dy;
+    ut.tm_hour   = hr;
+    ut.tm_min    = mn;
+    ut.tm_sec    = sc;
+    time_t sec   = _mkgmtime ( &ut );
+    if ( sec == (time_t) -1 || sec < 0 )
+        return 0;
+    uint64_t    ms  = (uint64_t) sec * 1000ULL;
+    const char* dot = strchr ( s + 19, '.' );
+    if ( dot && isdigit ( (unsigned char) dot[ 1 ] ) )
+    {
+        uint64_t frac  = 0;
+        int      scale = 100;
+        for ( const char* p = dot + 1; isdigit ( (unsigned char) *p ) && scale >= 1; ++p, scale /= 10 )
+        {
+            frac += (uint64_t) ( *p - '0' ) * (uint64_t) scale;
+        }
+        ms += frac;
+    }
+    return ms;
+}
+
+static void local_cloud_collect_files (
+    const char* root,
+    const char* rel_dir,
+    SvStrList*  out_names,
+    SvStrList*  out_sizes,
+    SvStrList*  out_mtimes
+)
 {
     char dir[ SV_MAX_PATH ], pat[ SV_MAX_PATH ];
     sv_path_join ( dir, sizeof ( dir ), root, rel_dir );
@@ -839,8 +891,19 @@ static void local_cloud_collect_files ( const char* root, const char* rel_dir, S
         sv_wide_to_utf8_buf ( fd.cFileName, name, sizeof ( name ) );
         if ( !name[ 0 ] || name[ 0 ] == '.' )
             continue;
-        if ( has_archive_ext ( name ) )
-            sv_strlist_push_unique_ci ( out_names, name );
+        if ( has_archive_ext ( name ) && !sv_strlist_contains_ci ( out_names, name ) )
+        {
+            uint64_t fsz = ( (uint64_t) fd.nFileSizeHigh << 32 ) | fd.nFileSizeLow;
+            uint64_t fmt = cloud_filetime_to_unix_ms ( fd.ftLastWriteTime );
+            char     s_sz[ 32 ], s_mt[ 32 ];
+            snprintf ( s_sz, sizeof ( s_sz ), "%llu", (unsigned long long) fsz );
+            snprintf ( s_mt, sizeof ( s_mt ), "%llu", (unsigned long long) fmt );
+            sv_strlist_push ( out_names, name );
+            if ( out_sizes )
+                sv_strlist_push ( out_sizes, s_sz );
+            if ( out_mtimes )
+                sv_strlist_push ( out_mtimes, s_mt );
+        }
     }
     while ( FindNextFileW ( h, &fd ) );
     FindClose ( h );
@@ -850,16 +913,22 @@ static SvStatus local_cloud_list_files (
     const SvOAuthCloudConfig* cfg,
     const char*               rel_dir,
     SvStrList*                out_names,
+    SvStrList*                out_sizes,
+    SvStrList*                out_mtimes,
     size_t*                   writable_count
 )
 {
     char root[ SV_MAX_PATH ], legacy[ SV_MAX_PATH ];
     resolve_local_cloud_root ( cfg, root, sizeof ( root ), legacy );
     sv_strlist_init ( out_names );
-    local_cloud_collect_files ( root, rel_dir, out_names );
+    if ( out_sizes )
+        sv_strlist_init ( out_sizes );
+    if ( out_mtimes )
+        sv_strlist_init ( out_mtimes );
+    local_cloud_collect_files ( root, rel_dir, out_names, out_sizes, out_mtimes );
     *writable_count = out_names->count;
     if ( legacy[ 0 ] )
-        local_cloud_collect_files ( legacy, rel_dir, out_names );
+        local_cloud_collect_files ( legacy, rel_dir, out_names, out_sizes, out_mtimes );
     return SV_OK;
 }
 
@@ -880,10 +949,11 @@ static bool get_file_size_u64 ( const char* path, uint64_t* out_sz )
     return true;
 }
 
-static SvStatus local_cloud_upload_file (
+static SvStatus local_cloud_upload_file_ex (
     const SvOAuthCloudConfig* cfg,
     const char*               rel_path,
     const char*               local_file,
+    bool                      force_replace,
     char*                     err_buf,
     size_t                    err_cap
 )
@@ -908,10 +978,10 @@ static SvStatus local_cloud_upload_file (
         return SV_ERR_IO;
     }
 
-    // If destination already exists with matching non-zero size, treat as already uploaded.
-    // If 0-byte or size-mismatched (incomplete previous write), overwrite via atomic staging.
+    // If destination already exists with matching non-zero size, treat as already uploaded
+    // unless an explicit timestamp-newer overwrite was requested.
     uint64_t dst_sz = 0;
-    if ( get_file_size_u64 ( dst, &dst_sz ) && dst_sz == src_sz )
+    if ( !force_replace && get_file_size_u64 ( dst, &dst_sz ) && dst_sz == src_sz )
     {
         return SV_ERR_CONFLICT;
     }
@@ -1040,6 +1110,17 @@ static SvStatus local_cloud_upload_file (
     free ( wt );
     free ( wd );
     return SV_OK;
+}
+
+static SvStatus local_cloud_upload_file (
+    const SvOAuthCloudConfig* cfg,
+    const char*               rel_path,
+    const char*               local_file,
+    char*                     err_buf,
+    size_t                    err_cap
+)
+{
+    return local_cloud_upload_file_ex ( cfg, rel_path, local_file, false, err_buf, err_cap );
 }
 
 static SvStatus local_cloud_download_file (
@@ -2068,19 +2149,25 @@ SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_ca
     return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
-SvStatus sv_webdav_list_files (
+static SvStatus webdav_list_files_ex (
     const SvWebDavConfig* wd,
     const char*           rel_dir,
     SvStrList*            out_names,
+    SvStrList*            out_sizes,
+    SvStrList*            out_mtimes,
     char*                 err_buf,
     size_t                err_cap
 )
 {
     sv_strlist_init ( out_names );
+    if ( out_sizes )
+        sv_strlist_init ( out_sizes );
+    if ( out_mtimes )
+        sv_strlist_init ( out_mtimes );
     char remote[ 640 ], qremote[ 700 ], args[ 800 ];
     snprintf ( remote, sizeof ( remote ), "gsdav:%s", ( rel_dir && rel_dir[ 0 ] ) ? rel_dir : "" );
     rclone_quote_arg ( remote, qremote, sizeof ( qremote ) );
-    snprintf ( args, sizeof ( args ), "lsf --files-only --max-depth 1 %s", qremote );
+    snprintf ( args, sizeof ( args ), "lsf --files-only --max-depth 1 --format \"pst\" --separator \"|\" %s", qremote );
     DWORD rc          = 0;
     char* out         = nullptr;
     char  rerr[ 256 ] = "";
@@ -2097,9 +2184,26 @@ SvStatus sv_webdav_list_files (
                 size_t l = strlen ( p );
                 while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
                     p[ --l ] = '\0';
-                if ( l > 0 && p[ 0 ] != '.' && has_archive_ext ( p ) )
+                if ( l > 0 && p[ 0 ] != '.' )
                 {
-                    sv_strlist_push_unique_ci ( out_names, p );
+                    char* bar1 = strchr ( p, '|' );
+                    char* bar2 = bar1 ? strchr ( bar1 + 1, '|' ) : nullptr;
+                    if ( bar1 )
+                        *bar1 = '\0';
+                    if ( bar2 )
+                        *bar2 = '\0';
+                    if ( has_archive_ext ( p ) && !sv_strlist_contains_ci ( out_names, p ) )
+                    {
+                        const char* sz_s = ( bar1 && bar1[ 1 ] ) ? ( bar1 + 1 ) : "unknown";
+                        uint64_t    mt_v = ( bar2 && bar2[ 1 ] ) ? parse_iso8601_utc_ms ( bar2 + 1 ) : 0;
+                        char        mt_s[ 32 ];
+                        snprintf ( mt_s, sizeof ( mt_s ), "%llu", (unsigned long long) mt_v );
+                        sv_strlist_push ( out_names, p );
+                        if ( out_sizes )
+                            sv_strlist_push ( out_sizes, sz_s );
+                        if ( out_mtimes )
+                            sv_strlist_push ( out_mtimes, mt_s );
+                    }
                 }
                 if ( !nl )
                     break;
@@ -2124,8 +2228,10 @@ SvStatus sv_webdav_list_files (
 
     SvHttpHeader hdrs[ 3 ] =
         { { "Authorization", auth }, { "Depth", "1" }, { "Content-Type", "application/xml; charset=utf-8" } };
-    const char*    prop_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propfind "
-                              "xmlns:D=\"DAV:\"><D:prop><D:resourcetype/></D:prop></D:propfind>";
+    const char* prop_xml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propfind "
+        "xmlns:D=\"DAV:\"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop>"
+        "</D:propfind>";
     SvHttpResponse resp;
     if ( !sv_http_request ( "PROPFIND", url, hdrs, 3, prop_xml, strlen ( prop_xml ), &resp ) )
     {
@@ -2150,14 +2256,12 @@ SvStatus sv_webdav_list_files (
 
     if ( resp.body )
     {
-        // Parse <href>...</href> or <D:href>...</D:href> or <d:href>...</d:href>
         const char* p = resp.body;
         while ( *p )
         {
             const char* open = sv_strcasestr ( p, "href>" );
             if ( !open )
                 break;
-            // Verify preceding '<'
             const char* lt = open;
             while ( lt > p && *lt != '<' )
                 --lt;
@@ -2177,9 +2281,30 @@ SvStatus sv_webdav_list_files (
                         href[ --len ] = '\0';
                     url_decode_inplace ( href );
                     const char* bn = sv_path_basename ( href );
-                    if ( has_archive_ext ( bn ) )
+                    if ( has_archive_ext ( bn ) && !sv_strlist_contains_ci ( out_names, bn ) )
                     {
-                        sv_strlist_push_unique_ci ( out_names, bn );
+                        char        sz_buf[ 32 ] = "unknown";
+                        const char* resp_end     = sv_strcasestr ( close, "response>" );
+                        if ( resp_end && (size_t) ( resp_end - close ) < 4096 )
+                        {
+                            char   blk[ 4096 ];
+                            size_t blen = (size_t) ( resp_end - close );
+                            memcpy ( blk, close, blen );
+                            blk[ blen ]          = '\0';
+                            const char* cl_open  = sv_strcasestr ( blk, "getcontentlength>" );
+                            const char* cl_close = cl_open ? sv_strcasestr ( cl_open + 17, "</" ) : nullptr;
+                            if ( cl_open && cl_close && (size_t) ( cl_close - ( cl_open + 17 ) ) < sizeof ( sz_buf ) )
+                            {
+                                size_t sl = (size_t) ( cl_close - ( cl_open + 17 ) );
+                                memcpy ( sz_buf, cl_open + 17, sl );
+                                sz_buf[ sl ] = '\0';
+                            }
+                        }
+                        sv_strlist_push ( out_names, bn );
+                        if ( out_sizes )
+                            sv_strlist_push ( out_sizes, sz_buf );
+                        if ( out_mtimes )
+                            sv_strlist_push ( out_mtimes, "0" );
                     }
                 }
             }
@@ -2190,10 +2315,22 @@ SvStatus sv_webdav_list_files (
     return SV_OK;
 }
 
-SvStatus sv_webdav_upload_file (
+SvStatus sv_webdav_list_files (
+    const SvWebDavConfig* wd,
+    const char*           rel_dir,
+    SvStrList*            out_names,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    return webdav_list_files_ex ( wd, rel_dir, out_names, nullptr, nullptr, err_buf, err_cap );
+}
+
+static SvStatus webdav_upload_file_ex (
     const SvWebDavConfig* wd,
     const char*           rel_path,
     const char*           local_file,
+    bool                  force_replace,
     char*                 err_buf,
     size_t                err_cap
 )
@@ -2202,7 +2339,14 @@ SvStatus sv_webdav_upload_file (
     snprintf ( remote, sizeof ( remote ), "gsdav:%s", rel_path );
     rclone_quote_arg ( local_file, qsrc, sizeof ( qsrc ) );
     rclone_quote_arg ( remote, qdst, sizeof ( qdst ) );
-    snprintf ( args, sizeof ( args ), "copyto --ignore-existing --transfers 2 --checkers 4 %s %s", qsrc, qdst );
+    snprintf (
+        args,
+        sizeof ( args ),
+        "copyto %s--transfers 2 --checkers 4 %s %s",
+        force_replace ? "--ignore-times " : "--ignore-existing ",
+        qsrc,
+        qdst
+    );
     DWORD rc          = 0;
     char  rerr[ 256 ] = "";
     if ( rclone_webdav_run ( wd, args, &rc, nullptr, rerr, sizeof ( rerr ) ) )
@@ -2229,7 +2373,7 @@ SvStatus sv_webdav_upload_file (
     SvHttpHeader hdrs[ 3 ] =
         { { "Authorization", auth }, { "Content-Type", "application/octet-stream" }, { "If-None-Match", "*" } };
     SvHttpResponse resp;
-    bool           ok = sv_http_upload_file ( "PUT", url, hdrs, 3, local_file, &resp );
+    bool           ok = sv_http_upload_file ( "PUT", url, hdrs, force_replace ? 2 : 3, local_file, &resp );
     int            sc = resp.status_code;
     if ( !ok )
     {
@@ -2246,6 +2390,17 @@ SvStatus sv_webdav_upload_file (
     if ( err_buf )
         snprintf ( err_buf, err_cap, "WebDAV PUT HTTP %d", sc );
     return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
+}
+
+SvStatus sv_webdav_upload_file (
+    const SvWebDavConfig* wd,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    return webdav_upload_file_ex ( wd, rel_path, local_file, false, err_buf, err_cap );
 }
 
 SvStatus sv_webdav_download_file (
@@ -2549,15 +2704,21 @@ SvStatus sv_onedrive_test ( SvOAuthCloudConfig* od, char* msg_buf, size_t msg_ca
 }
 
 // A null directory lists the game folders in the backup root.
-static SvStatus onedrive_list_children (
+static SvStatus onedrive_list_children_ex (
     SvOAuthCloudConfig* od,
     const char*         rel_dir,
     SvStrList*          out_names,
+    SvStrList*          out_sizes,
+    SvStrList*          out_mtimes,
     char*               err_buf,
     size_t              err_cap
 )
 {
     sv_strlist_init ( out_names );
+    if ( out_sizes )
+        sv_strlist_init ( out_sizes );
+    if ( out_mtimes )
+        sv_strlist_init ( out_mtimes );
     SvStatus st = onedrive_ensure_valid_token ( od, err_buf, err_cap );
     if ( st != SV_OK )
         return st;
@@ -2567,7 +2728,8 @@ static SvStatus onedrive_list_children (
     snprintf (
         url,
         sizeof ( url ),
-        "https://graph.microsoft.com/v1.0/me/drive/root:/%s%s%s:/children?$select=name,file,folder",
+        "https://graph.microsoft.com/v1.0/me/drive/root:/%s%s%s:/"
+        "children?$select=name,size,lastModifiedDateTime,file,folder",
         root_f,
         rel_dir ? "/" : "",
         rel_dir ? rel_dir : ""
@@ -2632,12 +2794,24 @@ static SvStatus onedrive_list_children (
             if ( !name || !name[ 0 ]
                  || !cJSON_IsObject ( cJSON_GetObjectItemCaseSensitive ( el, rel_dir ? "file" : "folder" ) ) )
                 continue;
-            if ( ( !rel_dir || has_archive_ext ( name ) ) && !sv_strlist_push_unique_ci ( out_names, name ) )
+            if ( ( !rel_dir || has_archive_ext ( name ) ) && !sv_strlist_contains_ci ( out_names, name ) )
             {
-                if ( err_buf )
-                    sv_strlcpy ( err_buf, "内存不足，无法保存 OneDrive 目录列表", err_cap );
-                cJSON_Delete ( j );
-                return SV_ERR_IO;
+                const cJSON* jsz = cJSON_GetObjectItemCaseSensitive ( el, "size" );
+                const char*  jmt =
+                    cJSON_GetStringValue ( cJSON_GetObjectItemCaseSensitive ( el, "lastModifiedDateTime" ) );
+                char s_sz[ 32 ] = "unknown", s_mt[ 32 ] = "0";
+                if ( cJSON_IsNumber ( jsz ) && jsz->valuedouble >= 0 )
+                    snprintf ( s_sz, sizeof ( s_sz ), "%llu", (unsigned long long) jsz->valuedouble );
+                if ( jmt && jmt[ 0 ] )
+                    snprintf ( s_mt, sizeof ( s_mt ), "%llu", (unsigned long long) parse_iso8601_utc_ms ( jmt ) );
+                if ( !sv_strlist_push ( out_names, name ) || ( out_sizes && !sv_strlist_push ( out_sizes, s_sz ) )
+                     || ( out_mtimes && !sv_strlist_push ( out_mtimes, s_mt ) ) )
+                {
+                    if ( err_buf )
+                        sv_strlcpy ( err_buf, "内存不足，无法保存 OneDrive 目录列表", err_cap );
+                    cJSON_Delete ( j );
+                    return SV_ERR_IO;
+                }
             }
         }
         bool more = next != nullptr;
@@ -2650,10 +2824,22 @@ static SvStatus onedrive_list_children (
     }
 }
 
-static SvStatus onedrive_upload_file (
+static SvStatus onedrive_list_children (
+    SvOAuthCloudConfig* od,
+    const char*         rel_dir,
+    SvStrList*          out_names,
+    char*               err_buf,
+    size_t              err_cap
+)
+{
+    return onedrive_list_children_ex ( od, rel_dir, out_names, nullptr, nullptr, err_buf, err_cap );
+}
+
+static SvStatus onedrive_upload_file_ex (
     SvOAuthCloudConfig* od,
     const char*         rel_path,
     const char*         local_file,
+    bool                force_replace,
     char*               err_buf,
     size_t              err_cap
 )
@@ -2727,9 +2913,10 @@ static SvStatus onedrive_upload_file (
             snprintf (
                 url,
                 sizeof ( url ),
-                "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/content?@microsoft.graph.conflictBehavior=fail",
+                "https://graph.microsoft.com/v1.0/me/drive/root:/%s/%s:/content?@microsoft.graph.conflictBehavior=%s",
                 root_f,
-                rel_path
+                rel_path,
+                force_replace ? "replace" : "fail"
             );
             SvHttpHeader   hdrs[ 2 ] = { { "Authorization", auth }, { "Content-Type", "application/octet-stream" } };
             SvHttpResponse resp;
@@ -2793,7 +2980,8 @@ static SvStatus onedrive_upload_file (
             root_f,
             rel_path
         );
-        const char*    sess_body  = "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\"}}";
+        const char*    sess_body  = force_replace ? "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}"
+                                                  : "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"fail\"}}";
         SvHttpHeader   shdrs[ 2 ] = { { "Authorization", auth }, { "Content-Type", "application/json" } };
         SvHttpResponse sresp;
         bool           sok = sv_http_request ( "POST", url, shdrs, 2, sess_body, strlen ( sess_body ), &sresp );
@@ -3615,7 +3803,8 @@ static cJSON* drive_list ( SvOAuthCloudConfig* gd, const char* query, char* err,
             url,
             sizeof ( url ),
             "https://www.googleapis.com/drive/v3/files?q=%s&pageSize=1000"
-            "&fields=nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,size,md5Checksum,sha256Checksum,"
+            "&fields=nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,modifiedTime,size,md5Checksum,"
+            "sha256Checksum,"
             "appProperties,parents)"
             "&orderBy=createdTime%s%s",
             encoded,
@@ -4048,6 +4237,7 @@ static SvStatus gdrive_collect_archive_files (
     SvStrList*   names,
     SvStrList*   ids,
     SvStrList*   sizes,
+    SvStrList*   mtimes,
     SvStrList*   md5s,
     SvStrList*   sha256s
 )
@@ -4068,7 +4258,7 @@ static SvStatus gdrive_collect_archive_files (
             const char* name = drive_text ( item, "name" );
             if ( drive_folder ( item ) || !has_archive_ext ( name ) )
                 continue;
-            char         size_text[ 32 ];
+            char         size_text[ 32 ], mtime_text[ 32 ];
             const cJSON* size = cJSON_GetObjectItemCaseSensitive ( item, "size" );
             if ( cJSON_IsNumber ( size )
                  || ( cJSON_IsString ( size ) && size->valuestring[ 0 ]
@@ -4076,11 +4266,21 @@ static SvStatus gdrive_collect_archive_files (
                 snprintf ( size_text, sizeof ( size_text ), "%llu", (unsigned long long) drive_size ( item ) );
             else
                 sv_strlcpy ( size_text, "unknown", sizeof ( size_text ) );
+            const char* mt_iso = drive_text ( item, "modifiedTime" );
+            if ( !mt_iso[ 0 ] )
+                mt_iso = drive_text ( item, "createdTime" );
+            snprintf (
+                mtime_text,
+                sizeof ( mtime_text ),
+                "%llu",
+                (unsigned long long) parse_iso8601_utc_ms ( mt_iso )
+            );
             bool is_zero = ( strcmp ( size_text, "0" ) == 0 );
             if ( ( pass == 0 ) ? is_zero : !is_zero )
                 continue;
             if ( !sv_strlist_push ( names, name ) || !sv_strlist_push ( ids, drive_text ( item, "id" ) )
                  || ( sizes && !sv_strlist_push ( sizes, size_text ) )
+                 || ( mtimes && !sv_strlist_push ( mtimes, mtime_text ) )
                  || ( md5s && !sv_strlist_push ( md5s, drive_text ( item, "md5Checksum" ) ) )
                  || ( sha256s && !sv_strlist_push ( sha256s, drive_text ( item, "sha256Checksum" ) ) ) )
                 return SV_ERR_IO;
@@ -4095,6 +4295,7 @@ static SvStatus gdrive_list_folder_files (
     SvStrList*          names,
     SvStrList*          ids,
     SvStrList*          sizes,
+    SvStrList*          mtimes,
     SvStrList*          md5s,
     SvStrList*          sha256s,
     char*               err,
@@ -4104,7 +4305,7 @@ static SvStatus gdrive_list_folder_files (
     cJSON* files = drive_children ( gd, folder, err, cap );
     if ( !files )
         return SV_ERR_NET;
-    SvStatus status = gdrive_collect_archive_files ( files, nullptr, names, ids, sizes, md5s, sha256s );
+    SvStatus status = gdrive_collect_archive_files ( files, nullptr, names, ids, sizes, mtimes, md5s, sha256s );
     cJSON_Delete ( files );
     return status;
 }
@@ -4230,6 +4431,7 @@ static SvStatus gdrive_list_game_files_with_root (
     SvStrList*          out_names,
     SvStrList*          out_ids,
     SvStrList*          out_sizes,
+    SvStrList*          out_mtimes,
     SvStrList*          out_md5s,
     SvStrList*          out_sha256s,
     char*               err_buf,
@@ -4240,6 +4442,8 @@ static SvStatus gdrive_list_game_files_with_root (
     sv_strlist_init ( out_ids );
     if ( out_sizes )
         sv_strlist_init ( out_sizes );
+    if ( out_mtimes )
+        sv_strlist_init ( out_mtimes );
     if ( out_md5s )
         sv_strlist_init ( out_md5s );
     if ( out_sha256s )
@@ -4267,6 +4471,7 @@ static SvStatus gdrive_list_game_files_with_root (
         out_names,
         out_ids,
         out_sizes,
+        out_mtimes,
         out_md5s,
         out_sha256s,
         err_buf,
@@ -4891,8 +5096,11 @@ static SvStatus webdav_list_subdirs ( const SvWebDavConfig* wd, SvStrList* out_d
             p = close + 2;
         }
     }
+    int sc = resp.status_code;
     sv_http_response_free ( &resp );
-    return SV_OK;
+    if ( sc == 200 || sc == 207 || sc == 404 )
+        return SV_OK;
+    return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
 static void gdrive_list_subdirs_with_root ( SvOAuthCloudConfig* gd, const char* cached_root_id, SvStrList* out_dirs )
@@ -5450,7 +5658,14 @@ static DWORD WINAPI cloud_upload_worker ( LPVOID param )
         {
             ust = ctx->cfg->onedrive.use_local_sync
                     ? local_cloud_upload_file ( &ctx->cfg->onedrive, rel_path, local_zip, terr, sizeof ( terr ) )
-                    : onedrive_upload_file ( &ctx->cfg->onedrive, rel_path, local_zip, terr, sizeof ( terr ) );
+                    : onedrive_upload_file_ex (
+                          &ctx->cfg->onedrive,
+                          rel_path,
+                          local_zip,
+                          false,
+                          terr,
+                          sizeof ( terr )
+                      );
         }
         else if ( p == SV_CLOUD_GDRIVE )
         {
@@ -5733,10 +5948,11 @@ static void inspect_game_for_provider (
 )
 {
     SvCloudProvider p = ctx->slots[ slot_idx ].provider;
-    SvStrList       remote_names, remote_ids, remote_sizes, remote_md5s, remote_sha256s;
+    SvStrList       remote_names, remote_ids, remote_sizes, remote_mtimes, remote_md5s, remote_sha256s;
     sv_strlist_init ( &remote_names );
     sv_strlist_init ( &remote_ids );
     sv_strlist_init ( &remote_sizes );
+    sv_strlist_init ( &remote_mtimes );
     sv_strlist_init ( &remote_md5s );
     sv_strlist_init ( &remote_sha256s );
     size_t   writable_count = (size_t) -1;
@@ -5745,19 +5961,48 @@ static void inspect_game_for_provider (
 
     if ( p == SV_CLOUD_WEBDAV )
     {
-        st = sv_webdav_list_files ( &ctx->cfg->webdav, game_id, &remote_names, lerr, sizeof ( lerr ) );
+        st = webdav_list_files_ex (
+            &ctx->cfg->webdav,
+            game_id,
+            &remote_names,
+            &remote_sizes,
+            &remote_mtimes,
+            lerr,
+            sizeof ( lerr )
+        );
     }
     else if ( p == SV_CLOUD_ONEDRIVE )
     {
-        st = ctx->cfg->onedrive.use_local_sync
-               ? local_cloud_list_files ( &ctx->cfg->onedrive, game_id, &remote_names, &writable_count )
-               : onedrive_list_children ( &ctx->cfg->onedrive, game_id, &remote_names, lerr, sizeof ( lerr ) );
+        st = ctx->cfg->onedrive.use_local_sync ? local_cloud_list_files (
+                                                     &ctx->cfg->onedrive,
+                                                     game_id,
+                                                     &remote_names,
+                                                     &remote_sizes,
+                                                     &remote_mtimes,
+                                                     &writable_count
+                                                 )
+                                               : onedrive_list_children_ex (
+                                                     &ctx->cfg->onedrive,
+                                                     game_id,
+                                                     &remote_names,
+                                                     &remote_sizes,
+                                                     &remote_mtimes,
+                                                     lerr,
+                                                     sizeof ( lerr )
+                                                 );
     }
     else if ( p == SV_CLOUD_GDRIVE )
     {
         if ( ctx->cfg->gdrive.use_local_sync )
         {
-            st = local_cloud_list_files ( &ctx->cfg->gdrive, game_id, &remote_names, &writable_count );
+            st = local_cloud_list_files (
+                &ctx->cfg->gdrive,
+                game_id,
+                &remote_names,
+                &remote_sizes,
+                &remote_mtimes,
+                &writable_count
+            );
         }
         else if ( ctx->gdrive_subs_loaded )
         {
@@ -5773,6 +6018,7 @@ static void inspect_game_for_provider (
                                                          &remote_names,
                                                          &remote_ids,
                                                          &remote_sizes,
+                                                         &remote_mtimes,
                                                          &remote_md5s,
                                                          &remote_sha256s
                                                      )
@@ -5782,6 +6028,7 @@ static void inspect_game_for_provider (
                                                          &remote_names,
                                                          &remote_ids,
                                                          &remote_sizes,
+                                                         &remote_mtimes,
                                                          &remote_md5s,
                                                          &remote_sha256s,
                                                          lerr,
@@ -5802,6 +6049,7 @@ static void inspect_game_for_provider (
                 &remote_names,
                 &remote_ids,
                 &remote_sizes,
+                &remote_mtimes,
                 &remote_md5s,
                 &remote_sha256s,
                 lerr,
@@ -5815,6 +6063,7 @@ static void inspect_game_for_provider (
         sv_strlist_free ( &remote_names );
         sv_strlist_free ( &remote_ids );
         sv_strlist_free ( &remote_sizes );
+        sv_strlist_free ( &remote_mtimes );
         sv_strlist_free ( &remote_md5s );
         sv_strlist_free ( &remote_sha256s );
         return;
@@ -5939,6 +6188,7 @@ static void inspect_game_for_provider (
         sv_strlist_free ( &remote_names );
         sv_strlist_free ( &remote_ids );
         sv_strlist_free ( &remote_sizes );
+        sv_strlist_free ( &remote_mtimes );
         sv_strlist_free ( &remote_md5s );
         sv_strlist_free ( &remote_sha256s );
         return;
@@ -6027,6 +6277,15 @@ static void inspect_game_for_provider (
                     if ( sv_strcasecmp ( local_grp->versions[ i ].version_id, ver_id ) == 0 )
                     {
                         has_local = true;
+                        if ( mode == SV_SYNC_BIDIRECTIONAL
+                             && ( r >= remote_sizes.count || strcmp ( remote_sizes.items[ r ], "0" ) != 0 ) )
+                        {
+                            // A prior download is still eligible when switching from download-only,
+                            // or when the game was running during the previous sync.
+                            AcquireSRWLockExclusive ( &ctx->stat_lock );
+                            local_grp->versions[ i ].present_on_cloud = true;
+                            ReleaseSRWLockExclusive ( &ctx->stat_lock );
+                        }
                         break;
                     }
                 }
@@ -6047,6 +6306,7 @@ static void inspect_game_for_provider (
     sv_strlist_free ( &remote_names );
     sv_strlist_free ( &remote_ids );
     sv_strlist_free ( &remote_sizes );
+    sv_strlist_free ( &remote_mtimes );
     sv_strlist_free ( &remote_md5s );
     sv_strlist_free ( &remote_sha256s );
 }
@@ -6253,6 +6513,8 @@ static void cloud_scan_slot ( ScanSlotArgs* a )
     {
         for ( size_t g = 0; mode != SV_SYNC_DOWNLOAD_ONLY && g < gcount; ++g )
         {
+            if ( sv_names_is_excluded_game_id ( groups[ g ].game_id ) )
+                continue;
             if ( prog_fn )
             {
                 SvProgressInfo pinfo = { 0 };
@@ -6284,7 +6546,15 @@ static void cloud_scan_slot ( ScanSlotArgs* a )
             sv_strlist_init ( &rdirs );
             const SvStrList* rlist = &rdirs;
             if ( selected[ s ] == SV_CLOUD_WEBDAV )
-                webdav_list_subdirs ( &cfg->webdav, &rdirs );
+            {
+                SvStatus st = webdav_list_subdirs ( &cfg->webdav, &rdirs );
+                if ( st != SV_OK )
+                {
+                    record_slot_error ( cp, s, st, "无法读取 WebDAV 备份目录" );
+                    sv_strlist_free ( &rdirs );
+                    return;
+                }
+            }
             else if ( selected[ s ] == SV_CLOUD_ONEDRIVE )
             {
                 if ( cfg->onedrive.use_local_sync )
@@ -6317,6 +6587,8 @@ static void cloud_scan_slot ( ScanSlotArgs* a )
             }
             for ( size_t r = 0; r < rlist->count; ++r )
             {
+                if ( sv_names_is_excluded_game_id ( rlist->items[ r ] ) )
+                    continue;
                 if ( mode == SV_SYNC_DOWNLOAD_ONLY && prog_fn )
                 {
                     SvProgressInfo progress = { .phase = SV_PROG_CLOUD_SCAN };
@@ -6518,14 +6790,16 @@ static SvStatus execute_cloud_sync_pool (
     int total_down = 0;
     for ( int i = 0; i < n_slots; ++i )
         total_down += slots[ i ].down;
-    if ( mode != SV_SYNC_DOWNLOAD_ONLY && total_down > 0 && cfg->max_backups > 0 )
-    {
-        sv_prune_all_backups ( cfg );
-    }
-
     bool all_slots_ok = true;
     for ( int i = 0; i < n_slots; ++i )
         all_slots_ok &= ( slots[ i ].st == SV_OK );
+    if ( all_slots_ok && mode != SV_SYNC_DOWNLOAD_ONLY && total_down > 0 && cfg->max_backups > 0 )
+    {
+        if ( single_game_id )
+            sv_prune_game_backups ( cfg, single_game_id );
+        else
+            sv_prune_all_backups ( cfg );
+    }
     if ( prog_fn && ctx.total_ops == 0 && all_slots_ok )
     {
         SvProgressInfo pinfo = { 0 };
@@ -6630,6 +6904,331 @@ static SvStatus execute_cloud_sync_pool (
     return fail_cnt > 0 ? first_fail_st : SV_OK;
 }
 
+static void sanitize_sync_game_id ( const char* game_id, char* out, size_t cap )
+{
+    sv_strlcpy ( out, game_id ? game_id : "", cap );
+    for ( char* p = out; *p; ++p )
+    {
+        if ( *p == ':' || *p == '/' || *p == '\\' || *p == '*' || *p == '?' || *p == '"' || *p == '<' || *p == '>'
+             || *p == '|' )
+        {
+            *p = '_';
+        }
+    }
+}
+
+static const SvBackupGameGroup* find_backup_group_ci (
+    const SvBackupGameGroup* groups,
+    size_t                   count,
+    const char*              clean_gid
+)
+{
+    if ( !groups || !clean_gid || !clean_gid[ 0 ] )
+        return nullptr;
+    for ( size_t i = 0; i < count; ++i )
+    {
+        if ( sv_strcasecmp ( groups[ i ].game_id, clean_gid ) == 0 )
+            return &groups[ i ];
+    }
+    return nullptr;
+}
+
+static void reconcile_bidir_live_saves (
+    SvConfig*                cfg,
+    const struct SvGameDb*   db,
+    const SvLauncherInfo*    launcher,
+    const SvGameEntry*       custom_games,
+    size_t                   custom_count,
+    SvCloudProvider          provider_filter,
+    const char*              single_clean_gid,
+    const SvBackupGameGroup* pre_groups,
+    size_t                   pre_gcount,
+    const char*              scope_label,
+    SvProgressFn             prog_fn,
+    void*                    prog_ctx,
+    int*                     io_uploaded,
+    int*                     io_downloaded,
+    SvStatus*                io_final_st,
+    char*                    err_buf,
+    size_t                   err_cap
+)
+{
+    bool has_live_ctx = ( db != nullptr || launcher != nullptr || custom_games != nullptr || custom_count > 0 );
+    if ( !cfg || !has_live_ctx )
+        return;
+
+    SvGameDb        empty_db;
+    const SvGameDb* use_db = db;
+    if ( !use_db )
+    {
+        sv_gamedb_init ( &empty_db );
+        use_db = &empty_db;
+    }
+    SvLauncherInfo        empty_li;
+    const SvLauncherInfo* use_li = launcher;
+    if ( !use_li )
+    {
+        sv_launcher_init ( &empty_li );
+        use_li = &empty_li;
+    }
+
+    SvDetectedGame* det     = nullptr;
+    size_t          det_cnt = 0;
+    sv_scan_games ( use_db, use_li, cfg, custom_games, custom_count, false, &det, &det_cnt );
+    if ( !det || det_cnt == 0 )
+    {
+        if ( !db )
+            sv_gamedb_free ( &empty_db );
+        if ( !launcher )
+            sv_launcher_free ( &empty_li );
+        return;
+    }
+
+    SvBackupGameGroup* post_groups = nullptr;
+    size_t             post_gcount = 0;
+    sv_list_backups ( cfg, &post_groups, &post_gcount );
+
+    bool any_new_local_backup = false;
+    for ( size_t i = 0; i < det_cnt; ++i )
+    {
+        const SvDetectedGame* dg = &det[ i ];
+        char                  dg_clean_id[ SV_MAX_ID ];
+        sanitize_sync_game_id ( dg->entry.id, dg_clean_id, sizeof ( dg_clean_id ) );
+        if ( single_clean_gid && single_clean_gid[ 0 ] && sv_strcasecmp ( dg_clean_id, single_clean_gid ) != 0 )
+            continue;
+
+        const SvBackupGameGroup* post_grp        = find_backup_group_ci ( post_groups, post_gcount, dg_clean_id );
+        const SvBackupGameGroup* pre_grp         = find_backup_group_ci ( pre_groups, pre_gcount, dg_clean_id );
+        const SvBackupVersion*   newest_ver      = nullptr;
+        uint64_t                 newest_ver_ms   = 0;
+        bool                     newest_from_cld = false;
+        if ( post_grp )
+        {
+            for ( size_t v = 0; v < post_grp->version_count; ++v )
+            {
+                const SvBackupVersion* cand = &post_grp->versions[ v ];
+                // Older archives used the packaging date for ZIP entries. They remain manually restorable.
+                uint64_t cms = cand->latest_save_mtime_ms;
+                if ( !cms || !cand->path_count )
+                    continue;
+                if ( !newest_ver || cms > newest_ver_ms
+                     || ( cms == newest_ver_ms
+                          && sv_compare_version_ids_asc ( cand->version_id, newest_ver->version_id ) > 0 ) )
+                {
+                    newest_ver    = cand;
+                    newest_ver_ms = cms;
+                }
+            }
+            if ( !newest_ver )
+                continue;
+            newest_from_cld = true;
+            if ( pre_grp )
+            {
+                for ( size_t pv = 0; pv < pre_grp->version_count; ++pv )
+                {
+                    if ( sv_strcasecmp ( pre_grp->versions[ pv ].version_id, newest_ver->version_id ) == 0 )
+                    {
+                        newest_from_cld = pre_grp->versions[ pv ].present_on_cloud;
+                        break;
+                    }
+                }
+            }
+        }
+
+        uint64_t live_ms = dg->latest_mtime_ms;
+        if ( newest_ver
+             && ( ( newest_ver_ms > live_ms ? newest_ver_ms - live_ms : live_ms - newest_ver_ms ) <= 2000ULL
+                  || ( newest_ver_ms > live_ms && !newest_from_cld ) ) )
+            continue;
+        if ( sv_detected_game_running ( dg ) )
+            continue;
+        char live_fp[ 65 ] = "";
+        char ver_fp[ 65 ]  = "";
+        bool dg_has_saves  = ( dg->save_size > 0 && dg->path_count > 0 );
+        bool has_live_fp   = dg_has_saves ? sv_compute_live_fingerprint ( dg, live_fp, sizeof ( live_fp ) ) : false;
+        bool has_ver_fp =
+            newest_ver ? sv_compute_backup_version_fingerprint ( newest_ver, ver_fp, sizeof ( ver_fp ) ) : false;
+        bool fp_differs = !has_live_fp || !has_ver_fp || sv_strcasecmp ( live_fp, ver_fp ) != 0;
+
+        SvStatus live_st         = SV_OK;
+        char     live_err[ 256 ] = "";
+        if ( newest_ver && newest_from_cld && ( dg->entry.is_installed || dg_has_saves ) && newest_ver_ms > live_ms
+             && fp_differs )
+        {
+            live_st = sv_restore_synced_game ( cfg, use_li, newest_ver, dg, live_err, sizeof ( live_err ) );
+            if ( live_st == SV_OK )
+            {
+                SV_LOG_INFO (
+                    "云同步",
+                    "双向同步自动应用更新的云端存档 [%s] 版本=%s",
+                    dg_clean_id,
+                    newest_ver->version_id
+                );
+            }
+        }
+        else if ( dg_has_saves && ( !newest_ver || ( live_ms > newest_ver_ms && fp_differs ) ) )
+        {
+            char new_vid[ 48 ] = "";
+            bool created       = false;
+            live_st            = sv_backup_game_ex2 (
+                cfg,
+                dg,
+                new_vid,
+                sizeof ( new_vid ),
+                prog_fn,
+                prog_ctx,
+                0,
+                1,
+                &created,
+                true,
+                live_err,
+                sizeof ( live_err )
+            );
+            if ( live_st == SV_OK && created )
+                any_new_local_backup = true;
+        }
+        if ( live_st != SV_OK )
+        {
+            SV_LOG_ERR ( "云同步", "同步本机存档失败 [%s] %s", dg_clean_id, live_err );
+            if ( io_final_st && *io_final_st == SV_OK )
+            {
+                *io_final_st = live_st;
+                if ( err_buf && err_cap )
+                    snprintf ( err_buf, err_cap, "[%s] %s", dg_clean_id, live_err );
+            }
+        }
+    }
+
+    sv_backup_groups_free ( post_groups, post_gcount );
+    sv_detected_games_free ( det, det_cnt );
+    if ( !db )
+        sv_gamedb_free ( &empty_db );
+    if ( !launcher )
+        sv_launcher_free ( &empty_li );
+
+    if ( any_new_local_backup )
+    {
+        SvBackupGameGroup* push_groups = nullptr;
+        size_t             push_gcount = 0;
+        sv_list_backups ( cfg, &push_groups, &push_gcount );
+        const SvBackupGameGroup* push_target =
+            single_clean_gid ? find_backup_group_ci ( push_groups, push_gcount, single_clean_gid ) : nullptr;
+        int      up2 = 0, down2 = 0;
+        char     push_err[ 512 ] = "";
+        SvStatus push_st         = execute_cloud_sync_pool (
+            cfg,
+            provider_filter,
+            SV_SYNC_INCREMENTAL,
+            single_clean_gid,
+            push_groups,
+            push_gcount,
+            push_target,
+            scope_label,
+            prog_fn,
+            prog_ctx,
+            &up2,
+            &down2,
+            push_err,
+            sizeof ( push_err )
+        );
+        sv_backup_groups_free ( push_groups, push_gcount );
+        if ( io_uploaded )
+            *io_uploaded += up2;
+        if ( io_downloaded )
+            *io_downloaded += down2;
+        if ( io_final_st && *io_final_st == SV_OK && push_st != SV_OK )
+        {
+            *io_final_st = push_st;
+            if ( err_buf && err_cap )
+                sv_strlcpy ( err_buf, push_err, err_cap );
+        }
+    }
+}
+
+SvStatus sv_cloud_sync_game_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom_games,
+    size_t                 custom_count,
+    SvCloudProvider        provider_filter,
+    SvSyncMode             mode,
+    const char*            game_id,
+    SvProgressFn           prog_fn,
+    void*                  prog_ctx,
+    int*                   out_uploaded,
+    int*                   out_downloaded,
+    char*                  err_buf,
+    size_t                 err_cap
+)
+{
+    int up_acc = 0, down_acc = 0;
+    if ( err_buf && err_cap )
+        err_buf[ 0 ] = 0;
+    if ( out_uploaded )
+        *out_uploaded = 0;
+    if ( out_downloaded )
+        *out_downloaded = 0;
+    if ( !cfg || !game_id || !game_id[ 0 ] )
+        return SV_ERR_INVALID;
+    sv_cloud_auto_resolve_modes ( cfg );
+
+    char clean_gid[ SV_MAX_ID ];
+    sanitize_sync_game_id ( game_id, clean_gid, sizeof ( clean_gid ) );
+
+    SvBackupGameGroup* groups = nullptr;
+    size_t             gcount = 0;
+    sv_list_backups ( cfg, &groups, &gcount );
+
+    const SvBackupGameGroup* target = find_backup_group_ci ( groups, gcount, clean_gid );
+    char                     scope[ 96 ];
+    snprintf ( scope, sizeof ( scope ), "单游戏[%s]", clean_gid );
+    SvStatus final_st = execute_cloud_sync_pool (
+        cfg,
+        provider_filter,
+        mode,
+        clean_gid,
+        groups,
+        gcount,
+        target,
+        scope,
+        prog_fn,
+        prog_ctx,
+        &up_acc,
+        &down_acc,
+        err_buf,
+        err_cap
+    );
+    if ( mode == SV_SYNC_BIDIRECTIONAL && final_st == SV_OK )
+    {
+        reconcile_bidir_live_saves (
+            cfg,
+            db,
+            launcher,
+            custom_games,
+            custom_count,
+            provider_filter,
+            clean_gid,
+            groups,
+            gcount,
+            scope,
+            prog_fn,
+            prog_ctx,
+            &up_acc,
+            &down_acc,
+            &final_st,
+            err_buf,
+            err_cap
+        );
+    }
+    sv_backup_groups_free ( groups, gcount );
+    if ( out_uploaded )
+        *out_uploaded = up_acc;
+    if ( out_downloaded )
+        *out_downloaded = down_acc;
+    return final_st;
+}
+
 SvStatus sv_cloud_sync_game_ex (
     SvConfig*       cfg,
     SvCloudProvider provider_filter,
@@ -6643,49 +7242,15 @@ SvStatus sv_cloud_sync_game_ex (
     size_t          err_cap
 )
 {
-    if ( out_uploaded )
-        *out_uploaded = 0;
-    if ( out_downloaded )
-        *out_downloaded = 0;
-    if ( !cfg || !game_id || mode == SV_SYNC_DOWNLOAD_ONLY )
-        return SV_ERR_INVALID;
-    sv_cloud_auto_resolve_modes ( cfg );
-
-    char clean_gid[ SV_MAX_ID ];
-    sv_strlcpy ( clean_gid, game_id, sizeof ( clean_gid ) );
-    for ( char* p = clean_gid; *p; ++p )
-    {
-        if ( *p == ':' || *p == '/' || *p == '\\' || *p == '*' || *p == '?' || *p == '"' || *p == '<' || *p == '>'
-             || *p == '|' )
-        {
-            *p = '_';
-        }
-    }
-
-    SvBackupGameGroup* groups = nullptr;
-    size_t             gcount = 0;
-    sv_list_backups ( cfg, &groups, &gcount );
-
-    const SvBackupGameGroup* target = nullptr;
-    for ( size_t i = 0; i < gcount; ++i )
-    {
-        if ( sv_strcasecmp ( groups[ i ].game_id, clean_gid ) == 0 )
-        {
-            target = &groups[ i ];
-            break;
-        }
-    }
-    char scope[ 96 ];
-    snprintf ( scope, sizeof ( scope ), "单游戏[%s]", clean_gid );
-    SvStatus final_st = execute_cloud_sync_pool (
+    return sv_cloud_sync_game_with_db (
         cfg,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
         provider_filter,
         mode,
-        clean_gid,
-        groups,
-        gcount,
-        target,
-        scope,
+        game_id,
         prog_fn,
         prog_ctx,
         out_uploaded,
@@ -6693,8 +7258,6 @@ SvStatus sv_cloud_sync_game_ex (
         err_buf,
         err_cap
     );
-    sv_backup_groups_free ( groups, gcount );
-    return final_st;
 }
 
 SvStatus sv_cloud_sync_game (
@@ -6741,7 +7304,8 @@ static SvStatus download_cloud_all (
     SvConfig            temp  = *cfg;
     SvOAuthCloudConfig* cloud = provider == SV_CLOUD_GDRIVE ? &temp.gdrive : &temp.onedrive;
     cloud->enabled            = true;
-    if ( cloud->refresh_token[ 0 ] || cloud->access_token[ 0 ] )
+    if ( ( !cloud->use_local_sync || cloud->force_api_mode )
+         && ( cloud->refresh_token[ 0 ] || cloud->access_token[ 0 ] ) )
     {
         cloud->use_local_sync = false;
         cloud->force_api_mode = true;
@@ -6805,18 +7369,25 @@ SvStatus sv_gdrive_download_all (
     return download_cloud_all ( cfg, SV_CLOUD_GDRIVE, prog_fn, prog_ctx, out_downloaded, err_buf, err_cap );
 }
 
-SvStatus sv_cloud_sync_all_ex (
-    SvConfig*       cfg,
-    SvCloudProvider provider_filter,
-    SvSyncMode      mode,
-    SvProgressFn    prog_fn,
-    void*           prog_ctx,
-    int*            out_uploaded,
-    int*            out_downloaded,
-    char*           err_buf,
-    size_t          err_cap
+SvStatus sv_cloud_sync_all_with_db (
+    SvConfig*              cfg,
+    const struct SvGameDb* db,
+    const SvLauncherInfo*  launcher,
+    const SvGameEntry*     custom_games,
+    size_t                 custom_count,
+    SvCloudProvider        provider_filter,
+    SvSyncMode             mode,
+    SvProgressFn           prog_fn,
+    void*                  prog_ctx,
+    int*                   out_uploaded,
+    int*                   out_downloaded,
+    char*                  err_buf,
+    size_t                 err_cap
 )
 {
+    int up_acc = 0, down_acc = 0;
+    if ( err_buf && err_cap )
+        err_buf[ 0 ] = 0;
     if ( out_uploaded )
         *out_uploaded = 0;
     if ( out_downloaded )
@@ -6825,9 +7396,67 @@ SvStatus sv_cloud_sync_all_ex (
         return SV_ERR_INVALID;
     if ( mode == SV_SYNC_DOWNLOAD_ONLY )
     {
-        if ( provider_filter != SV_CLOUD_ONEDRIVE && provider_filter != SV_CLOUD_GDRIVE )
+        if ( provider_filter == SV_CLOUD_ONEDRIVE || provider_filter == SV_CLOUD_GDRIVE )
+        {
+            return download_cloud_all ( cfg, provider_filter, prog_fn, prog_ctx, out_downloaded, err_buf, err_cap );
+        }
+        if ( provider_filter == SV_CLOUD_WEBDAV )
+        {
+            if ( !cfg->backup_dir[ 0 ] || !cfg->webdav.url[ 0 ] )
+            {
+                if ( err_buf )
+                    sv_strlcpy ( err_buf, "请先配置 WebDAV 地址", err_cap );
+                return SV_ERR_INVALID;
+            }
+            SvConfig           temp   = *cfg;
+            SvBackupGameGroup* groups = nullptr;
+            size_t             gcount = 0;
+            temp.webdav.enabled       = true;
+            sv_list_backups ( &temp, &groups, &gcount );
+            SvStatus dst = execute_cloud_sync_pool (
+                &temp,
+                SV_CLOUD_WEBDAV,
+                SV_SYNC_DOWNLOAD_ONLY,
+                nullptr,
+                groups,
+                gcount,
+                nullptr,
+                "WebDAV 仅下载",
+                prog_fn,
+                prog_ctx,
+                nullptr,
+                out_downloaded,
+                err_buf,
+                err_cap
+            );
+            sv_backup_groups_free ( groups, gcount );
+            return dst;
+        }
+        if ( provider_filter != SV_CLOUD_NONE )
             return SV_ERR_INVALID;
-        return download_cloud_all ( cfg, provider_filter, prog_fn, prog_ctx, out_downloaded, err_buf, err_cap );
+
+        sv_cloud_auto_resolve_modes ( cfg );
+        SvBackupGameGroup* groups = nullptr;
+        size_t             gcount = 0;
+        sv_list_backups ( cfg, &groups, &gcount );
+        SvStatus dst = execute_cloud_sync_pool (
+            cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_DOWNLOAD_ONLY,
+            nullptr,
+            groups,
+            gcount,
+            nullptr,
+            "全量仅下载",
+            prog_fn,
+            prog_ctx,
+            out_uploaded,
+            out_downloaded,
+            err_buf,
+            err_cap
+        );
+        sv_backup_groups_free ( groups, gcount );
+        return dst;
     }
     sv_cloud_auto_resolve_modes ( cfg );
 
@@ -6851,13 +7480,68 @@ SvStatus sv_cloud_sync_all_ex (
         "全量云同步",
         prog_fn,
         prog_ctx,
+        &up_acc,
+        &down_acc,
+        err_buf,
+        err_cap
+    );
+    if ( mode == SV_SYNC_BIDIRECTIONAL && final_st == SV_OK )
+    {
+        reconcile_bidir_live_saves (
+            cfg,
+            db,
+            launcher,
+            custom_games,
+            custom_count,
+            provider_filter,
+            nullptr,
+            groups,
+            gcount,
+            "全量云同步",
+            prog_fn,
+            prog_ctx,
+            &up_acc,
+            &down_acc,
+            &final_st,
+            err_buf,
+            err_cap
+        );
+    }
+    sv_backup_groups_free ( groups, gcount );
+    if ( out_uploaded )
+        *out_uploaded = up_acc;
+    if ( out_downloaded )
+        *out_downloaded = down_acc;
+    return final_st;
+}
+
+SvStatus sv_cloud_sync_all_ex (
+    SvConfig*       cfg,
+    SvCloudProvider provider_filter,
+    SvSyncMode      mode,
+    SvProgressFn    prog_fn,
+    void*           prog_ctx,
+    int*            out_uploaded,
+    int*            out_downloaded,
+    char*           err_buf,
+    size_t          err_cap
+)
+{
+    return sv_cloud_sync_all_with_db (
+        cfg,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        provider_filter,
+        mode,
+        prog_fn,
+        prog_ctx,
         out_uploaded,
         out_downloaded,
         err_buf,
         err_cap
     );
-    sv_backup_groups_free ( groups, gcount );
-    return final_st;
 }
 
 SvStatus sv_cloud_sync_all (
@@ -7262,10 +7946,58 @@ SvStatus sv_run_scheduled_task (
             SV_LOG_INFO ( "定时任务", "定时仅上传备份完成: 上传 %d 个", res.uploaded );
         }
     }
-    else
+    else if ( cfg->scheduled_action == SV_SCHED_CLOUD_DOWNLOAD_ONLY )
     {
         final_st = sv_cloud_sync_all_ex (
             cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_DOWNLOAD_ONLY,
+            prog_fn,
+            prog_ctx,
+            &res.uploaded,
+            &res.downloaded,
+            err_buf,
+            err_cap
+        );
+        if ( final_st == SV_OK )
+        {
+            SV_LOG_INFO ( "定时任务", "定时仅下载云端完成: 下载 %d 个", res.downloaded );
+        }
+    }
+    else
+    {
+        SvGameDb        local_db;
+        const SvGameDb* use_db = db;
+        if ( !use_db )
+        {
+            sv_gamedb_init ( &local_db );
+            sv_gamedb_load ( &local_db, cfg->db_path );
+            use_db = &local_db;
+        }
+        SvLauncherInfo        local_li;
+        const SvLauncherInfo* use_li = launcher;
+        if ( !use_li )
+        {
+            sv_launcher_init ( &local_li );
+            sv_launcher_detect ( &local_li );
+            use_li = &local_li;
+        }
+        SvGameEntry*       local_custom     = nullptr;
+        size_t             local_custom_cnt = 0;
+        const SvGameEntry* use_custom       = custom_games;
+        size_t             use_custom_cnt   = custom_count;
+        if ( !use_custom && custom_count == 0 )
+        {
+            sv_custom_games_load ( nullptr, &local_custom, &local_custom_cnt );
+            use_custom     = local_custom;
+            use_custom_cnt = local_custom_cnt;
+        }
+        final_st = sv_cloud_sync_all_with_db (
+            cfg,
+            use_db,
+            use_li,
+            use_custom,
+            use_custom_cnt,
             SV_CLOUD_NONE,
             SV_SYNC_BIDIRECTIONAL,
             prog_fn,
@@ -7275,6 +8007,12 @@ SvStatus sv_run_scheduled_task (
             err_buf,
             err_cap
         );
+        if ( local_custom )
+            sv_game_entries_free ( local_custom, local_custom_cnt );
+        if ( !launcher )
+            sv_launcher_free ( &local_li );
+        if ( !db )
+            sv_gamedb_free ( &local_db );
         if ( final_st == SV_OK )
         {
             SV_LOG_INFO ( "定时任务", "定时双向同步完成: 上传 %d 个, 下载 %d 个", res.uploaded, res.downloaded );

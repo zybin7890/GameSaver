@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -143,6 +144,8 @@ static void reload_watch_list ( bool force_rescan )
     if ( !need_scan )
     {
         pthread_mutex_lock ( &g_agent.lock );
+        sv_strlist_free ( &g_agent.cfg.install_override_ids );
+        sv_strlist_free ( &g_agent.cfg.install_override_paths );
         g_agent.cfg = new_cfg;
         pthread_mutex_unlock ( &g_agent.lock );
         return;
@@ -178,10 +181,12 @@ static void reload_watch_list ( bool force_rescan )
     bool            first_load      = !g_agent.has_loaded_once;
     SvDetectedGame* old_watched     = g_agent.watched;
     size_t          old_watched_cnt = g_agent.watched_count;
-    g_agent.cfg                     = new_cfg;
-    g_agent.watched                 = new_watched;
-    g_agent.watched_count           = new_watched_cnt;
-    g_agent.has_loaded_once         = true;
+    sv_strlist_free ( &g_agent.cfg.install_override_ids );
+    sv_strlist_free ( &g_agent.cfg.install_override_paths );
+    g_agent.cfg             = new_cfg;
+    g_agent.watched         = new_watched;
+    g_agent.watched_count   = new_watched_cnt;
+    g_agent.has_loaded_once = true;
     sv_strlcpy ( g_agent.last_db_path, new_cfg.db_path, sizeof ( g_agent.last_db_path ) );
     g_agent.last_custom_mtime    = cust_mt;
     g_agent.last_mon_prefs_mtime = mon_mt;
@@ -366,23 +371,29 @@ static void perform_post_exit_backup ( const char* game_id, const char* game_tit
                 {
                     int      up = 0, dn = 0;
                     char     cerr[ 256 ] = "";
-                    SvStatus cst         = sv_cloud_sync_game (
+                    SvStatus cst         = sv_cloud_sync_game_with_db (
                         &cfg_copy,
+                        &db_copy,
+                        &l_copy,
+                        custom,
+                        custom_cnt,
                         SV_CLOUD_NONE,
                         cfg_copy.sync_mode,
                         game_id,
+                        nullptr,
+                        nullptr,
                         &up,
                         &dn,
                         cerr,
                         sizeof ( cerr )
                     );
-                    if ( cst == SV_OK && up > 0 )
+                    if ( cst == SV_OK && ( up > 0 || dn > 0 ) )
                     {
-                        agent_log ( "Cloud auto-uploaded %s (%d files)", game_title, up );
+                        agent_log ( "Cloud synced %s (%d up, %d down)", game_title, up, dn );
                     }
                     else if ( cst != SV_OK )
                     {
-                        agent_log ( "Cloud upload error for %s: %s", game_title, cerr );
+                        agent_log ( "Cloud sync error for %s: %s", game_title, cerr );
                     }
                 }
             }
@@ -400,6 +411,8 @@ static void perform_post_exit_backup ( const char* game_id, const char* game_tit
     sv_detected_games_free ( games, gcnt );
     sv_game_entries_free ( custom, custom_cnt );
     sv_gamedb_free ( &db_copy );
+    sv_strlist_free ( &cfg_copy.install_override_ids );
+    sv_strlist_free ( &cfg_copy.install_override_paths );
     sv_launcher_free ( &l_copy );
 }
 
@@ -648,13 +661,15 @@ static void* ipc_thread_fn ( void* arg )
 
 int main ( int argc, char** argv )
 {
+    // The compatibility symlink would otherwise leave the old process name in /proc.
+    prctl ( PR_SET_NAME, "gs", 0, 0, 0 );
     bool once      = false;
     bool self_test = false;
     for ( int i = 1; i < argc; ++i )
     {
         if ( strcmp ( argv[ i ], "--version" ) == 0 )
         {
-            printf ( "gamesaver-agent %s (Linux x86_64 C23)\n", SV_APP_VERSION );
+            printf ( "gs (GameSaver) %s (Linux x86_64 C23)\n", SV_APP_VERSION );
             return 0;
         }
         else if ( strcmp ( argv[ i ], "--once" ) == 0 )
@@ -677,7 +692,7 @@ int main ( int argc, char** argv )
         SvGameDb db;
         sv_gamedb_init ( &db );
         sv_gamedb_load ( &db, cfg.db_path );
-        printf ( "gamesaver-agent self-test: ok (db_entries=%zu, steam_apps=%zu)\n", db.count, li.steam_app_ids.count );
+        printf ( "gs self-test: ok (db_entries=%zu, steam_apps=%zu)\n", db.count, li.steam_app_ids.count );
         sv_gamedb_free ( &db );
         sv_launcher_free ( &li );
         return 0;
@@ -694,7 +709,7 @@ int main ( int argc, char** argv )
     int lock_fd = sv_acquire_flock ( lock_path );
     if ( lock_fd < 0 )
     {
-        fprintf ( stderr, "gamesaver-agent is already running.\n" );
+        fprintf ( stderr, "gs is already running.\n" );
         return 0;
     }
 
@@ -708,7 +723,7 @@ int main ( int argc, char** argv )
 
     reload_watch_list ( true );
     atomic_store ( &g_agent.ready, true );
-    agent_log ( "gamesaver-agent v%s started (pid=%d)", SV_APP_VERSION, (int) getpid () );
+    agent_log ( "gs v%s started (pid=%d)", SV_APP_VERSION, (int) getpid () );
 
     if ( once )
     {
@@ -717,6 +732,8 @@ int main ( int argc, char** argv )
         unlink ( sock_path );
         sv_release_flock ( lock_fd );
         sv_detected_games_free ( g_agent.watched, g_agent.watched_count );
+        sv_strlist_free ( &g_agent.cfg.install_override_ids );
+        sv_strlist_free ( &g_agent.cfg.install_override_paths );
         return 0;
     }
 
@@ -761,8 +778,27 @@ int main ( int argc, char** argv )
             SvGameEntry* scust     = nullptr;
             size_t       scust_cnt = 0;
             sv_custom_games_load ( nullptr, &scust, &scust_cnt );
-            SvScheduleResult sres = { 0 };
-            sv_run_scheduled_task ( &scfg, &sdb, &sl, scust, scust_cnt, nullptr, nullptr, &sres, nullptr, 0 );
+            SvScheduleResult sres            = { 0 };
+            char             err[ 256 ]      = "";
+            SvStatus         schedule_status = sv_run_scheduled_task (
+                &scfg,
+                &sdb,
+                &sl,
+                scust,
+                scust_cnt,
+                nullptr,
+                nullptr,
+                &sres,
+                err,
+                sizeof ( err )
+            );
+            if ( schedule_status != SV_OK )
+                agent_log ( "Scheduled task failed: %s", err );
+            pthread_mutex_lock ( &g_agent.lock );
+            g_agent.cfg.last_scheduled_run_unix = scfg.last_scheduled_run_unix;
+            pthread_mutex_unlock ( &g_agent.lock );
+            sv_strlist_free ( &scfg.install_override_ids );
+            sv_strlist_free ( &scfg.install_override_paths );
             sv_game_entries_free ( scust, scust_cnt );
             sv_gamedb_free ( &sdb );
             sv_launcher_free ( &sl );
@@ -782,5 +818,7 @@ int main ( int argc, char** argv )
     unlink ( sock_path );
     sv_release_flock ( lock_fd );
     sv_detected_games_free ( g_agent.watched, g_agent.watched_count );
+    sv_strlist_free ( &g_agent.cfg.install_override_ids );
+    sv_strlist_free ( &g_agent.cfg.install_override_paths );
     return 0;
 }

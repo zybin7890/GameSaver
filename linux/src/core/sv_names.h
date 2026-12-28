@@ -18,6 +18,7 @@ bool sv_names_classify_steam_excluded (
 );
 
 bool   sv_names_is_excluded ( const char* steam_id );
+bool   sv_names_is_excluded_game_id ( const char* game_id );
 size_t sv_names_prune_excluded ( SvDetectedGame* games, size_t count );
 void   sv_names_apply ( SvDetectedGame* games, size_t count );
 
