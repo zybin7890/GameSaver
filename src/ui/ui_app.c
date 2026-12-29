@@ -18,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 
+extern bool ui_reveal_file ( const wchar_t* file );
 extern bool ui_pick_folder_dialog ( HWND owner, const wchar_t* title, char* out_path, size_t cap );
 extern bool ui_pick_file_dialog (
     HWND           owner,
@@ -36,6 +37,7 @@ extern int sv_compare_version_ids_asc ( const char* a, const char* b );
 #define TIMER_PROG_HIDE   4
 #define TIMER_SCHED_POLL  5
 #define TIMER_ANIM        6
+#define SERVER_SETUP_CMD  "sudo bash GameSaver-Server.run"
 
 typedef enum EditId
 {
@@ -149,6 +151,7 @@ typedef enum HitAction
     ACT_TOGGLE_WD,
     ACT_PAIR_WD,
     ACT_WD_SERVER_PACKAGE,
+    ACT_COPY_SERVER_COMMAND,
     ACT_TEST_WD,
     ACT_SYNC_WD,
     ACT_TOGGLE_RC,
@@ -227,6 +230,7 @@ typedef enum ModalKind
     MODAL_CONFIRM_DELETE_VER,
     MODAL_CONFIRM_DISCONNECT,
     MODAL_CONFIRM_WD_PAIR,
+    MODAL_WD_SERVER_GUIDE,
     MODAL_CONFIRM_CLEAR_LOGS,
     MODAL_GAME_DETAILS,
 } ModalKind;
@@ -245,6 +249,8 @@ typedef struct ModalState
     int             group_idx;
     int             ver_idx;
     SvCloudProvider provider;
+    wchar_t         server_package[ SV_MAX_PATH ];
+    bool            copied_command;
     char            pair_link[ 600 ];
     char            pair_address[ 512 ];
     char            provider_name[ 64 ];
@@ -9402,7 +9408,7 @@ static void draw_tab_cloud (
             en_t = 1.0f;
 
         bool        wd_en      = sv_i18n_get_lang () == SV_LANG_EN;
-        const char* get_server = wd_en ? "Server package" : "服务端安装包";
+        const char* get_server = wd_en ? "Self-host" : "自行部署";
         const char* paste_link = g_app.pairing_webdav ? ( wd_en ? "Pairing…" : "正在配对…" )
                                                       : ( wd_en ? "Paste pairing link" : "粘贴配对链接" );
         float       pair_w     = ui_btn_w ( g_app.ren.tf_body_bold, paste_link, 44.0f, 124.0f );
@@ -11604,6 +11610,78 @@ static void open_modal_dialog ( ModalKind kind )
     }
 }
 
+// The Linux package is optional. Locate it only when the user opens the guide.
+// Never execute it, download it in the background, or require it for pairing.
+static bool server_package_at ( wchar_t out[ SV_MAX_PATH ], const wchar_t* dir, const wchar_t* subdir )
+{
+    int n = swprintf ( out, SV_MAX_PATH, L"%ls\\%lsGameSaver-Server.run", dir, subdir );
+    if ( n <= 0 || n >= SV_MAX_PATH )
+        return false;
+    DWORD attr = GetFileAttributesW ( out );
+    return attr != INVALID_FILE_ATTRIBUTES && !( attr & FILE_ATTRIBUTE_DIRECTORY );
+}
+
+static void find_server_package ( wchar_t out[ SV_MAX_PATH ] )
+{
+    wchar_t dir[ SV_MAX_PATH ];
+    DWORD   n = GetModuleFileNameW ( nullptr, dir, SV_MAX_PATH );
+    if ( n && n < SV_MAX_PATH )
+    {
+        wchar_t* slash = wcsrchr ( dir, L'\\' );
+        if ( slash )
+        {
+            *slash = L'\0';
+            if ( server_package_at ( out, dir, L"" ) || server_package_at ( out, dir, L"server\\" ) )
+                return;
+        }
+    }
+
+    // Installed copies can also find a separate .run beside the original setup.
+    const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{1A20E39B-B73C-45C1-800C-58B1D9B49151}_is1";
+    DWORD bytes = sizeof ( dir );
+    if ( RegGetValueW ( HKEY_CURRENT_USER, key, L"Inno Setup CodeFile: ServerSource", RRF_RT_REG_SZ, nullptr, dir, &bytes )
+             == ERROR_SUCCESS
+         && wcslen ( dir ) >= 3 && dir[ 1 ] == L':' && dir[ 2 ] == L'\\' )
+    {
+        const wchar_t drive[] = { dir[ 0 ], L':', L'\\', L'\0' };
+        if ( GetDriveTypeW ( drive ) == DRIVE_FIXED && server_package_at ( out, dir, L"" ) )
+            return;
+    }
+    out[ 0 ] = L'\0';
+}
+
+static bool copy_server_command ( void )
+{
+    static const wchar_t command[] = L"" SERVER_SETUP_CMD;
+    HGLOBAL text = GlobalAlloc ( GMEM_MOVEABLE, sizeof ( command ) );
+    if ( !text )
+        return false;
+    void* dst = GlobalLock ( text );
+    if ( dst )
+    {
+        memcpy ( dst, command, sizeof ( command ) );
+        GlobalUnlock ( text );
+        if ( OpenClipboard ( g_app.hwnd ) )
+        {
+            bool ok = EmptyClipboard () && SetClipboardData ( CF_UNICODETEXT, text );
+            CloseClipboard ();
+            if ( ok )
+                return true;
+        }
+    }
+    GlobalFree ( text );
+    return false;
+}
+
+static bool show_server_package ( const wchar_t* file )
+{
+    if ( !file[ 0 ] )
+        return (INT_PTR) ShellExecuteW (
+                   g_app.hwnd, L"open", L"https://github.com/zybin7890/GameSaver/releases", nullptr, nullptr, SW_SHOWNORMAL
+               ) > 32;
+    return GetFileAttributesW ( file ) != INVALID_FILE_ATTRIBUTES && ui_reveal_file ( file );
+}
+
 static void offer_webdav_pair ( const char* text )
 {
     bool en = sv_i18n_get_lang () == SV_LANG_EN;
@@ -11711,6 +11789,11 @@ static void draw_modal_overlay ( const UiPalette* pal )
     {
         mw = fminf ( 560.0f, w - 40.0f );
         mh = 414.0f;
+    }
+    else if ( g_app.modal.kind == MODAL_WD_SERVER_GUIDE )
+    {
+        mw = fminf ( 550.0f, w - 40.0f );
+        mh = 286.0f;
     }
     else if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
     {
@@ -12265,6 +12348,50 @@ static void draw_modal_overlay ( const UiPalette* pal )
         );
         draw_button ( pal, mx + mw - 22.0f - w_ok, by, w_ok, 30.0f, b_ok, true, false, ACT_MODAL_CONFIRM, 0, nullptr );
     }
+    else if ( g_app.modal.kind == MODAL_WD_SERVER_GUIDE )
+    {
+        bool        en    = sv_i18n_get_lang () == SV_LANG_EN;
+        bool        local = g_app.modal.server_package[ 0 ] != 0;
+        const char* get   = local ? ( en ? "Show in folder" : "定位安装包" ) : ( en ? "View releases" : "查看发布页" );
+        const char* copy  = g_app.modal.copied_command ? ( en ? "Copied" : "已复制" ) : ( en ? "Copy command" : "复制命令" );
+        draw_provider_icon_box ( mx + 22.0f, my + 18.0f, true, PROV_ICON_WEBDAV );
+        ui_draw_text (
+            &g_app.ren, g_app.ren.tf_hero_title, en ? "Self-host WebDAV" : "自行部署 WebDAV",
+            mx + 74.0f, my + 21.0f, mw - 120.0f, 31.0f, pal->text_primary,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_draw_text (
+            &g_app.ren, g_app.ren.tf_body,
+            en ? "Upload GameSaver-Server.run to your Linux server." : "把 GameSaver-Server.run 上传到 Linux 服务器。",
+            mx + 24.0f, my + 68.0f, mw - 48.0f, 25.0f, pal->text_primary,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_draw_text (
+            &g_app.ren, g_app.ren.tf_body,
+            en ? "Run this in the same folder and follow the prompts."
+               : "在安装包目录运行命令，按提示填写域名。",
+            mx + 24.0f, my + 93.0f, mw - 48.0f, 25.0f, pal->text_primary,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_fill_round_rect ( &g_app.ren, mx + 22.0f, my + 127.0f, mw - 44.0f, 38.0f, 6.0f, pal->badge_bg );
+        ui_draw_text (
+            &g_app.ren, g_app.ren.tf_body_bold, SERVER_SETUP_CMD,
+            mx + 34.0f, my + 127.0f, mw - 68.0f, 38.0f, pal->accent,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_draw_text (
+            &g_app.ren, g_app.ren.tf_body,
+            en ? "Copy the link from the terminal, then choose Paste pairing link."
+               : "复制终端里的链接，回到 WebDAV 点「粘贴配对链接」。",
+            mx + 24.0f, my + 176.0f, mw - 48.0f, 27.0f, pal->text_secondary,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        draw_button (
+            pal, mx + mw - 312.0f, my + mh - 47.0f, 140.0f, 32.0f, copy,
+            false, false, ACT_COPY_SERVER_COMMAND, 0, nullptr
+        );
+        draw_button ( pal, mx + mw - 162.0f, my + mh - 47.0f, 140.0f, 32.0f, get, true, false, ACT_MODAL_CONFIRM, 0, nullptr );
+    }
     else if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
     {
         bool en         = sv_i18n_get_lang () == SV_LANG_EN;
@@ -12788,6 +12915,19 @@ static void execute_modal_confirm ( void )
             show_toast ( 0, "已解绑 OneDrive" );
         }
         close_modal_dialog ();
+    }
+    else if ( kind == MODAL_WD_SERVER_GUIDE )
+    {
+        if ( show_server_package ( g_app.modal.server_package ) )
+            close_modal_dialog ();
+        else
+        {
+            bool local = g_app.modal.server_package[ 0 ] != 0;
+            bool en = sv_i18n_get_lang () == SV_LANG_EN;
+            show_toast ( 2, local ? ( en ? "Cannot locate the package. See releases." : "找不到安装包，请查看发布页。" )
+                                  : ( en ? "Could not open the releases page." : "无法打开发布页。" ) );
+            g_app.modal.server_package[ 0 ] = L'\0';
+        }
     }
     else if ( kind == MODAL_CONFIRM_WD_PAIR && g_app.modal.pair_link[ 0 ] && !g_app.pairing_webdav )
     {
@@ -14001,21 +14141,18 @@ static void execute_hit ( const HitBox* hb )
         paste_webdav_pair ();
         break;
     case ACT_WD_SERVER_PACKAGE:
-    {
-        char exe[ SV_MAX_PATH ], folder[ SV_MAX_PATH ];
-        sv_get_exe_dir ( exe, sizeof ( exe ) );
-        sv_path_join ( folder, sizeof ( folder ), exe, "server" );
-        wchar_t* path = sv_utf8_to_wide ( folder );
-        if ( !path || !sv_dir_exists ( folder )
-             || (INT_PTR) ShellExecuteW ( g_app.hwnd, L"open", path, nullptr, nullptr, SW_SHOWNORMAL ) <= 32 )
-            show_toast (
-                2,
-                sv_i18n_get_lang () == SV_LANG_EN ? "Server package missing. Extract all files or reinstall."
-                                                  : "未找到服务端安装包，请完整解压或重新安装。"
-            );
-        free ( path );
+        g_app.modal.copied_command = false;
+        find_server_package ( g_app.modal.server_package );
+        open_modal_dialog ( MODAL_WD_SERVER_GUIDE );
         break;
-    }
+    case ACT_COPY_SERVER_COMMAND:
+        if ( g_app.modal.kind == MODAL_WD_SERVER_GUIDE )
+        {
+            g_app.modal.copied_command = copy_server_command ();
+            if ( !g_app.modal.copied_command )
+                show_toast ( 2, sv_i18n_get_lang () == SV_LANG_EN ? "Clipboard unavailable." : "无法复制命令。" );
+        }
+        break;
     case ACT_TOGGLE_WD:
         set_cloud_provider_enabled ( SV_CLOUD_WEBDAV, !g_app.cfg.webdav.enabled );
         sv_config_save ( &g_app.cfg, nullptr );
@@ -14731,7 +14868,7 @@ void ui_app_on_key_down ( WPARAM vk )
             vk == VK_RETURN
             && ( g_app.modal.kind == MODAL_CONFIRM_RESTORE || g_app.modal.kind == MODAL_CONFIRM_DELETE_VER
                  || g_app.modal.kind == MODAL_CONFIRM_WD_PAIR || g_app.modal.kind == MODAL_CONFIRM_DISCONNECT
-                 || g_app.modal.kind == MODAL_CONFIRM_CLEAR_LOGS )
+                 || g_app.modal.kind == MODAL_WD_SERVER_GUIDE || g_app.modal.kind == MODAL_CONFIRM_CLEAR_LOGS )
         )
         {
             execute_modal_confirm ();

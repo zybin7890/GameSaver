@@ -145,10 +145,15 @@ func (a *app) pair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := filepath.Join(a.data, "invitations", digest(request.Code)+".json")
+	// Serialize just the claim. Windows can report success to multiple callers
+	// deleting a file while other readers still hold it open.
+	a.pairMu.Lock()
 	var ticket invitation
 	now := time.Now().Unix()
-	// Only the request which removes the file may mint a device credential.
-	if loadJSON(path, &ticket) != nil || ticket.Expires <= now || !validVault.MatchString(ticket.Vault) || os.Remove(path) != nil {
+	claimed := loadJSON(path, &ticket) == nil && ticket.Expires > now &&
+		validVault.MatchString(ticket.Vault) && os.Remove(path) == nil
+	a.pairMu.Unlock()
+	if !claimed {
 		w.WriteHeader(403)
 		return
 	}

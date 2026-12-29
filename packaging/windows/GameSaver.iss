@@ -35,6 +35,8 @@ SolidCompression=yes
 VersionInfoVersion={#AppVersion}.0
 AllowNoIcons=yes
 DisableProgramGroupPage=yes
+CloseApplications=force
+CloseApplicationsFilter=GameSaver.exe,gs.exe,rclone.exe
 RestartApplications=no
 [Languages]
 Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
@@ -54,7 +56,7 @@ chinesesimp.DiskSpaceGBLabel=需要 [gb] GB 可用空间
 chinesesimp.WizardInstalling=正在安装 Game Saver
 chinesesimp.InstallingLabel=Windows 64 位  ·  v{#AppVersion}
 chinesesimp.FinishedHeadingLabel=Game Saver 已安装
-chinesesimp.FinishedLabel=自建服务器可在「云同步」中配对。
+chinesesimp.FinishedLabel=在游戏库中选择游戏，即可备份存档。
 chinesesimp.FinishedLabelNoIcons=打开 GameSaver.exe 即可备份存档。
 english.SetupWindowTitle=Install Game Saver
 english.ButtonBack=Back
@@ -70,11 +72,16 @@ english.DiskSpaceGBLabel=[gb] GB required
 english.WizardInstalling=Installing Game Saver
 english.InstallingLabel=Windows 64-bit  ·  v{#AppVersion}
 english.FinishedHeadingLabel=Game Saver is ready
-english.FinishedLabel=Pair your server in Cloud Sync.
+english.FinishedLabel=Choose a game in your library to back up its saves.
 [CustomMessages]
 chinesesimp.Shortcut=创建桌面快捷方式
 chinesesimp.StartApp=打开 Game Saver
-chinesesimp.ServerFiles=查看 Linux 服务端安装包
+chinesesimp.InUse=程序仍在运行
+chinesesimp.InUseNote=请等备份和同步完成。
+chinesesimp.ClientName=桌面客户端
+chinesesimp.AgentName=后台服务
+chinesesimp.AutoClose=自动关闭，超时强制结束
+chinesesimp.ContinueInstall=继续安装
 chinesesimp.PathTitle=安装位置
 chinesesimp.PathNote=现有存档和备份会留在原处。
 chinesesimp.Accept=点击“安装”即同意
@@ -82,7 +89,12 @@ chinesesimp.Terms=许可协议
 chinesesimp.Close=关闭
 english.Shortcut=Create a desktop shortcut
 english.StartApp=Open Game Saver
-english.ServerFiles=Show the Linux server package
+english.InUse=Apps are running
+english.InUseNote=Let backups and sync finish before you continue.
+english.ClientName=Desktop app
+english.AgentName=Background service
+english.AutoClose=Close apps automatically and force quit if needed
+english.ContinueInstall=Continue
 english.PathTitle=Installation folder
 english.PathNote=Your saves and backups stay where they are.
 english.Accept=By installing, you accept the
@@ -91,13 +103,20 @@ english.Close=Close
 [Tasks]
 Name: "desktopicon"; Description: "{cm:Shortcut}"; Flags: checkedonce
 [Files]
-Source: "payload\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "payload\GameSaver.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\gs.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\rclone.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\data\games_db.svdb"; DestDir: "{app}\data"; Flags: ignoreversion
 [Icons]
 Name: "{userprograms}\GameSaver"; Filename: "{app}\GameSaver.exe"; WorkingDir: "{app}"; Check: not WizardNoIcons
 Name: "{userdesktop}\GameSaver"; Filename: "{app}\GameSaver.exe"; WorkingDir: "{app}"; Check: CreateDesktopShortcut
 [Run]
 Filename: "{app}\GameSaver.exe"; Description: "{cm:StartApp}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\server"; Description: "{cm:ServerFiles}"; Flags: shellexec postinstall skipifsilent unchecked
 [Code]
 #include "Buttons.iss"
 const
@@ -148,7 +167,10 @@ begin
 end;
 
 var
-  DesktopOption: TNewCheckBox;
+  DesktopOption, CloseOption: TNewCheckBox;
+  AppNames, AppFiles: array[0..1] of TNewStaticText;
+  AppHints: TArrayOfString;
+  AppListCallback: Integer;
   Agreement: TNewButton;
   AcceptNote: TNewStaticText;
   FolderFrame, Track: TBitmapImage;
@@ -394,8 +416,170 @@ begin
   StyleButton(WizardForm.DirBrowseButton, RoleBrowse);
 end;
 
+{ Keep Restart Manager's decision and file detection. Only replace its compact
+  conflict view, never the error or restart prompts that share this page. }
+procedure ChooseCloseMode(Sender: TObject);
+begin
+  if CloseOption.Checked then WizardForm.PreparingYesRadio.Checked := True
+  else WizardForm.PreparingNoRadio.Checked := True;
+end;
+
+procedure ClearRunningApps;
+var
+  I: Integer;
+begin
+  if CloseOption = nil then exit;
+  CloseOption.Visible := False;
+  for I := 0 to 1 do begin
+    AppNames[I].Visible := False;
+    AppFiles[I].Visible := False;
+  end;
+end;
+
+{ Keep one row per Restart Manager entry. Show the full name on hover. }
+function AppListProc(Window, Msg, W, L, ID, Data: Integer): Integer;
+var
+  Row: Integer;
+begin
+  if Msg = $0200 then begin
+    Row := (SendMessage(Window, $00D7, 0, L) shr 16) and $FFFF;
+    if Row < GetArrayLength(AppHints) then
+      WizardForm.PreparingMemo.Hint := AppHints[Row];
+  end else if Msg = $0082 then
+    DetachPaint(Window, AppListCallback, ID);
+  Result := NormalPaint(Window, Msg, W, L);
+end;
+
+procedure CompactProcessList(List: TNewMemo);
+var
+  I, Limit: Integer;
+  Name, Short: String;
+  Measure: TBitmap;
+begin
+  List.WordWrap := False;
+  List.ScrollBars := ssNone;
+  List.ShowHint := True;
+  List.Hint := '';
+  SetArrayLength(AppHints, List.Lines.Count);
+  Measure := TBitmap.Create;
+  try
+    Measure.Canvas.Font.Assign(List.Font);
+    Limit := List.Width - ScaleX(30);
+    for I := 0 to List.Lines.Count-1 do begin
+      Name := Trim(List.Lines[I]);
+      Short := Name;
+      if Name = 'Game Saver - 游戏存档云端管家' then Short := 'GameSaver.exe'
+      else if Name = 'GameSaver Background Service (gs)' then Short := 'gs.exe'
+      else if (Length(Name) > 40) or (Measure.Canvas.TextWidth(Name) > Limit) then begin
+        Short := Copy(Name, 1, 39);
+        while (Length(Short) > 1) and (Measure.Canvas.TextWidth(Short + '…') > Limit) do
+          Delete(Short, Length(Short), 1);
+        Short := Trim(Short) + '…';
+      end;
+      if Short <> Name then AppHints[I] := Name else AppHints[I] := '';
+      List.Lines[I] := Short;
+    end;
+  finally
+    Measure.Free;
+  end;
+end;
+
+procedure ShowRunningApps;
+var
+  I, W, Y, LineHeight, Rows: Integer;
+  Icon: TComponent;
+  List: TNewMemo;
+  Known: Boolean;
+  Name: String;
+begin
+  List := WizardForm.PreparingMemo;
+  if WizardSilent or not List.Visible or not WizardForm.PreparingYesRadio.Visible then exit;
+  W := WizardForm.InnerNotebook.Width;
+  WizardForm.PageNameLabel.Caption := CustomMessage('InUse');
+  WizardForm.PageDescriptionLabel.Caption := CustomMessage('InUseNote');
+  WizardForm.NextButton.Caption := CustomMessage('ContinueInstall');
+  Icon := WizardForm.FindComponent('FPreparingErrorBitmapImage');
+  if Icon <> nil then TBitmapImage(Icon).Visible := False;
+  WizardForm.PreparingLabel.Visible := False;
+
+  if CloseOption = nil then begin
+    for I := 0 to 1 do begin
+      AppNames[I] := TNewStaticText.Create(WizardForm);
+      AppNames[I].Parent := List.Parent;
+      AppNames[I].AutoSize := False;
+      AppNames[I].Font.Style := [fsBold];
+      AppFiles[I] := TNewStaticText.Create(WizardForm);
+      AppFiles[I].Parent := List.Parent;
+      AppFiles[I].AutoSize := False;
+      AppFiles[I].Alignment := taRightJustify;
+      QuietLabel(AppFiles[I]);
+    end;
+    CloseOption := TNewCheckBox.Create(WizardForm);
+    CloseOption.Parent := List.Parent;
+    CloseOption.Caption := CustomMessage('AutoClose');
+    CloseOption.OnClick := @ChooseCloseMode;
+    ClearRunningApps;
+  end;
+
+  Known := (List.Lines.Count >= 1) and (List.Lines.Count <= 2);
+  if Known then
+    for I := 0 to List.Lines.Count-1 do begin
+      Name := Trim(List.Lines[I]);
+      if Name = 'Game Saver - 游戏存档云端管家' then begin
+        AppNames[I].Caption := CustomMessage('ClientName');
+        AppFiles[I].Caption := 'GameSaver.exe';
+      end else if Name = 'GameSaver Background Service (gs)' then begin
+        AppNames[I].Caption := CustomMessage('AgentName');
+        AppFiles[I].Caption := 'gs.exe';
+      end else Known := False;
+    end;
+  if Known then begin
+    List.Visible := False;
+    for I := 0 to List.Lines.Count-1 do begin
+      Y := ScaleY(13 + I*38);
+      AppNames[I].SetBounds(0, Y, W - ScaleX(130), ScaleY(24));
+      AppFiles[I].SetBounds(W - ScaleX(126), Y, ScaleX(126), ScaleY(24));
+      AppNames[I].Visible := True;
+      AppFiles[I].Visible := True;
+    end;
+  end else begin
+    { Other applications can also hold files open. }
+    List.BorderStyle := bsNone;
+    if not HighContrastActive then begin
+      List.StyleElements := List.StyleElements - [seClient, seFont];
+      List.Color := Tone('#F7F8FA', '#202020');
+      List.Font.Color := Tone('#131C27', '#FFFFFF');
+    end;
+    List.SetBounds(0, ScaleY(10), W, ScaleY(94));
+    CompactProcessList(List);
+    { Measure a full row in the actual font
+      using EM_LINEINDEX and EM_POSFROMCHAR before deciding on a scrollbar. }
+    Rows := SendMessage(List.Handle, $00BA, 0, 0);
+    if Rows > 1 then begin
+      I := SendMessage(List.Handle, $00BB, 1, 0);
+      LineHeight := (SendMessage(List.Handle, $00D6, I, 0) shr 16) -
+                    (SendMessage(List.Handle, $00D6, 0, 0) shr 16);
+      if LineHeight <= 0 then LineHeight := ScaleY(19);
+      if Rows > (List.Height - 2) div LineHeight then begin
+        List.Height := ((List.Height - 2) div LineHeight) * LineHeight + 2;
+        List.ScrollBars := ssVertical;
+      end;
+    end;
+    if AppListCallback = 0 then AppListCallback := CreateCallback(@AppListProc);
+    AttachPaint(List.Handle, AppListCallback, PaintID, 0);
+  end;
+  CloseOption.SetBounds(0, ScaleY(116), W, ScaleY(24));
+  CloseOption.Checked := WizardForm.PreparingYesRadio.Checked;
+  CloseOption.Visible := True;
+  WizardForm.PreparingYesRadio.Visible := False;
+  WizardForm.PreparingNoRadio.Visible := False;
+  WizardForm.ActiveControl := WizardForm.NextButton;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  ClearRunningApps;
+  if CurPageID = wpPreparing then ShowRunningApps;
   Agreement.Visible := CurPageID = wpSelectDir;
   AcceptNote.Visible := Agreement.Visible;
   if CurPageID = wpSelectDir then begin
@@ -418,6 +602,9 @@ function CreateDesktopShortcut: Boolean; forward;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
+  { A companion Linux package can stay beside setup without being installed. }
+  if FileExists(ExpandConstant('{src}\GameSaver-Server.run')) then
+    SetPreviousData(PreviousDataKey, 'ServerSource', ExpandConstant('{src}'));
   if CreateDesktopShortcut then SetPreviousData(PreviousDataKey, 'Shortcut', '1')
   else SetPreviousData(PreviousDataKey, 'Shortcut', '0');
 end;
@@ -444,5 +631,7 @@ end;
 
 procedure DeinitializeSetup;
 begin
+  if AppListCallback <> 0 then
+    DetachPaint(WizardForm.PreparingMemo.Handle, AppListCallback, PaintID);
   UnstyleButtons;
 end;

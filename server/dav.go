@@ -21,6 +21,7 @@ type app struct {
 	data    string
 	public  *url.URL
 	reserve uint64
+	pairMu  sync.Mutex
 	mu      sync.Mutex
 	pending uint64
 }

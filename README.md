@@ -6,19 +6,19 @@ Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进�
 
 [项目主页](https://gamesaver.zybin.live/) · [隐私政策](https://gamesaver.zybin.live/privacy.html) · [更新日志](CHANGELOG.md)
 
-## v1.5.0 自建存档云
+## WebDAV 与自行部署
 
-Windows 版把安装位置和快捷方式放在同一页。现有存档与备份留在原处。使用便携版时请完整解压，保留程序旁边的 `server` 文件夹。
+Windows 安装版和便携版都只含客户端。已有 WebDAV 账号时，在「云同步」里填入地址和凭据即可。已有配对链接时，点「粘贴配对链接」。
 
-在「云同步」→「WebDAV」里点「服务端安装包」，将 `GameSaver-Server.run` 上传到 Linux 服务器。独立域名已指向服务器且 80、443 端口空闲时，把下面的域名换成自己的域名。
+想用自己的服务器，点「云同步 → WebDAV → 自行部署」。单独获取 `GameSaver-Server.run`，将它上传到自己的 Linux 服务器，在文件所在目录运行下面的命令。
 
 ```sh
-sudo bash GameSaver-Server.run saves.example.org
+sudo bash GameSaver-Server.run
 ```
 
-复制终端最后输出的链接，在同一张 WebDAV 卡片上点「粘贴配对链接」，核对地址后确认。每个链接限用一次，10 分钟后失效。想保留原来的主云盘，请先开启「多云备份」。普通 WebDAV 账号仍可手动填写。
+按提示选择独立域名或已有网站。复制终端生成的链接，在 WebDAV 卡片点「粘贴配对链接」，核对地址后确认。链接仅可用一次，10 分钟后失效。想保留原主云盘，请先开启「多云备份」。
 
-已有 HTTPS 网站、多设备配对、独立存档空间和撤销设备，见 [服务端说明](server/README.md)。Windows 安装包内的说明位于 `server\README.txt`。
+反向代理、多设备和权限管理见 [服务端说明](server/README.md)，也可查看独立包随附的《GameSaver服务端使用说明》。
 
 ## 已发布版本下载
 
@@ -30,7 +30,7 @@ sudo bash GameSaver-Server.run saves.example.org
 
 Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.4.0/SHA256SUMS.txt) 随版本发布。
 
-从旧版升级前，先等备份或同步完成，在「设置」里退出后台服务，再退出主程序。安装版沿用原目录。便携版请完整解压到原目录，运行一次新版，确认「设置」里的后台服务已启动后再移走旧的 `gamesaver_agent.exe`。新版后台程序叫 `gs.exe`，开机启动项叫 `GameSaver`。
+升级前先等备份和同步完成。安装版沿用原目录，选择自动关闭时会先请求相关程序退出，超时才强制结束。想手动退出，取消勾选后在「设置」里退出后台服务，再退出主程序。便携版请先退出程序，再把新版完整解压到原目录。
 
 ## 第一次用，先确认它找对了存档
 

@@ -103,9 +103,14 @@ func TestPairOnceEvenWhenSimultaneous(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if accepted.Load() != 1 {
-		t.Fatal("invitation must be consumed exactly once")
+	if count := accepted.Load(); count != 1 {
+		t.Fatalf("invitation accepted %d times, want exactly once", count)
 	}
+	devices, err := os.ReadDir(filepath.Join(a.data, "devices"))
+	if err != nil || len(devices) != 1 {
+		t.Fatalf("got %d device records, want one (read error %v)", len(devices), err)
+	}
+	check(t, a.request(login{}, "POST", "api/v1/pair", body), 403)
 }
 func TestSharedDeviceAndSeparateVault(t *testing.T) {
 	a := fixture(t)

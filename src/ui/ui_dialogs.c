@@ -11,6 +11,16 @@
 #include <string.h>
 #include <wchar.h>
 
+bool ui_reveal_file ( const wchar_t* file )
+{
+    PIDLIST_ABSOLUTE item = ILCreateFromPathW ( file );
+    if ( !item )
+        return false;
+    HRESULT hr = SHOpenFolderAndSelectItems ( item, 0, nullptr, 0 );
+    ILFree ( item );
+    return SUCCEEDED ( hr );
+}
+
 static size_t parse_win32_filter_specs ( const wchar_t* filter, COMDLG_FILTERSPEC* out_specs, size_t max_specs )
 {
     if ( !filter || !filter[ 0 ] || !out_specs || max_specs == 0 )

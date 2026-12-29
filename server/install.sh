@@ -7,15 +7,42 @@ cd -- "$(dirname -- "$0")"
 usage() {
   cat <<'HELP'
 Game Saver Server 1.5.0
+  sudo bash GameSaver-Server.run
   sudo bash GameSaver-Server.run saves.example.org
   sudo bash GameSaver-Server.run --proxy https://example.org/gamesaver/ [--no-pair]
-First mode uses Let's Encrypt and needs free public TCP ports 80 and 443.
+Run without arguments in a terminal for guided setup.
+Standalone HTTPS uses Let's Encrypt and needs free public TCP ports 80 and 443.
 Proxy mode only listens on 127.0.0.1:18985. Forward the original Host and path.
 Use "sudo gamesaver-server pair" for an additional device.
 HELP
 }
 fail() { printf 'Game Saver: %s\n' "$*" >&2; exit 1; }
-if [ "$#" -eq 0 ] || [ "$1" = --help ]; then usage; exit 0; fi
+guided=no
+if [ "$#" -eq 0 ]; then
+  if [ ! -t 0 ]; then usage; exit 0; fi
+  guided=yes
+  printf '%s\n' 'Game Saver Server 1.5.0' \
+    '  1  独立域名 / Automatic HTTPS (80, 443)' \
+    '  2  已有网站 / Existing HTTPS reverse proxy (127.0.0.1:18985)'
+  read -r -p '选择部署方式 / Choose 1 or 2 [Enter = cancel]  ' choice || exit 0
+  case "$choice" in
+    1)
+      read -r -p '指向本机的域名 / Domain (saves.example.org)  ' host || exit 0
+      [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z0-9-]+$ ]] || fail '请输入域名 / Enter a domain without https:// or a path.'
+      set -- "$host"
+      ;;
+    2)
+      read -r -p '公开地址 / Public URL (https://example.org/gamesaver/)  ' public || exit 0
+      [[ "$public" == https://?* ]] || fail '请输入 HTTPS 地址 / Enter a public HTTPS URL.'
+      set -- --proxy "$public" --no-pair
+      ;;
+    '') exit 0 ;;
+    *) fail '请选择 1 或 2 / Choose 1 or 2.' ;;
+  esac
+elif [ "$1" = --help ]; then
+  usage
+  exit 0
+fi
 [ "$(id -u)" = 0 ] || fail "Run with sudo or as root."
 [ -d /run/systemd/system ] || fail "This installer needs Linux with systemd."
 for tool in systemctl runuser useradd getent install sha256sum; do command -v "$tool" >/dev/null || fail "Missing $tool"; done
@@ -64,6 +91,11 @@ if [ "$first" = yes ] && command -v ss >/dev/null;then
  else
     [ -z "$(ss -Hlt 'sport = :18985')" ] || fail "Local port 18985 is in use."
  fi
+fi
+if [ "$guided" = yes ]; then
+  printf '\n%s\n%s\n' "$url" '将在本机安装或更新服务 / Install or update the service on this server.'
+  read -r -p '继续 / Continue? [y/N]  ' answer || exit 0
+  case "$answer" in y|Y|yes|YES) ;; *) exit 0 ;; esac
 fi
 if [ "$first" = yes ];then
  useradd --system --user-group --home-dir "$state" --no-create-home --shell /usr/sbin/nologin "$name"
@@ -133,6 +165,9 @@ done
 [ -s "$state/address.json" ] && grep -Fqx "\"$url\"" "$state/address.json" && systemctl is-active --quiet "$name.service" || fail "Startup failed. Inspect journalctl -u gamesaver-server."
 if [ "$mode" = proxy ]; then
  printf '%s\n' "Proxy $url to http://127.0.0.1:18985 with the same Host and path."
+ if [ "$guided" = yes ]; then
+   printf '%s\n' '反向代理配置完成后生成配对链接 / After configuring the proxy, run' 'sudo gamesaver-server pair'
+ fi
 else
  printf '%s\n' "HTTPS is configured for $url. First access requests the certificate."
 fi
