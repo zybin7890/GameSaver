@@ -1,4 +1,5 @@
 #include "cJSON.h"
+#include "miniz.h"
 #include "sv_agent_ipc.h"
 #include "sv_backup.h"
 #include "sv_cloud.h"
@@ -1791,7 +1792,9 @@ static void test_agent_e2e_game_exit_backup ( const char* root )
     sv_path_join ( save_dir, sizeof ( save_dir ), root, "E2EGameSaves" );
     sv_ensure_dir ( save_dir );
     sv_path_join ( save_file, sizeof ( save_file ), save_dir, "autosave.bin" );
-    sv_write_entire_file ( save_file, "E2E_BEFORE_EXIT", 15 );
+    char opt_file[ SV_MAX_PATH ];
+    sv_path_join ( opt_file, sizeof ( opt_file ), save_dir, "settings.json" );
+    sv_write_entire_file ( opt_file, "OPTIONS", 7 );
 
     char self_exe[ SV_MAX_PATH ] = "";
     GetModuleFileNameA ( nullptr, self_exe, sizeof ( self_exe ) );
@@ -1854,6 +1857,8 @@ static void test_agent_e2e_game_exit_backup ( const char* root )
         BOOL overlapping =
             CreateProcessW ( nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &second );
         CHECK ( overlapping, "Spawned overlapping process for the same game" );
+        // At monitor startup the directory contained only settings.
+        sv_write_entire_file ( save_file, "E2E_BEFORE_EXIT", 15 );
         WaitForSingleObject ( pi.hProcess, 8000 );
         CloseHandle ( pi.hThread );
         CloseHandle ( pi.hProcess );
@@ -1893,6 +1898,16 @@ static void test_agent_e2e_game_exit_backup ( const char* root )
         "Agent detected game exit and performed immediate auto-backup"
     );
 
+    if ( gcnt == 1 && groups[ 0 ].version_count == 1 )
+    {
+        char first[ SV_MAX_PATH ], skipped[ SV_MAX_PATH ];
+        sv_path_join ( first, sizeof ( first ), groups[ 0 ].versions[ 0 ].full_path, "path1\\autosave.bin" );
+        sv_path_join ( skipped, sizeof ( skipped ), groups[ 0 ].versions[ 0 ].full_path, "path1\\settings.json" );
+        CHECK (
+            sv_file_exists ( first ) && !sv_file_exists ( skipped ),
+            "Exit monitoring caught the first playable save without the startup options"
+        );
+    }
     // Wait briefly for post-backup WebDAV upload file to land
     char dav_game_dir[ SV_MAX_PATH ];
     sv_path_join ( dav_game_dir, sizeof ( dav_game_dir ), srv_sv, "custom_e2e_dummy" );
@@ -5121,6 +5136,182 @@ static bool progress_test_file_equals ( const char* file, const char* data )
     return ok;
 }
 
+static bool zip_is_progress_only ( const char* path )
+{
+    char*  raw = nullptr;
+    size_t len = 0;
+    if ( !sv_read_entire_file ( path, &raw, &len ) )
+        return false;
+    mz_zip_archive zip   = { 0 };
+    bool           ok    = mz_zip_reader_init_mem ( &zip, raw, len, 0 ) != MZ_FALSE;
+    int            slots = 0, metadata = 0;
+    if ( ok )
+    {
+        for ( mz_uint i = 0; ok && i < mz_zip_reader_get_num_files ( &zip ); ++i )
+        {
+            mz_zip_archive_file_stat st;
+            ok = mz_zip_reader_file_stat ( &zip, i, &st ) != MZ_FALSE;
+            if ( !ok )
+                break;
+            const char* name = sv_path_basename ( st.m_filename );
+            if ( !strcmp ( name, "continue_game.json" ) )
+            {
+                char data[ 5 ];
+                ok = st.m_uncomp_size == 5 && mz_zip_reader_extract_to_mem ( &zip, i, data, sizeof ( data ), 0 )
+                  && !memcmp ( data, "LEVEL", 5 );
+                ++slots;
+            }
+            else if ( !strcmp ( name, "savevault_meta.json" ) || !strcmp ( name, "backup_info.json" ) )
+            {
+                size_t size  = 0;
+                char*  text  = mz_zip_reader_extract_to_heap ( &zip, i, &size, 0 );
+                cJSON* obj   = text ? cJSON_ParseWithLength ( text, size ) : nullptr;
+                cJSON* bytes = cJSON_GetObjectItemCaseSensitive ( obj, "backup_size" );
+                ok           = bytes && bytes->valuedouble == 5
+                            && cJSON_GetArraySize ( cJSON_GetObjectItemCaseSensitive ( obj, "backup_paths" ) ) == 1;
+                cJSON_Delete ( obj );
+                mz_free ( text );
+                ++metadata;
+            }
+            else
+                ok = false;
+        }
+        mz_zip_reader_end ( &zip );
+    }
+    free ( raw );
+    return ok && slots == 1 && metadata == 2;
+}
+
+static void test_data_only_backup ( const char* root )
+{
+    printf ( "--- test_data_only_backup ---\n" );
+    SvConfig cfg;
+    sv_config_defaults ( &cfg );
+    sv_path_join ( cfg.backup_dir, sizeof ( cfg.backup_dir ), root, "DataOnlyHistory" );
+    SvResolvedPath rp = { .type = SV_PATH_DIR };
+    sv_path_join ( rp.resolved, sizeof ( rp.resolved ), root, "DataOnlyLive" );
+    sv_ensure_dir ( rp.resolved );
+    sv_strlcpy ( rp.template_str, rp.resolved, sizeof ( rp.template_str ) );
+    sv_strlcpy ( rp.final_template, rp.resolved, sizeof ( rp.final_template ) );
+    SvDetectedGame dg  = { .paths = &rp, .path_count = 1 };
+    dg.entry.is_custom = true;
+    sv_strlcpy ( dg.entry.id, "custom_data_only", sizeof ( dg.entry.id ) );
+    sv_strlcpy ( dg.entry.title, "Data-only fixture", sizeof ( dg.entry.title ) );
+    char slot[ SV_MAX_PATH ], opt[ SV_MAX_PATH ], dir[ SV_MAX_PATH ], sub[ SV_MAX_PATH ], zip[ SV_MAX_PATH ],
+        cache[ SV_MAX_PATH ], v1[ 64 ] = "", v2[ 64 ] = "", err[ 512 ] = "";
+    sv_path_join ( slot, sizeof ( slot ), rp.resolved, "continue_game.json" );
+    sv_path_join ( opt, sizeof ( opt ), rp.resolved, "sETTINGS.JSON" );
+    sv_path_join ( dir, sizeof ( dir ), rp.resolved, "Preferences" );
+    sv_ensure_dir ( dir );
+    sv_path_join ( sub, sizeof ( sub ), dir, "device.bin" );
+    sv_write_entire_file ( opt, "LOW", 3 );
+    sv_write_entire_file ( sub, "MOUSE", 5 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v1, sizeof ( v1 ), err, sizeof ( err ) ) == SV_ERR_NOT_FOUND,
+        "Custom settings without progress do not create an empty version"
+    );
+    sv_write_entire_file ( slot, "LEVEL", 5 );
+    set_test_file_unix_ms ( slot, 1700000000000ULL );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v1, sizeof ( v1 ), err, sizeof ( err ) ) == SV_OK,
+        "Custom progress in JSON survives the settings filter"
+    );
+    sv_write_entire_file ( opt, "ULTRA", 5 );
+    CHECK (
+        sv_backup_game ( &cfg, &dg, v2, sizeof ( v2 ), err, sizeof ( err ) ) == SV_OK && !strcmp ( v1, v2 ),
+        "Custom graphics settings alone do not change the fingerprint"
+    );
+    SvBackupGameGroup* groups = nullptr;
+    size_t             count  = 0;
+    bool found = sv_list_backups ( &cfg, &groups, &count ) && count == 1 && groups[ 0 ].version_count == 1;
+    CHECK ( found, "Only one custom backup exists after graphics changes" );
+    if ( found )
+    {
+        SvBackupVersion* v = &groups[ 0 ].versions[ 0 ];
+        char             saved[ SV_MAX_PATH ], legacy[ SV_MAX_PATH ], livezip[ SV_MAX_PATH ], history[ SV_MAX_PATH ],
+            temp[ SV_MAX_PATH ];
+        sv_path_join ( saved, sizeof ( saved ), v->full_path, "path1\\continue_game.json" );
+        sv_path_join ( legacy, sizeof ( legacy ), v->full_path, "path1\\settings.json" );
+        CHECK (
+            v->size_bytes == 5 && v->latest_save_mtime_ms == 1700000000000ULL
+                && progress_test_file_equals ( saved, "LEVEL" ) && !sv_file_exists ( legacy ),
+            "Custom size, clock and payload use only progress"
+        );
+        sv_path_join ( livezip, sizeof ( livezip ), root, "live-only.zip" );
+        CHECK (
+            sv_export_live_game_zip ( &cfg, &dg, livezip, err, sizeof ( err ) ) == SV_OK
+                && zip_is_progress_only ( livezip ),
+            "Live ZIP contains a playable file and its two matching manifests"
+        );
+        // A historical archive can contain settings even if the save is real.
+        sv_write_entire_file ( legacy, "LOW", 3 );
+        sv_path_join ( cache, sizeof ( cache ), root, "TransferCache" );
+        bool reused = true;
+        CHECK (
+            sv_pack_version_zip_cached ( v, cache, zip, sizeof ( zip ), nullptr, &reused ) && !reused
+                && zip_is_progress_only ( zip ),
+            "Cloud packing filters settings out of existing mixed directories"
+        );
+        CHECK (
+            sv_pack_version_zip_cached ( v, cache, zip, sizeof ( zip ), nullptr, &reused ) && reused
+                && zip_is_progress_only ( zip ),
+            "Cache reuse cannot reintroduce settings"
+        );
+        sv_path_join ( history, sizeof ( history ), root, "filtered-history.zip" );
+        CHECK (
+            sv_export_archive ( &cfg, nullptr, 0, 0, false, false, history, err, sizeof ( err ) ) == SV_OK
+                && zip_is_progress_only ( history ),
+            "Archive export omits both game options and app configuration"
+        );
+        sv_path_join ( temp, sizeof ( temp ), root, "data-unpack" );
+        CHECK (
+            sv_unpack_version_zip ( zip, temp, v->game_id, v->version_id ),
+            "Filtered cloud ZIP unpacks with its original version identity"
+        );
+        sv_write_entire_file ( slot, "LATER", 5 );
+        SvLauncherInfo launcher;
+        sv_launcher_init ( &launcher );
+        CHECK (
+            sv_restore_game ( &cfg, &launcher, v, true, nullptr, err, sizeof ( err ) ) == SV_OK
+                && progress_test_file_equals ( slot, "LEVEL" ) && progress_test_file_equals ( opt, "ULTRA" )
+                && progress_test_file_equals ( sub, "MOUSE" ) && progress_test_file_equals ( legacy, "LOW" ),
+            "Restoring old custom data preserves current options and the original history"
+        );
+        sv_launcher_free ( &launcher );
+        sv_remove_tree ( saved );
+        sv_path_join ( zip, sizeof ( zip ), root, "config-only.zip" );
+        CHECK (
+            !sv_backup_has_progress ( v ) && !sv_pack_version_zip ( v, zip ) && !sv_file_exists ( zip )
+                && sv_export_archive ( &cfg, nullptr, 0, 0, false, false, zip, err, sizeof ( err ) ) == SV_ERR_NOT_FOUND
+                && !sv_file_exists ( zip ),
+            "A settings-only old version is neither uploaded nor exported, including empty ZIPs"
+        );
+    }
+    sv_backup_groups_free ( groups, count );
+    sv_path_join ( dir, sizeof ( dir ), root, "OriginSlots" );
+    sv_ensure_dir ( dir );
+    sv_path_join ( sub, sizeof ( sub ), dir, "USER.dat" );
+    sv_write_entire_file ( sub, "PROFILE", 7 );
+    CHECK (
+        !sv_gameplay_stats ( "steam_2384580", dir ).main_files,
+        "Origins does not count a profile as a campaign slot"
+    );
+    sv_path_join ( sub, sizeof ( sub ), dir, "SLOT0001.dat" );
+    sv_write_entire_file ( sub, "SLOT", 4 );
+    SvGameplayStats stats = sv_gameplay_stats ( "steam_2384580", dir );
+    CHECK (
+        stats.main_files == 1 && stats.files == 2,
+        "Origins keeps slot data and its profile together after first save"
+    );
+    CHECK (
+        sv_is_non_save_child ( "Options.sav.bak" ) && sv_is_non_save_child ( "settings\\joypad.bin" )
+            && sv_is_non_save_filename ( "graphics_settings.json" ) && sv_is_non_save_filename ( "key-bindings.ini" )
+            && !sv_is_non_save_filename ( "quest_settings_01.sav" )
+            && !sv_is_non_save_filename ( "machine_convars.vcfg" ),
+        "Exact configuration names do not blacklist legitimate save formats"
+    );
+}
+
 static void test_v131_progress_only ( const char* root )
 {
     printf ( "--- test_v131_progress_only ---\n" );
@@ -5914,6 +6105,7 @@ int main ( int argc, char** argv )
     test_v120_pure_saves_smart_discovery_and_exact_restore ( root );
     test_v130_download_only_and_bidir_newest_wins ( root );
     test_v131_progress_only ( root );
+    test_data_only_backup ( root );
     test_gamedb_deduplicate_and_scan_dedup ( root );
 
     sv_remove_tree ( root );

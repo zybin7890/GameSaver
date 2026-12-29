@@ -78,6 +78,107 @@ static inline const char* svp_leaf ( const char* path )
     return name;
 }
 
+// A save may be JSON, INI or DAT. Match an entire settings stem in a
+// recognised format instead of rejecting an extension or a substring.
+static inline bool svp_config_file ( const char* name )
+{
+    static const char* const stems[] = {
+        "config",
+        "configuration",
+        "gameconfig",
+        "userconfig",
+        "localconfig",
+        "settings",
+        "gamesettings",
+        "gamesetting",
+        "gameusersettings",
+        "usersettings",
+        "usersettingsavegame",
+        "usersetting",
+        "localsettings",
+        "preferences",
+        "userpreferences",
+        "options",
+        "gameoptions",
+        "graphics",
+        "graphicssettings",
+        "graphicsettings",
+        "graphicsconfig",
+        "video",
+        "videosettings",
+        "displaysettings",
+        "resolution",
+        "hardware",
+        "hardwarespecs",
+        "audio",
+        "audiosettings",
+        "storedaudiosettings",
+        "soundsettings",
+        "controls",
+        "keybinds",
+        "keybindings",
+        "input",
+        "inputsettings",
+        "controllersettings",
+        "camerasettings",
+        "ffbusersettings",
+        "menusettings",
+        "nameplatesettings",
+        "savesettings"
+    };
+    static const char* const formats[] = {
+        ".json",
+        ".xml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".config",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".sav",
+        ".save",
+        ".dat",
+        ".bin",
+        ".txt",
+        ".vdf",
+        ".vcfg",
+        ".prefs"
+    };
+    if ( sv_strcasecmp ( name, "UserConfigSelections" ) == 0 || sv_strcasecmp ( name, "cache-manifest.json" ) == 0
+         || sv_strcasecmp ( name, "ProfileSettings" ) == 0 )
+        return true;
+    size_t stem = strcspn ( name, "." );
+    if ( !stem || !name[ stem ] )
+        return false;
+    const char* dot  = name + stem;
+    size_t      ext  = 1 + strcspn ( dot + 1, "." );
+    const char* tail = dot + ext;
+    if ( *tail && sv_strcasecmp ( tail, ".bak" ) && sv_strcasecmp ( tail, ".old" ) && sv_strcasecmp ( tail, ".backup" )
+         && sv_strcasecmp ( tail, ".bk" ) && sv_strcasecmp ( tail, ".bkA" ) )
+        return false;
+    for ( size_t i = 0; i < sizeof ( formats ) / sizeof ( formats[ 0 ] ); ++i )
+        if ( strlen ( formats[ i ] ) == ext && !sv_strncasecmp ( dot, formats[ i ], ext ) )
+        {
+            char   normalized[ 32 ];
+            size_t n = 0;
+            for ( size_t k = 0; k < stem; ++k )
+            {
+                if ( name[ k ] == '-' || name[ k ] == '_' || name[ k ] == ' ' )
+                    continue;
+                if ( n == sizeof ( normalized ) - 1 )
+                    return false;
+                normalized[ n++ ] = name[ k ];
+            }
+            normalized[ n ] = 0;
+            for ( size_t j = 0; j < sizeof ( stems ) / sizeof ( stems[ 0 ] ); ++j )
+                if ( !sv_strcasecmp ( normalized, stems[ j ] ) )
+                    return true;
+            return false;
+        }
+    return false;
+}
+
 // File rules are deliberately scoped by AppID. Generic names like SystemData,
 // profile, *.png and *.sav have different meanings in different games.
 static inline SvProgressRole sv_progress_classify ( unsigned app, const char* path )
@@ -158,6 +259,12 @@ static inline SvProgressRole sv_progress_classify ( unsigned app, const char* pa
         if ( sv_strcasecmp ( f, "GameData.sav" ) == 0 )
             return SV_PROGRESS_MAIN;
         break;
+    case 2384580: // Dynasty Warriors: Origins. A new profile can exist before the first playable slot.
+        if ( svp_numbered ( f, "SLOT", ".dat" ) || sv_strcasecmp ( f, "AUTO.dat" ) == 0 )
+            return SV_PROGRESS_MAIN;
+        if ( sv_strcasecmp ( f, "USER.dat" ) == 0 )
+            return SV_PROGRESS_SUPPORT;
+        break;
     case 1366540: // Dyson Sphere Program
         if ( svp_suffix ( f, ".dsv" ) )
             return SV_PROGRESS_MAIN;
@@ -225,8 +332,6 @@ static inline SvProgressRole sv_progress_classify ( unsigned app, const char* pa
     case 2322010: // God of War Ragnarok
         if ( svp_numbered ( f, "GOWRSAVE", "" ) )
             return SV_PROGRESS_MAIN;
-        if ( sv_strcasecmp ( f, "userpreferences" ) == 0 )
-            return SV_PROGRESS_SUPPORT;
         break;
     case 304430: // INSIDE
         if ( sv_strcasecmp ( f, "INSIDE.sav" ) == 0 || sv_strcasecmp ( f, "Game2.sav" ) == 0 )
@@ -355,8 +460,8 @@ static inline bool sv_progress_keep_local ( const char* game_id, const char* pat
     const char* f = svp_leaf ( path );
     switch ( sv_progress_appid ( game_id ) )
     {
-    case 2322010:
-        return sv_strcasecmp ( f, "userpreferences" ) == 0;
+    case 2384580:
+        return sv_strcasecmp ( f, "USER.dat" ) == 0;
     case 637650:
         return sv_strcasecmp ( f, "system_data.save" ) == 0;
     case 2909400:

@@ -84,8 +84,8 @@ SvStatus sv_restore_game (
     size_t                 err_cap
 );
 
-// Export selected games (or all if game_ids == nullptr / count == 0) + custom_games.json + optional config.json into
-// .zip / .svb
+// Export playable versions. Application settings and custom game definitions
+// are included only when the user explicitly requests configuration export.
 SvStatus sv_export_archive (
     const SvConfig* cfg,
     const char**    game_ids,

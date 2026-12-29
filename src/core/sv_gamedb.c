@@ -552,6 +552,9 @@ bool sv_is_non_save_filename ( const char* filename )
     if ( !bn || !bn[ 0 ] )
         return false;
 
+    if ( svp_config_file ( bn ) )
+        return true;
+
     static const char* const exact_names[] = {
         "steam_autocloud.vdf",
         "remotecache.vdf",
@@ -657,6 +660,10 @@ static bool is_non_save_segment_ci ( const char* seg, size_t len )
         return false;
     static const char* const bad_segs[] = {
         "Config",
+        "GameOptions",
+        "GameConfig",
+        "Settings",
+        "Preferences",
         "Logs",
         "Crashes",
         "PBZCrashes",
@@ -744,6 +751,7 @@ bool sv_is_pure_config_template ( const char* tpl_or_path )
     static const char* const suffixes[] = {
         "\\Config",
         "\\GameConfig",
+        "\\GameOptions",
         "\\settings",
         "\\preferences",
         "\\betaPreferences",
@@ -3480,7 +3488,7 @@ static void resolve_template_paths_internal (
     *out_count = 0;
     if ( !templated_path || !templated_path[ 0 ] )
         return;
-    if ( gameplay_only && !is_registry && sv_is_pure_config_template ( templated_path ) )
+    if ( gameplay_only && sv_is_pure_config_template ( templated_path ) )
         return;
 
     char base[ SV_MAX_PATH ];
@@ -3902,6 +3910,7 @@ static bool clone_entry_and_resolve (
     const SvConfig*       cfg,
     const SvStrList*      mon_enabled,
     const SvStrList*      mon_disabled,
+    bool                  watch_targets,
     SvDetectedGame*       out
 )
 {
@@ -4046,7 +4055,7 @@ static bool clone_entry_and_resolve (
             is_custom_entry ? nullptr : sv_progress_scope ( out->entry.id, wtpl ),
             wtpl,
             false,
-            !is_custom_entry,
+            true,
             out->entry.install_path,
             launcher,
             cfg->backup_all_accounts,
@@ -4077,7 +4086,7 @@ static bool clone_entry_and_resolve (
             nullptr,
             out->entry.reg_templates.items[ i ],
             true,
-            !is_custom_entry,
+            true,
             out->entry.install_path,
             launcher,
             cfg->backup_all_accounts,
@@ -4132,7 +4141,11 @@ static bool clone_entry_and_resolve (
             has_main = true;
             break;
         }
-    if ( !has_main )
+    // Never list a settings-only directory as a save. The monitor may still need
+    // its executable to notice the very first slot created during gameplay.
+    bool pending = watch_targets && out->entry.auto_monitor && ( all_cnt || is_custom_entry )
+                && ( out->entry.exe_names.count || out->entry.is_installed );
+    if ( !has_main && !pending )
     {
         free ( all );
         sv_game_entry_free ( &out->entry );
@@ -4221,6 +4234,7 @@ static bool push_detected_game ( SvDetectedGame** res, size_t* cnt, size_t* cap,
 
 typedef struct ScanWorkerCtx
 {
+    bool                  watch_targets;
     const SvGameDb*       db;
     const SvLauncherInfo* launcher;
     const SvConfig*       cfg;
@@ -4249,6 +4263,7 @@ static DWORD WINAPI deep_scan_worker ( LPVOID param )
                  ctx->cfg,
                  ctx->mon_en,
                  ctx->mon_dis,
+                 ctx->watch_targets,
                  &det
              ) )
         {
@@ -4562,18 +4577,17 @@ static void scan_steam_userdata_remote (
     FindClose ( h );
 }
 
-void sv_scan_games (
+static void scan_games (
     const SvGameDb*       db,
     const SvLauncherInfo* launcher,
     const SvConfig*       cfg,
     const SvGameEntry*    custom_games,
     size_t                custom_count,
-    bool                  deep_scan,
+    bool                  watch_targets,
     SvDetectedGame**      out_games,
     size_t*               out_count
 )
 {
-    (void) deep_scan;
     *out_games = nullptr;
     *out_count = 0;
     if ( !cfg )
@@ -4611,14 +4625,15 @@ void sv_scan_games (
                     s = db->count;
                 if ( e > db->count )
                     e = db->count;
-                ctxs[ t ].db        = db;
-                ctxs[ t ].launcher  = launcher;
-                ctxs[ t ].cfg       = cfg;
-                ctxs[ t ].mon_en    = &mon_en;
-                ctxs[ t ].mon_dis   = &mon_dis;
-                ctxs[ t ].start_idx = s;
-                ctxs[ t ].end_idx   = e;
-                hs[ t ]             = CreateThread ( nullptr, 0, deep_scan_worker, &ctxs[ t ], 0, nullptr );
+                ctxs[ t ].watch_targets = watch_targets;
+                ctxs[ t ].db            = db;
+                ctxs[ t ].launcher      = launcher;
+                ctxs[ t ].cfg           = cfg;
+                ctxs[ t ].mon_en        = &mon_en;
+                ctxs[ t ].mon_dis       = &mon_dis;
+                ctxs[ t ].start_idx     = s;
+                ctxs[ t ].end_idx       = e;
+                hs[ t ]                 = CreateThread ( nullptr, 0, deep_scan_worker, &ctxs[ t ], 0, nullptr );
             }
             for ( int t = 0; t < N_THREADS; ++t )
             {
@@ -4639,7 +4654,15 @@ void sv_scan_games (
             for ( size_t i = 0; i < db->count; ++i )
             {
                 SvDetectedGame det;
-                if ( clone_entry_and_resolve ( &db->entries[ i ], launcher, cfg, &mon_en, &mon_dis, &det ) )
+                if ( clone_entry_and_resolve (
+                         &db->entries[ i ],
+                         launcher,
+                         cfg,
+                         &mon_en,
+                         &mon_dis,
+                         watch_targets,
+                         &det
+                     ) )
                 {
                     push_detected_game ( &res, &cnt, &cap, &det );
                 }
@@ -4654,7 +4677,7 @@ void sv_scan_games (
         for ( size_t i = 0; i < custom_count; ++i )
         {
             SvDetectedGame det;
-            if ( clone_entry_and_resolve ( &custom_games[ i ], launcher, cfg, &mon_en, &mon_dis, &det ) )
+            if ( clone_entry_and_resolve ( &custom_games[ i ], launcher, cfg, &mon_en, &mon_dis, watch_targets, &det ) )
             {
                 push_detected_game ( &res, &cnt, &cap, &det );
             }
@@ -4776,6 +4799,34 @@ void sv_scan_games (
     sv_names_apply ( res, cnt );
     *out_games = res;
     *out_count = cnt;
+}
+
+void sv_scan_games (
+    const SvGameDb*       db,
+    const SvLauncherInfo* launcher,
+    const SvConfig*       cfg,
+    const SvGameEntry*    custom_games,
+    size_t                custom_count,
+    bool                  deep_scan,
+    SvDetectedGame**      out_games,
+    size_t*               out_count
+)
+{
+    (void) deep_scan;
+    scan_games ( db, launcher, cfg, custom_games, custom_count, false, out_games, out_count );
+}
+
+void sv_scan_watch_targets (
+    const SvGameDb*       db,
+    const SvLauncherInfo* launcher,
+    const SvConfig*       cfg,
+    const SvGameEntry*    custom_games,
+    size_t                custom_count,
+    SvDetectedGame**      out_games,
+    size_t*               out_count
+)
+{
+    scan_games ( db, launcher, cfg, custom_games, custom_count, true, out_games, out_count );
 }
 
 bool sv_game_has_mixed_progress ( const SvDetectedGame* game )

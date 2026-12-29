@@ -1,4 +1,5 @@
 #include "cJSON.h"
+#include "miniz.h"
 #include "sv_agent_ipc.h"
 #include "sv_backup.h"
 #include "sv_cloud.h"
@@ -1205,7 +1206,8 @@ static void test_progress_detection ( const char* root )
         { "1293830", "User_001.ProfileData", "User_001.UserPurchasesTelemetry", false },
         { "1551360", "User_001.ProfileData", "InputTranslationManager_01/Profiles", false },
         { "2483190", "ContainersRoot/x/C_ProfileData", "ContainersRoot/x/blob", true },
-        { "2322010", "GOWRSAVE0", "userpreferences", true },
+        { "2322010", "GOWRSAVE0", "userpreferences", false },
+        { "2384580", "SLOT0001.dat", "USER.dat", true },
         { "304430", "INSIDE.sav", "settings.sav", false },
         { "1627720", "SaveData-1.sav", "Account_0.sav", true },
         { "345350", "lrff13-1.dat", "lrff13-options.dat", false },
@@ -1408,6 +1410,17 @@ static void test_progress_restore ( const char* root )
             sv_set_backup_note ( v, "v130" ) && sv_pack_version_zip ( v, zip ),
             "Legacy metadata with preferences"
         );
+        mz_zip_archive arc    = { 0 };
+        bool           opened = mz_zip_reader_init_file ( &arc, zip, 0 ) != 0;
+        CHECK (
+            opened && mz_zip_reader_locate_file ( &arc, "path1/SlotData_0.dat", nullptr, 0 ) >= 0
+                && mz_zip_reader_locate_file ( &arc, "path1/GameData.dat", nullptr, 0 ) >= 0
+                && mz_zip_reader_locate_file ( &arc, "path1/SystemData.dat", nullptr, 0 ) < 0
+                && sample_is ( v->full_path, "path1/SystemData.dat", "old-setting" ),
+            "Legacy upload excludes preferences without changing the source"
+        );
+        if ( opened )
+            mz_zip_reader_end ( &arc );
         uint64_t mt = 1;
         char     fp[ 65 ];
         CHECK (

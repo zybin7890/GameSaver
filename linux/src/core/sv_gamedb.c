@@ -423,6 +423,9 @@ bool sv_is_non_save_filename ( const char* filename )
     if ( !bn || !bn[ 0 ] )
         return false;
 
+    if ( svp_config_file ( bn ) )
+        return true;
+
     static const char* const exact_names[] = {
         "config.py",
         "ServerManager_V2.sav",
@@ -516,6 +519,7 @@ static bool is_non_save_segment_ci ( const char* seg, size_t len )
         return false;
     static const char* const bad_segs[] = {
         "Config",
+        "GameOptions",
         "Logs",
         "Crashes",
         "PBZCrashes",
@@ -607,6 +611,7 @@ bool sv_is_pure_config_template ( const char* tpl_or_path )
     static const char* const suffixes[] = {
         "\\Config",
         "\\GameConfig",
+        "\\GameOptions",
         "\\settings",
         "\\preferences",
         "\\Logs",

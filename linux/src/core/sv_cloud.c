@@ -1333,7 +1333,7 @@ static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBac
                 continue;
             replace = true;
         }
-        if ( !sv_has_progress_schema ( v ) && !sv_legacy_has_main_save ( v ) )
+        if ( !sv_backup_has_progress ( v ) || ( !sv_has_progress_schema ( v ) && !sv_legacy_has_main_save ( v ) ) )
             continue;
         transfer_progress ( job, store, g->game_title, SV_PROG_CLOUD_UPLOAD, j, g->version_count );
         char packed[ SV_MAX_PATH ];

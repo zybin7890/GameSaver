@@ -99,6 +99,17 @@ void sv_scan_games (
     size_t*               out_count
 );
 
+// Also watch pending first saves. The agent re-scans actual progress after exit.
+void sv_scan_watch_targets (
+    const SvGameDb*       db,
+    const SvLauncherInfo* launcher,
+    const SvConfig*       cfg,
+    const SvGameEntry*    custom_games,
+    size_t                custom_count,
+    SvDetectedGame**      out_games,
+    size_t*               out_count
+);
+
 bool sv_game_has_mixed_progress ( const SvDetectedGame* game );
 void sv_detected_games_free ( SvDetectedGame* games, size_t count );
 int  sv_compare_detected_games ( const SvDetectedGame* a, const SvDetectedGame* b, SvSortMode mode );

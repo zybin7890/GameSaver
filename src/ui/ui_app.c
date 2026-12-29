@@ -14239,7 +14239,7 @@ bool ui_app_create ( HWND hwnd )
     InitializeSRWLock ( &g_app.prog_lock );
     g_app.hwnd                         = hwnd;
     g_app.focused_edit                 = -1;
-    g_app.export_include_cfg           = true;
+    g_app.export_include_cfg           = false;
     g_app.selected_restore_group       = -1;
     g_app.selected_restore_version     = -1;
     g_app.selected_restore_ver_id[ 0 ] = '\0';

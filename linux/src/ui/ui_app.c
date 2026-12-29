@@ -1466,7 +1466,7 @@ static void on_export_archive_btn ( GtkButton* btn, gpointer user_data )
     char ver[ 32 ], out_zip[ SV_MAX_PATH * 2 ], err[ 256 ] = "";
     sv_format_version_now ( ver, sizeof ( ver ) );
     snprintf ( out_zip, sizeof ( out_zip ), "%s/GameSaver_Archive_%s.zip", app->cfg.export_dir, ver );
-    if ( sv_export_archive ( &app->cfg, nullptr, 0, 0, true, false, out_zip, err, sizeof ( err ) ) == SV_OK )
+    if ( sv_export_archive ( &app->cfg, nullptr, 0, 0, false, false, out_zip, err, sizeof ( err ) ) == SV_OK )
     {
         char msg[ SV_MAX_PATH * 2 + 64 ];
         snprintf ( msg, sizeof ( msg ), "Exported full archive -> %s", out_zip );

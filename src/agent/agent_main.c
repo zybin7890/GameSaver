@@ -204,13 +204,12 @@ static void reload_watch_list ( bool force_rescan )
     sv_gamedb_init ( &new_db );
     sv_gamedb_load ( &new_db, new_cfg.db_path );
     sv_custom_games_load ( nullptr, &new_custom, &new_custom_cnt );
-    sv_scan_games (
+    sv_scan_watch_targets (
         &new_db,
         &new_launcher,
         &new_cfg,
         new_custom,
         new_custom_cnt,
-        false,
         &new_watched,
         &new_watched_cnt
     );
