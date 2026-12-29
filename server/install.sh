@@ -6,7 +6,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd -- "$(dirname -- "$0")"
 usage() {
   cat <<'HELP'
-Game Saver Server 1.5.0
+Game Saver Server 1.5.1
   sudo bash GameSaver-Server.run
   sudo bash GameSaver-Server.run saves.example.org
   sudo bash GameSaver-Server.run --proxy https://example.org/gamesaver/ [--no-pair]
@@ -21,7 +21,7 @@ guided=no
 if [ "$#" -eq 0 ]; then
   if [ ! -t 0 ]; then usage; exit 0; fi
   guided=yes
-  printf '%s\n' 'Game Saver Server 1.5.0' \
+  printf '%s\n' 'Game Saver Server 1.5.1' \
     '  1  独立域名 / Automatic HTTPS (80, 443)' \
     '  2  已有网站 / Existing HTTPS reverse proxy (127.0.0.1:18985)'
   read -r -p '选择部署方式 / Choose 1 or 2 [Enter = cancel]  ' choice || exit 0
@@ -140,8 +140,8 @@ cat >"$temp/cli" <<'CLI'
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 case "$1" in
-  pair|devices|revoke|version) exec runuser -u gamesaver-server -- /usr/local/lib/gamesaver-server/gamesaver-server "$@" ;;
-  *) echo "Usage: sudo gamesaver-server pair [--vault name] | devices | revoke DEVICE | version" >&2; exit 1 ;;
+  pair|user|devices|revoke|version) exec runuser -u gamesaver-server -- /usr/local/lib/gamesaver-server/gamesaver-server "$@" ;;
+  *) echo "Usage: sudo gamesaver-server pair [--vault name] | user [--vault name] USER | devices | revoke DEVICE | version" >&2; exit 1 ;;
 esac
 CLI
 changed=no

@@ -143,6 +143,18 @@ static void test_game_sorting ( const char* root )
 static void test_config_roundtrip ( const char* root )
 {
     printf ( "--- test_config_roundtrip ---\n" );
+    char guide_path[ SV_MAX_PATH ];
+    sv_path_join ( guide_path, sizeof ( guide_path ), root, "guide-profile.json" );
+    SvConfig guide;
+    CHECK ( sv_config_load ( &guide, guide_path ) && !guide.guide_seen
+            && sv_config_load_strict ( &guide, guide_path ) && !guide.guide_seen,
+            "A fresh profile keeps the welcome guide pending until dismissed" );
+    guide.guide_seen = true;
+    CHECK ( sv_config_save ( &guide, guide_path ) && sv_config_load ( &guide, guide_path ) && guide.guide_seen,
+            "Completed guide stays dismissed on launch" );
+    const char legacy[] = "{\"backup_dir\":\"C:/Games\",\"max_backups\":5}";
+    CHECK ( sv_write_entire_file ( guide_path, legacy, sizeof ( legacy ) - 1 )
+            && sv_config_load_strict ( &guide, guide_path ) && guide.guide_seen, "Upgrades skip the guide" );
     char cfg_path[ SV_MAX_PATH ], exp_path[ SV_MAX_PATH ];
     sv_path_join ( cfg_path, sizeof ( cfg_path ), root, "cfg.json" );
     sv_path_join ( exp_path, sizeof ( exp_path ), root, "cfg_export.json" );
@@ -1045,6 +1057,12 @@ static DWORD WINAPI mock_dav_thread ( LPVOID param )
                         send ( cli, res, (int) strlen ( res ), 0 );
                     }
                 }
+                else if ( !strcmp ( method, "PROPFIND" ) && !strcmp ( req_path, "/sign-in" ) )
+                {
+                    const char* res = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 18\r\n"
+                                      "Connection: close\r\n\r\n<html>login</html>";
+                    send ( cli, res, (int) strlen ( res ), 0 );
+                }
                 else if ( strcmp ( method, "PROPFIND" ) == 0 )
                 {
                     bool is_dir  = sv_dir_exists ( disk_path );
@@ -1259,6 +1277,25 @@ static void test_webdav_sync_roundtrip ( const char* root )
     sv_ensure_dir ( srv_sv );
     CHECK ( sv_webdav_test ( &cfg.webdav, msg, sizeof ( msg ) ) == SV_OK, "Native WebDAV PROPFIND test OK" );
     CHECK ( md.auth_hits > 0, "Native WebDAV authenticated with Basic Auth header via WinHTTP" );
+    CHECK ( sv_webdav_same_origin ( "https://DAV.example.org:443/a", "https://dav.example.org/b" )
+            && !sv_webdav_same_origin ( "https://dav.example.org", "http://dav.example.org" )
+            && !sv_webdav_same_origin ( "https://dav.example.org", "https://dav.example.org:1443/" )
+            && !sv_webdav_same_origin ( "https://dav.example.org", "https://dav.example.org.other/" )
+            && !sv_webdav_same_origin ( "https://dav.example.org", "https://name@dav.example.org/" ),
+            "WebDAV keeps credentials only on the same scheme, host and port" );
+    SvWebDavConfig edited = cfg.webdav;
+    snprintf ( edited.url, sizeof ( edited.url ), "http://127.0.0.1:%d/sign-in", md.port );
+    CHECK ( sv_webdav_test ( &edited, msg, sizeof ( msg ) ) != SV_OK && strstr ( msg, "200" ),
+            "An HTTP 200 login page cannot replace a working WebDAV account" );
+    edited = cfg.webdav;
+    edited.password[ 0 ] = '\0';
+    CHECK ( sv_webdav_test ( &edited, msg, sizeof ( msg ) ) == SV_ERR_INVALID, "Empty credentials stop before transport" );
+    sv_strlcpy ( edited.password, "not-a-login", sizeof ( edited.password ) );
+    CHECK ( sv_webdav_test ( &edited, msg, sizeof ( msg ) ) == SV_ERR_AUTH && strstr ( msg, "401" )
+            && !strstr ( msg, edited.password ), "WebDAV 401 is actionable and does not expose credentials" );
+    CHECK ( sv_webdav_is_jianguoyun ( "https://dav.jianguoyun.com/dav/my-saves" )
+            && !sv_webdav_is_jianguoyun ( "https://dav.jianguoyun.com.example.net/dav/" ),
+            "Nutstore hints are scoped to the provider's origin" );
 
     SvDetectedGame dg = { 0 };
     sv_strlcpy ( dg.entry.id, "custom_dav_1", sizeof ( dg.entry.id ) );

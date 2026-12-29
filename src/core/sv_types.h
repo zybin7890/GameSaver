@@ -22,10 +22,10 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.5.0"
+#define SV_APP_VERSION "1.5.1"
 #endif
 #ifndef SV_APP_VERSION_TAG
-#define SV_APP_VERSION_TAG "v1.5.0"
+#define SV_APP_VERSION_TAG "v1.5.1"
 #endif
 
 #define SV_MAX_PATH 1024
@@ -361,6 +361,7 @@ typedef struct SvConfig
     SvRestoreViewMode  restore_view_mode;      // History/Restore left panel view mode (default SV_RVIEW_LIST)
     bool               close_to_tray;          // Hide main window to tray on close (default false)
     bool               hide_tray_icon;         // Hide system tray icon (default false)
+    bool               guide_seen;             // Completed or skipped the first-run guide
     char               language[ 16 ];         // "zh_CN" or "en_US"
     SvCloudProvider    active_cloud;           // Primary auto-sync provider
     bool               redundant_cloud_backup; // Sync a copy to multiple enabled cloud drives (default false)

@@ -8,6 +8,16 @@
 #include <wchar.h>
 #include <winhttp.h>
 
+// Never redirect a WebDAV request carrying an explicit Basic credential.
+static bool restrict_redirects ( HINTERNET request, const SvHttpHeader* headers, size_t count, bool fixed )
+{
+    for ( size_t i = 0; i < count && !fixed; ++i )
+        fixed = headers[ i ].name && headers[ i ].value && !sv_strcasecmp ( headers[ i ].name, "Authorization" )
+             && !_strnicmp ( headers[ i ].value, "Basic ", 6 );
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    return !fixed || WinHttpSetOption ( request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof ( policy ) );
+}
+
 void sv_http_response_free ( SvHttpResponse* resp )
 {
     if ( !resp )
@@ -377,18 +387,14 @@ static bool http_request_impl (
             }
         }
 
-        if ( fixed_endpoint || range_put )
+        if ( !restrict_redirects ( hRequest, headers, header_count, fixed_endpoint || range_put ) )
         {
-            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            if ( !WinHttpSetOption ( hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof ( policy ) ) )
-            {
-                http_transport_error ( out_resp->error_msg, sizeof ( out_resp->error_msg ), GetLastError () );
-                WinHttpCloseHandle ( hRequest );
-                WinHttpCloseHandle ( hConnect );
-                WinHttpCloseHandle ( hSession );
-                free ( wmethod );
-                return false;
-            }
+            http_transport_error ( out_resp->error_msg, sizeof ( out_resp->error_msg ), GetLastError () );
+            WinHttpCloseHandle ( hRequest );
+            WinHttpCloseHandle ( hConnect );
+            WinHttpCloseHandle ( hSession );
+            free ( wmethod );
+            return false;
         }
         BOOL ok = WinHttpSendRequest (
             hRequest,
@@ -645,8 +651,8 @@ bool sv_http_upload_file (
         }
 
         DWORD dw_len = ( total_sz <= 0xFFFFFFFFULL ) ? (DWORD) total_sz : 0;
-        BOOL  send_ok =
-            WinHttpSendRequest ( hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, dw_len, 0 );
+        BOOL  send_ok = restrict_redirects ( hRequest, headers, header_count, false )
+                     && WinHttpSendRequest ( hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, dw_len, 0 );
         if ( send_ok )
         {
             uint64_t sent = 0;
@@ -826,7 +832,8 @@ bool sv_http_download_to_file_ex (
             }
         }
 
-        bool transport_ok = WinHttpSendRequest ( hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0 )
+        bool transport_ok = restrict_redirects ( hRequest, headers, header_count, false )
+                         && WinHttpSendRequest ( hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0 )
                          && WinHttpReceiveResponse ( hRequest, nullptr );
         if ( !transport_ok )
         {

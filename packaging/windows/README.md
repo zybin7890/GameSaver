@@ -10,7 +10,7 @@ cmake -S . -B build/windows -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=R
 cmake --build build/windows
 
 # 每次使用空目录。payload 里只放下列面向用户的文件。
-$stage = Join-Path $PWD 'build/dist-150'
+$stage = Join-Path $PWD 'build/dist-151'
 if (Test-Path -LiteralPath $stage) { throw '请选择新的打包目录' }
 $payload = Join-Path $stage 'payload'
 New-Item -ItemType Directory -Path "$payload\data" -Force | Out-Null
@@ -22,14 +22,14 @@ Copy-Item .\packaging\windows\*.iss,.\build\inputs\ChineseSimplified.isl $stage
 if ((Get-ChildItem $payload -File -Recurse).Count -ne 9) { throw '打包文件不完整' }
 ISCC.exe "$stage\GameSaver.iss"
 if ($LASTEXITCODE) { throw '安装包构建失败' }
-Compress-Archive -Path "$payload\*" -DestinationPath "$stage\GameSaver-v1.5.0-win64-portable.zip"
+Compress-Archive -Path "$payload\*" -DestinationPath "$stage\GameSaver-v1.5.1-win64-portable.zip"
 Get-FileHash -Path "$stage\*.exe","$stage\*.zip" -Algorithm SHA256
 
 # 可选，独立构建并分发。不要放进 payload。
 python server/package.py build/server
 if ($LASTEXITCODE) { throw '服务端构建失败' }
 Copy-Item .\build\server\GameSaver-Server.run,.\build\server\SERVER-THIRD-PARTY.txt $stage
-Copy-Item .\server\README.md "$stage\GameSaver服务端使用说明.md"
+Copy-Item .\server\README.md "$stage\GameSaver-Server-README.md"
 ```
 
 `brand.ps1` 同时生成透明的 `emblem.png` 和 10 档 `wizard.ico`。如需改动图标，请在编译桌面版之前将新 ICO 复制到 `assets\savevault.ico`。使用相同图标可保持标题栏、安装包和安装后的快捷方式一致。

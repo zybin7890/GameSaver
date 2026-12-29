@@ -8,37 +8,42 @@ Game Saver 帮你在 Windows 和 Linux 上找存档、留历史版本、把进�
 
 ## WebDAV 与自行部署
 
-Windows 安装版和便携版都只含客户端。已有 WebDAV 账号时，在「云同步」里填入地址和凭据即可。已有配对链接时，点「粘贴配对链接」。
+Windows 安装版和便携版都只含客户端。打开「云同步 → WebDAV」，按你的情况连接。
 
-想用自己的服务器，点「云同步 → WebDAV → 自行部署」。单独获取 `GameSaver-Server.run`，将它上传到自己的 Linux 服务器，在文件所在目录运行下面的命令。
+- **已有 WebDAV 账号**　打开开关，填入服务器地址、账号和密码，点「测试并保存」。坚果云需要[第三方应用密码](https://help.jianguoyun.com/?p=2064)。
+- **已有配对链接**　点「粘贴配对链接」，核对地址后确认。想保留原主云盘，请先开启「多云备份」。
+- **更换服务器**　客户端会清空输入框中的旧凭据。验证通过才会替换已保存的连接。点「撤销修改」可以恢复原连接。
+
+想用自己的服务器，点「云同步 → WebDAV → 自行部署」。单独下载 [GameSaver-Server.run](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/GameSaver-Server.run)，将它上传到自己的 Linux 服务器，在文件所在目录运行下面的命令。
 
 ```sh
 sudo bash GameSaver-Server.run
 ```
 
-按提示选择独立域名或已有网站。复制终端生成的链接，在 WebDAV 卡片点「粘贴配对链接」，核对地址后确认。链接仅可用一次，10 分钟后失效。想保留原主云盘，请先开启「多云备份」。
+按提示选择独立域名或已有网站。复制终端生成的完整链接，回到客户端配对。链接仅可用一次，10 分钟后失效。
 
-反向代理、多设备和权限管理见 [服务端说明](server/README.md)，也可查看独立包随附的《GameSaver服务端使用说明》。
+要自己设置用户名、添加其他设备或配置反向代理，请看[服务端说明](https://github.com/zybin7890/GameSaver/blob/v1.5.1/server/README.md)。
 
 ## 已发布版本下载
 
 | 你的电脑 | 下载 | 怎么用 |
 | --- | --- | --- |
-| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.4.0/GameSaver-v1.4.0-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
-| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.4.0/GameSaver-v1.4.0-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
-| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/gamesaver_1.3.1-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.1-1_amd64.deb`（本机未重编 Linux 包，沿用 v1.3.1） |
+| Windows 64 位，准备长期用 | [安装版 EXE](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/GameSaver-v1.5.1-win64-setup.exe) | 跟着安装向导走，装好后从开始菜单打开 |
+| Windows 64 位，想先试试 | [便携版 ZIP](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/GameSaver-v1.5.1-win64-portable.zip) | 完整解压到一个文件夹，运行 `GameSaver.exe` |
+| Linux 服务器，amd64 或 arm64 | [独立 WebDAV 服务端](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/GameSaver-Server.run) | 仅在自建服务时需要，安装前请阅读[部署说明](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/GameSaver-Server-README.md) |
+| Debian 13 等兼容系统，amd64 | [Linux DEB](https://github.com/zybin7890/GameSaver/releases/download/v1.3.1/gamesaver_1.3.1-1_amd64.deb) | 在下载目录运行 `sudo apt install ./gamesaver_1.3.1-1_amd64.deb`（Linux 桌面版沿用 v1.3.1） |
 
-Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.4.0/SHA256SUMS.txt) 随版本发布。
+Windows 两个包功能相同。**便携版也会把备份放在用户目录里**，换电脑时别只拷程序文件夹。安装包的 [SHA-256 校验值](https://github.com/zybin7890/GameSaver/releases/download/v1.5.1/SHA256SUMS.txt) 随版本发布。
 
 升级前先等备份和同步完成。安装版沿用原目录，选择自动关闭时会先请求相关程序退出，超时才强制结束。想手动退出，取消勾选后在「设置」里退出后台服务，再退出主程序。便携版请先退出程序，再把新版完整解压到原目录。
 
 ## 第一次用，先确认它找对了存档
 
-下面用 Windows 版举例。拿一款刚玩过的游戏试试，最近一次保存的时间最好认。
+Windows 版首次启动时会显示六步引导。可以随时跳过，之后在「设置 → 使用引导」重看。升级用户可以从这里直接打开。先拿一款刚玩过的游戏试试，最近一次保存的时间最好认。
 
 1. 在游戏里存一次档，正常退出。打开「游戏库」，找到游戏，点 **立即备份**。
 2. 点 **详细设置** 查看存档位置、游戏安装目录和自动备份开关。已有备份的游戏可以从这里进入 **版本与还原**，核对版本时间和大小，点「打开位置」查看文件。
-3. 有一份特别想留的进度，点 **固定**。默认每款游戏保留最近 5 个普通版本，固定的另算。升级后，这次修复的 37 款游戏使用旧规则创建的本机备份也会保留。
+3. 有一份特别想留的进度，点 **固定**。默认每款游戏保留最近 5 个普通版本，固定的另算。升级会保留原有的本机备份。
 
 以后让后台守护进程运行着，它会在监测到游戏退出后检查存档。内容没变，就不会再多出一份相同的备份。想让它随 Windows 一起启动，在「设置」里打开「开机自启动后台服务」。
 

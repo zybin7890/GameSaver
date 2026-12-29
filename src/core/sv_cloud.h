@@ -7,6 +7,8 @@
 bool     sv_webdav_pair_base ( const char* link, char* base, size_t cap );
 SvStatus sv_webdav_pair ( const char* link, SvWebDavConfig* out, char* msg, size_t cap );
 bool     sv_webdav_save_pair ( SvConfig* cfg, const SvWebDavConfig* wd, const char* path_override );
+bool sv_webdav_same_origin ( const char* a, const char* b );
+bool sv_webdav_is_jianguoyun ( const char* url );
 SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_cap );
 SvStatus sv_webdav_list_files (
     const SvWebDavConfig* wd,

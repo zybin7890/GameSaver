@@ -24,6 +24,8 @@ const invitationLifetime = 10 * time.Minute
 var validVault = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,47}$")
 var validDevice = regexp.MustCompile("^gs-[0-9a-f]{24}$")
 var validSecret = regexp.MustCompile("^[a-zA-Z0-9_-]{43}$")
+var validName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,31}$")
+var validPasscode = regexp.MustCompile("^[a-z2-9]{4}(-[a-z2-9]{4}){3}$")
 
 type invitation struct {
 	Vault   string
@@ -42,6 +44,46 @@ type login struct {
 func randomBytes(n int) []byte { b := make([]byte, n); _, _ = rand.Read(b); return b }
 func secret() string           { return base64.RawURLEncoding.EncodeToString(randomBytes(32)) }
 func digest(s string) string   { d := sha256.Sum256([]byte(s)); return hex.EncodeToString(d[:]) }
+
+func namedUser(s string) bool {
+	return validName.MatchString(s) && !strings.HasPrefix(s, "gs-")
+}
+
+// Only the local operator can create a named login. Use 80 random bits in
+// four groups, with no zero, one, lower-case L or O to confuse when typing.
+func createUser(data, vault, name string) (string, error) {
+	if !namedUser(name) || !validVault.MatchString(vault) {
+		return "", errors.New("invalid vault or user name (start with a-z, use up to 32 lowercase letters, digits, - or _, reserve gs- for devices)")
+	}
+	const alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
+	pass := []byte("xxxx-xxxx-xxxx-xxxx")
+	for i, b := range randomBytes(16) {
+		pass[i+i/4] = alphabet[b&31]
+	}
+	if err := os.MkdirAll(filepath.Join(data, "vaults", vault, "files"), 0700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(data, "devices", name+".json")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return "", errors.New("login already exists, choose another name or revoke it first")
+	}
+	if err != nil {
+		return "", err
+	}
+	err = json.NewEncoder(f).Encode(device{vault, digest(string(pass)), time.Now().Unix()})
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return string(pass), nil
+}
 
 // Publish records atomically. Neither the invitation nor the password is stored.
 func saveJSON(path string, value any) error {
@@ -110,7 +152,7 @@ func listDevices(data string, out io.Writer) error {
 	}
 	for _, file := range files {
 		id := strings.TrimSuffix(file.Name(), ".json")
-		if !validDevice.MatchString(id) {
+		if !validDevice.MatchString(id) && !namedUser(id) {
 			continue
 		}
 		var d device
@@ -121,7 +163,7 @@ func listDevices(data string, out io.Writer) error {
 	return nil
 }
 func revoke(data, id string) error {
-	if !validDevice.MatchString(id) {
+	if !validDevice.MatchString(id) && !namedUser(id) {
 		return errors.New("invalid device ID")
 	}
 	return os.Remove(filepath.Join(data, "devices", id+".json"))
@@ -168,7 +210,8 @@ func (a *app) pair(w http.ResponseWriter, r *http.Request) {
 }
 func (a *app) authenticate(r *http.Request) (string, bool) {
 	id, password, ok := r.BasicAuth()
-	if !ok || !validDevice.MatchString(id) || !validSecret.MatchString(password) {
+	if !ok || !(validDevice.MatchString(id) && validSecret.MatchString(password) ||
+		namedUser(id) && validPasscode.MatchString(password)) {
 		return "", false
 	}
 	var d device

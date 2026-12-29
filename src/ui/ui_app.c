@@ -1,4 +1,5 @@
 #include "ui_app.h"
+#include "ui_guide.h"
 
 #include "sv_backup.h"
 #include "sv_cloud.h"
@@ -142,6 +143,7 @@ typedef enum HitAction
     ACT_SET_GD_MODE,
     ACT_SET_OD_MODE,
     ACT_WEBDAV_PRESET,
+    ACT_WD_REVERT,
     ACT_TOGGLE_WD_PASS_VIS,
     ACT_TOGGLE_SCHED_ENABLED,
     ACT_SET_SCHED_TYPE,
@@ -221,6 +223,8 @@ typedef enum HitAction
     ACT_DOWNLOAD_WD,
     ACT_STEP_NUM_EDIT,
     ACT_OPEN_CONFIG_DIR,
+    ACT_GUIDE_OPEN,
+    ACT_GUIDE_PAGE,
 } HitAction;
 
 typedef enum ModalKind
@@ -231,6 +235,7 @@ typedef enum ModalKind
     MODAL_CONFIRM_DISCONNECT,
     MODAL_CONFIRM_WD_PAIR,
     MODAL_WD_SERVER_GUIDE,
+    MODAL_GETTING_STARTED,
     MODAL_CONFIRM_CLEAR_LOGS,
     MODAL_GAME_DETAILS,
 } ModalKind;
@@ -238,6 +243,9 @@ typedef enum ModalKind
 typedef struct ModalState
 {
     ModalKind       kind;
+    int             guide_page, guide_previous;
+    float           guide_from, guide_t;
+    double          guide_started;
     char            game_id[ SV_MAX_ID ];
     char            game_title[ SV_MAX_NAME ];
     char            version_id[ 32 ];
@@ -324,6 +332,7 @@ typedef struct AppState
     HWND       hwnd;
     UiRenderer ren;
     UiBitmap   app_icon_bmp;
+    UiBitmap   guide_backdrop;
     bool       has_app_icon;
     UiTab      tab;
     float      win_w;
@@ -425,6 +434,10 @@ typedef struct AppState
     bool           toast_visible;
     bool           pairing_webdav;
     bool           wd_pass_revealed;
+    SvWebDavConfig wd_draft;
+    bool           wd_setup, wd_testing;
+    unsigned       wd_revision;
+    ULONGLONG      wd_retry_after;
     bool           win_active;
     int            nc_hover_ht;
     ModalState     modal;
@@ -623,7 +636,10 @@ static void anim_kick ( void )
     if ( !g_app.anim.timer_running )
     {
         g_app.anim.last_tick_s = anim_now_s ();
-        SetTimer ( g_app.hwnd, TIMER_ANIM, 16, nullptr );
+        // A 16 ms timer can round up to two 15.6 ms ticks. Ask for the
+        // shorter interval during the guide without changing system timers.
+        UINT interval = g_app.modal.kind == MODAL_GETTING_STARTED ? USER_TIMER_MINIMUM : 16;
+        SetTimer ( g_app.hwnd, TIMER_ANIM, interval, nullptr );
         g_app.anim.timer_running = true;
     }
 }
@@ -743,7 +759,7 @@ static void anim_sync_cloud_targets ( void )
     float en_t[ 4 ] = {
         g_app.cfg.gdrive.enabled ? 1.0f : 0.0f,
         g_app.cfg.onedrive.enabled ? 1.0f : 0.0f,
-        g_app.cfg.webdav.enabled ? 1.0f : 0.0f,
+        ( g_app.cfg.webdav.enabled || g_app.wd_setup ) ? 1.0f : 0.0f,
         g_app.cfg.rclone.enabled ? 1.0f : 0.0f,
     };
     for ( int i = 0; i < 4; ++i )
@@ -1159,6 +1175,13 @@ static void anim_tick ( void )
         }
     }
 
+    // Time-based so late frames cannot stretch a page transition.
+    if ( g_app.modal.kind == MODAL_GETTING_STARTED && g_app.modal.guide_t < 1.0f )
+    {
+        g_app.modal.guide_t = fminf ( 1.0f, (float) ( ( now - g_app.modal.guide_started ) / 0.240 ) );
+        any = true;
+    }
+
     // 7b. Modal dialog 160ms fade + scale transition
     if ( anim_step_linear ( &g_app.anim.modal_t, g_app.anim.modal_target, 6.25f, dt ) )
         any = true;
@@ -1558,6 +1581,51 @@ static void format_numeric_edit_from_cfg ( EditId id )
     set_edit_text_utf8 ( id, buf );
 }
 
+// Only the last verified connection belongs in cfg. The agent and unrelated
+// settings saves must never see a half-entered URL or an untested preset.
+static bool webdav_changed ( void )
+{
+    const SvWebDavConfig *d = &g_app.wd_draft, *c = &g_app.cfg.webdav;
+    return strcmp ( d->url, c->url ) || strcmp ( d->username, c->username ) || strcmp ( d->password, c->password );
+}
+
+static void reset_webdav_edits ( void )
+{
+    g_app.wd_draft         = g_app.cfg.webdav;
+    g_app.wd_pass_revealed = false;
+    g_app.wd_retry_after   = 0;
+    ++g_app.wd_revision;
+    set_edit_text_utf8 ( EDIT_WD_URL, g_app.wd_draft.url );
+    set_edit_text_utf8 ( EDIT_WD_USER, g_app.wd_draft.username );
+    set_edit_text_utf8 ( EDIT_WD_PASS, g_app.wd_draft.password );
+}
+
+static void edit_webdav ( EditId id, const char* value )
+{
+    SvWebDavConfig* d = &g_app.wd_draft;
+    bool changed_server = id == EDIT_WD_URL && d->url[ 0 ] && strcmp ( d->url, value )
+                       && !sv_webdav_same_origin ( d->url, value );
+    if ( changed_server || ( id == EDIT_WD_USER && strcmp ( d->username, value ) ) )
+    {
+        if ( changed_server )
+        {
+            SecureZeroMemory ( d->username, sizeof ( d->username ) );
+            set_edit_text_utf8 ( EDIT_WD_USER, "" );
+        }
+        SecureZeroMemory ( d->password, sizeof ( d->password ) );
+        SecureZeroMemory ( g_app.edit_bufs[ EDIT_WD_PASS - EDIT_SEARCH ], sizeof ( g_app.edit_bufs[ 0 ] ) );
+        g_app.wd_pass_revealed = false;
+    }
+    if ( id == EDIT_WD_URL )
+        sv_strlcpy ( d->url, value, sizeof ( d->url ) );
+    else if ( id == EDIT_WD_USER )
+        sv_strlcpy ( d->username, value, sizeof ( d->username ) );
+    else
+        sv_strlcpy ( d->password, value, sizeof ( d->password ) );
+    ++g_app.wd_revision;
+    g_app.wd_retry_after = 0;
+}
+
 static void apply_edit_change ( EditId id )
 {
     int idx = (int) ( id - EDIT_SEARCH );
@@ -1636,13 +1704,9 @@ static void apply_edit_change ( EditId id )
         sv_strlcpy ( g_app.custom_poster, val, sizeof ( g_app.custom_poster ) );
         break;
     case EDIT_WD_URL:
-        sv_strlcpy ( g_app.cfg.webdav.url, val, sizeof ( g_app.cfg.webdav.url ) );
-        break;
     case EDIT_WD_USER:
-        sv_strlcpy ( g_app.cfg.webdav.username, val, sizeof ( g_app.cfg.webdav.username ) );
-        break;
     case EDIT_WD_PASS:
-        sv_strlcpy ( g_app.cfg.webdav.password, val, sizeof ( g_app.cfg.webdav.password ) );
+        edit_webdav ( id, val );
         break;
     case EDIT_RC_REMOTE:
         sv_strlcpy ( g_app.cfg.rclone.remote, val, sizeof ( g_app.cfg.rclone.remote ) );
@@ -3123,6 +3187,7 @@ typedef struct WorkerJob
 {
     WorkerTask      task;
     SvConfig        cfg;
+    unsigned        wd_revision;
     SvSyncMode      sync_mode;
     SvCloudProvider sync_provider;
     char            str_arg[ SV_MAX_PATH ];
@@ -3158,6 +3223,8 @@ typedef struct WorkerResult
     bool               has_new_db;
     SvOAuthCloudConfig updated_oauth;
     SvWebDavConfig     previous_wd, paired_wd;
+    unsigned           wd_revision;
+    bool               wd_auth_error;
     SvCloudProvider    previous_primary;
     bool               previous_redundant;
     bool               has_oauth;
@@ -3449,7 +3516,7 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
             sv_launcher_free ( &job->launcher_copy );
         if ( job->custom_copy )
             sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
-        if ( job->task == WTASK_PAIR_WD )
+        if ( job->task == WTASK_PAIR_WD || job->task == WTASK_TEST_WD )
             SecureZeroMemory ( job, sizeof ( *job ) );
         free ( job );
         InterlockedDecrement ( &g_app.active_workers );
@@ -4002,6 +4069,7 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
     }
     else if ( job->task == WTASK_PAIR_WD )
     {
+        res->wd_revision        = job->wd_revision;
         res->previous_wd        = job->cfg.webdav;
         res->previous_primary   = job->cfg.active_cloud;
         res->previous_redundant = job->cfg.redundant_cloud_backup;
@@ -4009,7 +4077,12 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
     }
     else if ( job->task == WTASK_TEST_WD )
     {
-        res->ok = ( sv_webdav_test ( &job->cfg.webdav, res->msg, sizeof ( res->msg ) ) == SV_OK );
+        res->wd_revision        = job->wd_revision;
+        res->previous_primary   = job->cfg.active_cloud;
+        res->previous_redundant = job->cfg.redundant_cloud_backup;
+        SvStatus status = sv_webdav_test ( &job->cfg.webdav, res->msg, sizeof ( res->msg ) );
+        res->ok            = status == SV_OK;
+        res->wd_auth_error = status == SV_ERR_AUTH;
     }
     else if ( job->task == WTASK_TEST_RC )
     {
@@ -4118,7 +4191,7 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
         sv_launcher_free ( &job->launcher_copy );
     if ( job->custom_copy )
         sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
-    if ( job->task == WTASK_PAIR_WD )
+    if ( job->task == WTASK_PAIR_WD || job->task == WTASK_TEST_WD )
         SecureZeroMemory ( job, sizeof ( *job ) );
     free ( job );
 
@@ -4233,7 +4306,7 @@ static bool spawn_worker_job ( WorkerJob* job, const char* toast_msg )
             sv_launcher_free ( &job->launcher_copy );
         if ( job->custom_copy )
             sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
-        if ( job->task == WTASK_PAIR_WD )
+        if ( job->task == WTASK_PAIR_WD || job->task == WTASK_TEST_WD )
             SecureZeroMemory ( job, sizeof ( *job ) );
         free ( job );
         return false;
@@ -4350,7 +4423,12 @@ static void set_cloud_provider_enabled ( SvCloudProvider p, bool on )
         if ( !g_app.cfg.redundant_cloud_backup )
         {
             if ( p != SV_CLOUD_WEBDAV )
+            {
+                // A collapsed provider must not leave an invisible draft blocking sync.
+                g_app.wd_setup = false;
+                reset_webdav_edits ();
                 g_app.cfg.webdav.enabled = false;
+            }
             if ( p != SV_CLOUD_ONEDRIVE )
                 g_app.cfg.onedrive.enabled = false;
             if ( p != SV_CLOUD_GDRIVE )
@@ -4411,12 +4489,42 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         ReleaseSRWLockExclusive ( &g_app.db_lock );
         start_async_scan ( false, false, nullptr );
     }
+    else if ( res->task == WTASK_TEST_WD )
+    {
+        bool en = sv_i18n_get_lang () == SV_LANG_EN;
+        g_app.wd_testing = false;
+        if ( res->wd_revision != g_app.wd_revision || res->previous_primary != g_app.cfg.active_cloud
+             || res->previous_redundant != g_app.cfg.redundant_cloud_backup )
+        {
+            res->ok = false;
+            sv_strlcpy ( res->msg, en ? "Settings changed. Test again to save." : "设置已变更，请重新测试。", sizeof ( res->msg ) );
+        }
+        else if ( res->wd_auth_error )
+            g_app.wd_retry_after = GetTickCount64 () + 5000;
+        else if ( res->ok && ( webdav_changed () || g_app.wd_setup ) )
+        {
+            if ( sv_webdav_save_pair ( &g_app.cfg, &g_app.wd_draft, nullptr ) )
+            {
+                g_app.wd_setup = false;
+                reset_webdav_edits ();
+                anim_sync_cloud_targets ();
+                notify_agent_reload_async ();
+                sv_strlcpy ( res->msg, en ? "WebDAV verified and saved." : "WebDAV 已验证并保存。", sizeof ( res->msg ) );
+            }
+            else
+            {
+                res->ok = false;
+                sv_strlcpy ( res->msg, en ? "Could not save. Previous connection kept." : "保存失败，已保留原连接。", sizeof ( res->msg ) );
+            }
+        }
+    }
     else if ( res->task == WTASK_PAIR_WD )
     {
         bool en              = sv_i18n_get_lang () == SV_LANG_EN;
         g_app.pairing_webdav = false;
         if ( res->ok
-             && ( memcmp ( &g_app.cfg.webdav, &res->previous_wd, sizeof ( res->previous_wd ) )
+             && ( res->wd_revision != g_app.wd_revision
+                  || memcmp ( &g_app.cfg.webdav, &res->previous_wd, sizeof ( res->previous_wd ) )
                   || res->previous_primary != g_app.cfg.active_cloud
                   || res->previous_redundant != g_app.cfg.redundant_cloud_backup ) )
         {
@@ -4440,8 +4548,8 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         }
         if ( res->ok )
         {
-            g_app.wd_pass_revealed = false;
-            sync_edits_from_state ();
+            g_app.wd_setup = false;
+            reset_webdav_edits ();
             anim_sync_cloud_targets ();
             notify_agent_reload_async ();
         }
@@ -9408,6 +9516,9 @@ static void draw_tab_cloud (
             en_t = 1.0f;
 
         bool        wd_en      = sv_i18n_get_lang () == SV_LANG_EN;
+        bool        wd_open    = g_app.cfg.webdav.enabled || g_app.wd_setup;
+        bool        wd_pending = webdav_changed () || g_app.wd_setup;
+        bool        nutstore   = sv_webdav_is_jianguoyun ( g_app.wd_draft.url );
         const char* get_server = wd_en ? "Self-host" : "自行部署";
         const char* paste_link = g_app.pairing_webdav ? ( wd_en ? "Pairing…" : "正在配对…" )
                                                       : ( wd_en ? "Paste pairing link" : "粘贴配对链接" );
@@ -9436,7 +9547,7 @@ static void draw_tab_cloud (
         draw_cloud_progress ( pal, progress, SV_CLOUD_WEBDAV, bx, y, bw );
 
         // WebDAV server-rack vector icon
-        draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.webdav.enabled, PROV_ICON_WEBDAV );
+        draw_provider_icon_box ( bx + 20.0f, y + 20.0f, wd_open, PROV_ICON_WEBDAV );
 
         ui_draw_text (
             &g_app.ren,
@@ -9446,12 +9557,12 @@ static void draw_tab_cloud (
             y + 17.0f,
             84.0f,
             22.0f,
-            g_app.cfg.webdav.enabled ? pal->text_primary : pal->text_secondary,
+            wd_open ? pal->text_primary : pal->text_secondary,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
 
-        if ( !g_app.cfg.webdav.enabled )
+        if ( !wd_open )
         {
             const char* st = sv_tr ( STR_CLOUD_STATUS_DISABLED );
             draw_status_pill (
@@ -9466,7 +9577,7 @@ static void draw_tab_cloud (
                 pal->neutral_pill_bg
             );
         }
-        else if ( g_app.cfg.webdav.url[ 0 ] )
+        else if ( !wd_pending && g_app.cfg.webdav.url[ 0 ] )
         {
             const char* st = sv_tr ( STR_CLOUD_STATUS_CONFIGURED );
             draw_status_pill (
@@ -9483,7 +9594,7 @@ static void draw_tab_cloud (
         }
         else
         {
-            const char* st = sv_tr ( STR_CLOUD_STATUS_NOT_SETUP );
+            const char* st = wd_pending ? ( wd_en ? "Not saved" : "待验证" ) : sv_tr ( STR_CLOUD_STATUS_NOT_SETUP );
             draw_status_pill (
                 pal,
                 col_x + 88.0f,
@@ -9496,7 +9607,7 @@ static void draw_tab_cloud (
                 pal->warning_bg
             );
         }
-        draw_toggle ( pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.webdav.enabled, ACT_TOGGLE_WD, 0, nullptr );
+        draw_toggle ( pal, bx + bw - 60.0f, y + 30.0f, wd_open, ACT_TOGGLE_WD, 0, nullptr );
 
         float pair_x = bx + bw - ( pair_wrap ? 20.0f : 76.0f ) - pair_w;
         float pair_y = y + ( pair_wrap ? 74.0f : 24.0f );
@@ -9519,7 +9630,9 @@ static void draw_tab_cloud (
             nullptr
         );
         char wd_meta[ SV_MAX_PATH + 64 ];
-        if ( g_app.cfg.webdav.url[ 0 ] )
+        if ( wd_pending )
+            sv_strlcpy ( wd_meta, wd_en ? "Test to save this connection." : "测试通过后才会保存。", sizeof ( wd_meta ) );
+        else if ( g_app.cfg.webdav.url[ 0 ] )
         {
             snprintf ( wd_meta, sizeof ( wd_meta ), "%s", g_app.cfg.webdav.url );
         }
@@ -9598,6 +9711,9 @@ static void draw_tab_cloud (
                 chip_x += cw_p + 8.0f;
             }
 
+            if ( webdav_changed () )
+                draw_button ( pal, bx + bw - 102.0f, fy + 10.0f, 82.0f, 26.0f, wd_en ? "Undo" : "撤销修改",
+                              false, false, ACT_WD_REVERT, 0, nullptr );
             bool  vis_wd  = ( en_t > 0.65f ) && ( fy + 160.0f > clip_top ) && ( fy < clip_top + clip_h );
             float inner_w = bw - 40.0f;
             float col2_w  = ( inner_w - 12.0f ) * 0.5f;
@@ -9646,7 +9762,7 @@ static void draw_tab_cloud (
                 fy + 126.0f,
                 col2_w,
                 32.0f,
-                sv_tr ( STR_CLOUD_WD_USER_HINT ),
+                nutstore ? ( wd_en ? "Nutstore account" : "坚果云注册账号" ) : sv_tr ( STR_CLOUD_WD_USER_HINT ),
                 vis_wd
             );
 
@@ -9669,7 +9785,7 @@ static void draw_tab_cloud (
                 fy + 126.0f,
                 col2_w,
                 32.0f,
-                sv_tr ( STR_CLOUD_WD_PASS_HINT ),
+                nutstore ? ( wd_en ? "Nutstore app password" : "坚果云应用密码" ) : sv_tr ( STR_CLOUD_WD_PASS_HINT ),
                 vis_wd
             );
 
@@ -9679,7 +9795,10 @@ static void draw_tab_cloud (
             wchar_t     wd_ico = ( g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ) ? 0xE898 : 0xE895;
             float       w_wdl  = ui_icon_btn_w ( g_app.ren.tf_body_bold, sv_tr ( STR_CLOUD_DOWNLOAD_NOW ), 100.0f );
             float       w_wdu  = ui_icon_btn_w ( g_app.ren.tf_body_bold, wd_up, 100.0f );
-            float       w_wdt  = ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_CLOUD_TEST_CONN ), 20.0f, 80.0f );
+            const char* test_label = g_app.wd_testing ? ( wd_en ? "Testing…" : "测试中…" )
+                                   : wd_pending ? ( wd_en ? "Test & save" : "测试并保存" )
+                                                : sv_tr ( STR_CLOUD_TEST_CONN );
+            float       w_wdt  = ui_btn_w ( g_app.ren.tf_body, test_label, 20.0f, 80.0f );
             float       wdl_x  = bx + bw - w_wdl - 20.0f;
             float       wdu_x  = download_only ? wdl_x : wdl_x - 8.0f - w_wdu;
             float       wdt_x  = wdu_x - 8.0f - w_wdt;
@@ -9688,7 +9807,8 @@ static void draw_tab_cloud (
             ui_draw_text (
                 &g_app.ren,
                 g_app.ren.tf_caption,
-                sv_tr ( STR_CLOUD_WD_DPAPI_HINT ),
+                nutstore ? ( wd_en ? "Use an app password from Security." : "安全选项 → 第三方应用管理 → 生成密码" )
+                         : sv_tr ( STR_CLOUD_WD_DPAPI_HINT ),
                 bx + 38.0f,
                 fy + 174.0f,
                 fmaxf ( 120.0f, wdt_x - ( bx + 48.0f ) ),
@@ -9704,7 +9824,7 @@ static void draw_tab_cloud (
                 fy + 168.0f,
                 w_wdt,
                 32.0f,
-                sv_tr ( STR_CLOUD_TEST_CONN ),
+                test_label,
                 0,
                 0.0f,
                 0.0f,
@@ -10346,6 +10466,10 @@ static void draw_tab_settings ( const UiPalette* pal, float cx, float cy, float 
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
 
+    const char* guide_label = guide_text[ sv_i18n_get_lang () ].title;
+    float guide_w = ui_icon_btn_w ( g_app.ren.tf_body, guide_label, 108.0f );
+    draw_button_ex ( pal, sx + sw - guide_w, cy + 3.0f, guide_w, 32.0f, guide_label, 0xE897,
+                     0.0f, 0.0f, false, false, ACT_GUIDE_OPEN, 0, nullptr );
     int   set_hit_start                  = g_app.hit_count;
     float clip_top                       = cy + 44.0f;
     float clip_h                         = ch - 44.0f;
@@ -11179,6 +11303,23 @@ static void draw_restore_popover_overlay ( const UiPalette* pal )
     }
 }
 
+// Reuse the game library only while a guide page is sliding. The bitmap stays
+// on the render device. A failed copy simply falls back to drawing the library.
+static void capture_guide_backdrop ( ID2D1RenderTarget* rt )
+{
+    UiRenderer* r = &g_app.ren;
+    D2D1_BITMAP_PROPERTIES props = {
+        .pixelFormat = { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+        .dpiX = 96.0f * r->dpi_scale,
+        .dpiY = 96.0f * r->dpi_scale,
+    };
+    D2D1_SIZE_U size = { r->px_w, r->px_h };
+    UiBitmap* cache = &g_app.guide_backdrop;
+    if ( SUCCEEDED ( ID2D1RenderTarget_CreateBitmap ( rt, size, nullptr, 0, &props, &cache->bmp ) )
+         && FAILED ( ID2D1Bitmap_CopyFromRenderTarget ( cache->bmp, nullptr, rt, nullptr ) ) )
+        ui_bitmap_free ( cache );
+}
+
 void ui_app_on_paint ( void )
 {
     if ( !ui_renderer_begin ( &g_app.ren ) )
@@ -11191,6 +11332,20 @@ void ui_app_on_paint ( void )
     UiPalette pal_dark  = ui_get_palette ( true );
     UiPalette pal       = ui_lerp_palette ( &pal_light, &pal_dark, g_app.anim.theme_dark_t );
     float     w = g_app.win_w, h = g_app.win_h;
+
+    bool sliding = g_app.modal.kind == MODAL_GETTING_STARTED && g_app.modal.guide_t < 1.0f
+                && g_app.anim.modal_target > 0.5f && !g_app.toast_visible;
+    ID2D1RenderTarget* rt = (ID2D1RenderTarget*) g_app.ren.d2d_ctx;
+    if ( sliding && g_app.guide_backdrop.bmp )
+    {
+        ID2D1RenderTarget_DrawBitmap ( rt, g_app.guide_backdrop.bmp, nullptr, 1.0f,
+                                      D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr );
+        draw_modal_overlay ( &pal );
+        ui_renderer_end ( &g_app.ren );
+        return;
+    }
+    if ( !sliding && g_app.guide_backdrop.bmp )
+        ui_bitmap_free ( &g_app.guide_backdrop );
 
     // 1. Custom WinUI 3 TitleBar over Mica (40px height, focus-aware)
     float        ft     = g_app.anim.win_focus_t;
@@ -11464,6 +11619,9 @@ void ui_app_on_paint ( void )
             draw_restore_popover_overlay ( &pal );
     }
 
+    if ( sliding )
+        capture_guide_backdrop ( rt );
+
     // 3b. Unified In-App Direct2D Fluent Modal Dialog Layer
     if ( g_app.modal.kind != MODAL_NONE )
     {
@@ -11596,6 +11754,12 @@ static void open_modal_dialog ( ModalKind kind )
     g_app.anim.toggle_init[ 16 ] = false;
     if ( g_app.focused_edit >= 0 )
         set_focused_edit ( -1 );
+    if ( kind == MODAL_GETTING_STARTED )
+    {
+        g_app.modal.guide_page = g_app.modal.guide_previous = 0;
+        g_app.modal.guide_from = 0.0f;
+        g_app.modal.guide_t    = 1.0f;
+    }
     g_app.modal.kind        = kind;
     g_app.anim.modal_target = 1.0f;
     if ( !anim_system_enabled () )
@@ -11685,7 +11849,7 @@ static bool show_server_package ( const wchar_t* file )
 static void offer_webdav_pair ( const char* text )
 {
     bool en = sv_i18n_get_lang () == SV_LANG_EN;
-    if ( g_app.pairing_webdav || g_app.prog_task_active > 0 )
+    if ( g_app.pairing_webdav || g_app.wd_testing || g_app.prog_task_active > 0 )
     {
         show_toast ( 0, en ? "Wait for the current task to finish." : "请等当前任务完成后再配对。" );
         return;
@@ -11743,6 +11907,15 @@ static void close_modal_dialog ( void )
         return;
     if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
         SecureZeroMemory ( g_app.modal.pair_link, sizeof ( g_app.modal.pair_link ) );
+    if ( g_app.modal.kind == MODAL_GETTING_STARTED && !g_app.cfg.guide_seen )
+    {
+        g_app.cfg.guide_seen = true;
+        if ( !sv_config_save ( &g_app.cfg, nullptr ) )
+        {
+            g_app.cfg.guide_seen = false;
+            show_toast ( 2, sv_i18n_get_lang () == SV_LANG_ZH_CN ? "无法记住引导状态。" : "Could not save the guide status." );
+        }
+    }
     g_app.anim.modal_target = 0.0f;
     if ( !anim_system_enabled () )
     {
@@ -11759,6 +11932,143 @@ static void close_modal_dialog ( void )
     {
         anim_kick ();
     }
+}
+
+static float guide_position ( void )
+{
+    const ModalState* m = &g_app.modal;
+    return m->guide_from + ( (float) m->guide_page - m->guide_from ) * anim_ease_out_cubic ( m->guide_t );
+}
+
+static void select_guide_page ( int page )
+{
+    ModalState* m = &g_app.modal;
+    if ( m->kind != MODAL_GETTING_STARTED || g_app.anim.modal_target < 0.5f || page < 0 || page == m->guide_page )
+        return;
+    if ( page >= GUIDE_PAGES )
+        close_modal_dialog ();
+    else
+    {
+        // Retarget from the interpolated position, including rapid clicks.
+        m->guide_from     = guide_position ();
+        m->guide_previous = m->guide_page;
+        m->guide_page     = page;
+        m->guide_t        = anim_system_enabled () ? 0.0f : 1.0f;
+        m->guide_started  = anim_now_s ();
+        if ( m->guide_t < 1.0f )
+            anim_kick ();
+    }
+    InvalidateRect ( g_app.hwnd, nullptr, FALSE );
+}
+
+static void guide_label (
+    IDWriteTextFormat* font, const char* text, float x, float y, float width, float height, D2D1_COLOR_F color
+)
+{
+    ui_draw_text ( &g_app.ren, font, text, x, y, width, height, color, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   DWRITE_PARAGRAPH_ALIGNMENT_NEAR );
+}
+
+static void draw_guide_content (
+    const UiPalette* pal, const GuidePage* page, float x, float y, float width, float height, float opacity
+)
+{
+    if ( opacity <= 0.001f )
+        return;
+    UiRenderer* r = &g_app.ren;
+    D2D1_COLOR_F title = pal->text_primary, body = pal->text_secondary, number = pal->accent, circle = pal->badge_bg;
+    title.a  *= opacity;
+    body.a   *= opacity;
+    number.a *= opacity;
+    circle.a *= opacity;
+    guide_label ( r->tf_title, page->title, x, y + 27.0f, width, 38.0f, title );
+    float row = ( height - 78.0f ) / 3.0f;
+    for ( int i = 0; i < 3; ++i )
+    {
+        float top = y + 77.0f + i * row;
+        const char step[] = { (char) ( '1' + i ), 0 };
+        ui_fill_circle ( r, x + 12.0f, top + 11.0f, 12.0f, circle );
+        ui_draw_text ( r, r->tf_caption_bold, step, x, top - 1.0f, 24.0f, 24.0f, number,
+                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        guide_label ( r->tf_heading, page->rows[ i ].action, x + 37.0f, top, width - 37.0f, 24.0f, title );
+        guide_label ( r->tf_body, page->rows[ i ].detail, x + 37.0f, top + 27.0f, width - 37.0f, row - 30.0f, body );
+    }
+}
+
+static void draw_getting_started (
+    const UiPalette* pal, float x, float y, float w, float h, float opacity, bool interactive
+)
+{
+    static const wchar_t icons[ GUIDE_PAGES ] = { 0xE7FC, 0xE74E, 0xE895, 0xE81C, 0xE753, 0xE774 };
+    const GuideText* text = &guide_text[ sv_i18n_get_lang () ];
+    const ModalState* m = &g_app.modal;
+    UiRenderer* r = &g_app.ren;
+    float side = 194.0f, content_h = h - 62.0f;
+    float step = ( content_h - 120.0f ) / GUIDE_PAGES;
+    float pos = guide_position ();
+    float top = y + 63.0f;
+    D2D1_COLOR_F panel = pal->badge_bg;
+    panel.a *= 0.34f * opacity;
+    ui_push_clip ( r, x, y, side, content_h );
+    ui_fill_round_rect ( r, x, y, w, h, 12.0f, panel );
+    ui_pop_clip ( r );
+    ui_draw_line ( r, x + side, y + 1.0f, x + side, y + content_h, pal->divider, 1.0f );
+    guide_label ( r->tf_heading, text->title, x + 22.0f, y + 24.0f, side - 28.0f, 26.0f, pal->text_primary );
+    float selected_y = top + pos * step;
+    ui_fill_round_rect ( r, x + 11.0f, selected_y, side - 22.0f, 36.0f, 6.0f, pal->badge_bg );
+    ui_fill_round_rect ( r, x + 11.0f, selected_y + 9.0f, 3.0f, 18.0f, 1.5f, pal->accent );
+    for ( int i = 0; i < GUIDE_PAGES; ++i )
+    {
+        float row_y = top + i * step;
+        if ( i != m->guide_page && interactive && is_hovered_raw ( x + 11.0f, row_y, side - 22.0f, 36.0f ) )
+            ui_fill_round_rect ( r, x + 11.0f, row_y, side - 22.0f, 36.0f, 6.0f, pal->nav_hover );
+        D2D1_COLOR_F color = ui_lerp_color ( pal->text_secondary, pal->accent, 1.0f - fabsf ( pos - (float) i ) );
+        ui_draw_icon ( r, icons[ i ], x + 21.0f, row_y, 24.0f, 36.0f, color );
+        ui_draw_text ( r, r->tf_body_bold, text->pages[ i ].section, x + 54.0f, row_y, side - 68.0f, 36.0f,
+                       color, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        if ( interactive )
+            add_hit ( x + 11.0f, row_y, side - 22.0f, 36.0f, ACT_GUIDE_PAGE, i, nullptr );
+    }
+    char count[ 24 ];
+    snprintf ( count, sizeof ( count ), "%d / %d", m->guide_page + 1, GUIDE_PAGES );
+    float line_y = y + content_h - 30.0f;
+    ui_draw_text ( r, r->tf_caption_bold, count, x + 22.0f, line_y - 10.0f, 44.0f, 20.0f, pal->text_secondary,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+    ui_fill_round_rect ( r, x + 68.0f, line_y - 2.0f, side - 90.0f, 4.0f, 2.0f, pal->ctrl_border );
+    ui_fill_round_rect ( r, x + 68.0f, line_y - 2.0f, ( side - 90.0f ) * ( pos + 1.0f ) / GUIDE_PAGES,
+                         4.0f, 2.0f, pal->accent );
+
+    float dir = m->guide_page < m->guide_previous ? -1.0f : 1.0f;
+    float leave = fminf ( 1.0f, m->guide_t / 0.38f );
+    float enter = anim_ease_out_cubic ( ( m->guide_t - 0.20f ) / 0.80f );
+    float left = x + side + 30.0f, width = w - side - 64.0f;
+    ui_push_clip ( r, x + side + 3.0f, y + 10.0f, w - side - 14.0f, content_h - 12.0f );
+    if ( leave < 1.0f )
+        draw_guide_content ( pal, &text->pages[ m->guide_previous ], left - dir * 10.0f * leave,
+                             y, width, content_h, ( 1.0f - leave ) * opacity );
+    draw_guide_content ( pal, &text->pages[ m->guide_page ], left + dir * 16.0f * ( 1.0f - enter ),
+                         y, width, content_h, enter * opacity );
+    ui_pop_clip ( r );
+
+    float by = y + h - 47.0f, right = x + w - 20.0f;
+    bool last = m->guide_page == GUIDE_PAGES - 1;
+    if ( !g_app.cfg.guide_seen && !last )
+    {
+        float skip_w = ui_btn_w ( r->tf_body, text->skip, 22.0f, 84.0f );
+        bool hover = interactive && is_hovered_raw ( x + 12.0f, by, skip_w, 32.0f );
+        if ( hover )
+            ui_fill_round_rect ( r, x + 12.0f, by, skip_w, 32.0f, 5.0f, pal->nav_hover );
+        ui_draw_text ( r, r->tf_body, text->skip, x + 12.0f, by, skip_w, 32.0f,
+                       hover ? pal->text_primary : pal->text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        if ( interactive )
+            add_hit ( x + 12.0f, by, skip_w, 32.0f, ACT_MODAL_CLOSE, 0, nullptr );
+    }
+    if ( m->guide_page > 0 )
+        draw_button ( pal, right - 220.0f, by, 100.0f, 32.0f, text->previous, false, false,
+                      ACT_GUIDE_PAGE, m->guide_page - 1, nullptr );
+    draw_button ( pal, right - 110.0f, by, 110.0f, 32.0f, last ? text->finish : text->next,
+                  true, false, ACT_GUIDE_PAGE, m->guide_page + 1, nullptr );
 }
 
 static void draw_modal_overlay ( const UiPalette* pal )
@@ -11785,7 +12095,12 @@ static void draw_modal_overlay ( const UiPalette* pal )
 
     float mw = 464.0f;
     float mh = 236.0f;
-    if ( g_app.modal.kind == MODAL_GAME_DETAILS )
+    if ( g_app.modal.kind == MODAL_GETTING_STARTED )
+    {
+        mw = fminf ( 756.0f, w - 40.0f );
+        mh = fminf ( 454.0f, h - 36.0f );
+    }
+    else if ( g_app.modal.kind == MODAL_GAME_DETAILS )
     {
         mw = fminf ( 560.0f, w - 40.0f );
         mh = 414.0f;
@@ -11877,7 +12192,13 @@ static void draw_modal_overlay ( const UiPalette* pal )
     if ( interactive )
         add_hit ( xbtn_x, xbtn_y, 30.0f, 30.0f, ACT_MODAL_CLOSE, 0, nullptr );
 
-    if ( g_app.modal.kind == MODAL_GAME_DETAILS )
+    if ( g_app.modal.kind == MODAL_GETTING_STARTED )
+    {
+        draw_getting_started ( pal, mx, my, mw, mh, t, interactive );
+        if ( !interactive )
+            g_app.hit_count = 0;
+    }
+    else if ( g_app.modal.kind == MODAL_GAME_DETAILS )
     {
         int                   det_idx = find_detected_idx_by_id ( g_app.modal.game_id );
         const SvDetectedGame* dg      = ( det_idx >= 0 ) ? &g_app.detected[ det_idx ] : nullptr;
@@ -12606,9 +12927,7 @@ static void sync_edits_from_state ( void )
     set_edit_text_utf8 ( EDIT_CUSTOM_PATH, g_app.custom_path );
     set_edit_text_utf8 ( EDIT_CUSTOM_REG, g_app.custom_reg );
     set_edit_text_utf8 ( EDIT_CUSTOM_POSTER, g_app.custom_poster );
-    set_edit_text_utf8 ( EDIT_WD_URL, g_app.cfg.webdav.url );
-    set_edit_text_utf8 ( EDIT_WD_USER, g_app.cfg.webdav.username );
-    set_edit_text_utf8 ( EDIT_WD_PASS, g_app.cfg.webdav.password );
+    // WebDAV has a separate, uncommitted editor.
     set_edit_text_utf8 ( EDIT_RC_REMOTE, g_app.cfg.rclone.remote );
     set_edit_text_utf8 ( EDIT_RC_CONFIG, g_app.cfg.rclone.config_path );
     set_edit_text_utf8 ( EDIT_OD_CID, g_app.cfg.onedrive.client_id );
@@ -12658,7 +12977,7 @@ static void commit_edit_focus_loss ( int prev_idx )
         get_edit_text_utf8 ( EDIT_BACKUP_DIR, path, sizeof ( path ) );
         commit_backup_directory ( path );
     }
-    else if ( id >= EDIT_WD_URL && id <= EDIT_GD_FOLDER )
+    else if ( id > EDIT_WD_PASS && id <= EDIT_GD_FOLDER )
     {
         sv_config_save ( &g_app.cfg, nullptr );
         if ( id == EDIT_RC_CONFIG )
@@ -12934,6 +13253,7 @@ static void execute_modal_confirm ( void )
         WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( *job ) );
         if ( !job )
             return;
+        job->wd_revision = g_app.wd_revision;
         job->task = WTASK_PAIR_WD;
         job->cfg  = g_app.cfg;
         sv_strlcpy ( job->str_arg, g_app.modal.pair_link, sizeof ( job->str_arg ) );
@@ -12974,6 +13294,13 @@ static void open_game_details_for_id ( const char* game_id, int det_hint )
 
 static void execute_hit ( const HitBox* hb )
 {
+    if ( ( hb->act == ACT_DOWNLOAD_WD || hb->act == ACT_SYNC_WD || hb->act == ACT_SYNC_ALL_NOW
+           || hb->act == ACT_RUN_SCHED_NOW ) && ( webdav_changed () || g_app.wd_setup || g_app.wd_testing || g_app.pairing_webdav ) )
+    {
+        show_toast ( 0, sv_i18n_get_lang () == SV_LANG_EN ? "Verify or undo the WebDAV changes first."
+                                                         : "请先验证 WebDAV，或撤销修改。" );
+        return;
+    }
     switch ( hb->act )
     {
     case ACT_NAV_TAB:
@@ -13213,6 +13540,12 @@ static void execute_hit ( const HitBox* hb )
         {
             open_game_details_for_id ( hb->str_arg, hb->idx );
         }
+        break;
+    case ACT_GUIDE_OPEN:
+        open_modal_dialog ( MODAL_GETTING_STARTED );
+        break;
+    case ACT_GUIDE_PAGE:
+        select_guide_page ( hb->idx );
         break;
     case ACT_MODAL_BACKDROP_CLOSE:
     case ACT_MODAL_CLOSE:
@@ -13835,14 +14168,17 @@ static void execute_hit ( const HitBox* hb )
         int p = hb->idx;
         if ( p >= 0 && p < 4 )
         {
-            sv_strlcpy ( g_app.cfg.webdav.url, kUrls[ p ], sizeof ( g_app.cfg.webdav.url ) );
-            sv_config_save ( &g_app.cfg, nullptr );
-            sync_edits_from_state ();
-            set_focused_edit ( EDIT_WD_URL - EDIT_SEARCH );
-            show_toast ( 0, "已填入预设地址模板，请按需修改后点击「测试连接」" );
+            if ( g_app.pairing_webdav )
+                break;
+            set_edit_text_utf8 ( EDIT_WD_URL, kUrls[ p ] );
+            apply_edit_change ( EDIT_WD_URL );
+            set_focused_edit ( ( p == 0 ? EDIT_WD_USER : EDIT_WD_URL ) - EDIT_SEARCH );
         }
         break;
     }
+    case ACT_WD_REVERT:
+        reset_webdav_edits ();
+        break;
     case ACT_TOGGLE_WD_PASS_VIS:
         g_app.wd_pass_revealed = !g_app.wd_pass_revealed;
         break;
@@ -14154,19 +14490,39 @@ static void execute_hit ( const HitBox* hb )
         }
         break;
     case ACT_TOGGLE_WD:
-        set_cloud_provider_enabled ( SV_CLOUD_WEBDAV, !g_app.cfg.webdav.enabled );
-        sv_config_save ( &g_app.cfg, nullptr );
-        notify_agent_reload_async ();
+        if ( g_app.pairing_webdav || g_app.wd_testing )
+            break;
+        reset_webdav_edits ();
+        if ( g_app.wd_setup || ( !g_app.cfg.webdav.enabled && !g_app.cfg.webdav.url[ 0 ] ) )
+            g_app.wd_setup = !g_app.wd_setup;
+        else
+        {
+            SvCloudProvider primary = g_app.cfg.active_cloud;
+            set_cloud_provider_enabled ( SV_CLOUD_WEBDAV, !g_app.cfg.webdav.enabled );
+            if ( g_app.cfg.redundant_cloud_backup && g_app.cfg.webdav.enabled && primary != SV_CLOUD_NONE )
+                g_app.cfg.active_cloud = primary;
+            sv_config_save ( &g_app.cfg, nullptr );
+            notify_agent_reload_async ();
+        }
         anim_sync_cloud_targets ();
         break;
     case ACT_TEST_WD:
-        sv_config_save ( &g_app.cfg, nullptr );
-        start_simple_task ( WTASK_TEST_WD, "正在测试 WebDAV 连接..." );
+    {
+        if ( g_app.wd_testing || g_app.pairing_webdav || GetTickCount64 () < g_app.wd_retry_after )
+            break;
+        WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
+        if ( !job )
+            break;
+        job->task        = WTASK_TEST_WD;
+        job->cfg         = g_app.cfg;
+        job->cfg.webdav  = g_app.wd_draft;
+        job->wd_revision = g_app.wd_revision;
+        g_app.wd_retry_after = GetTickCount64 () + 1000;
+        g_app.wd_testing = spawn_worker_job ( job, nullptr );
         break;
+    }
     case ACT_SYNC_WD:
     {
-        set_cloud_provider_enabled ( SV_CLOUD_WEBDAV, true );
-        sv_config_save ( &g_app.cfg, nullptr );
         WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
         if ( !job )
             break;
@@ -14658,7 +15014,7 @@ bool ui_app_create ( HWND hwnd )
     g_app.selected_restore_version     = -1;
     g_app.selected_restore_ver_id[ 0 ] = '\0';
 
-    sv_config_load ( &g_app.cfg, nullptr );
+    bool show_guide = sv_config_load ( &g_app.cfg, nullptr ) && !g_app.cfg.guide_seen;
     sv_launcher_init ( &g_app.launcher );
     sv_gamedb_init ( &g_app.db );
     sv_gamedb_load ( &g_app.db, g_app.cfg.db_path );
@@ -14678,6 +15034,7 @@ bool ui_app_create ( HWND hwnd )
     apply_language_live ( sv_i18n_from_code ( g_app.cfg.language ), false );
     g_app.has_app_icon = ui_load_app_icon_bitmap ( &g_app.ren, &g_app.app_icon_bmp );
 
+    reset_webdav_edits ();
     sync_edits_from_state ();
     anim_init_from_state ();
     g_app.win_active            = true;
@@ -14695,6 +15052,9 @@ bool ui_app_create ( HWND hwnd )
         g_app.anim.open_enter_t      = 1.0f;
         g_app.anim.open_enter_active = false;
     }
+
+    if ( show_guide )
+        open_modal_dialog ( MODAL_GETTING_STARTED );
 
     // Non-blocking startup: load existing backups right away & scan games asynchronously!
     reload_backups_and_sync_state_ex ( false );
@@ -14729,6 +15089,7 @@ void ui_app_destroy ( void )
     }
     free_poster_cache ();
     ui_bitmap_free ( &g_app.app_icon_bmp );
+    ui_bitmap_free ( &g_app.guide_backdrop );
     free ( g_app.log_cache );
     g_app.log_cache = nullptr;
     free ( g_app.display_order );
@@ -14747,6 +15108,7 @@ void ui_app_destroy ( void )
 
 void ui_app_on_resize ( UINT px_w, UINT px_h, float dpi_scale )
 {
+    ui_bitmap_free ( &g_app.guide_backdrop );
     g_app.win_w = (float) px_w / dpi_scale;
     g_app.win_h = (float) px_h / dpi_scale;
     ui_renderer_resize ( &g_app.ren, px_w, px_h, dpi_scale );
@@ -14859,6 +15221,19 @@ void ui_app_on_key_down ( WPARAM vk )
 {
     if ( g_app.modal.kind != MODAL_NONE )
     {
+        if ( g_app.modal.kind == MODAL_GETTING_STARTED && vk != VK_ESCAPE )
+        {
+            int page = g_app.modal.guide_page;
+            if ( vk == VK_LEFT || vk == VK_UP || vk == VK_PRIOR )
+                select_guide_page ( page - 1 );
+            else if ( vk == VK_RETURN || vk == VK_SPACE )
+                select_guide_page ( page + 1 );
+            else if ( ( vk == VK_RIGHT || vk == VK_DOWN || vk == VK_NEXT ) && page + 1 < GUIDE_PAGES )
+                select_guide_page ( page + 1 );
+            else if ( vk == VK_HOME || vk == VK_END )
+                select_guide_page ( vk == VK_HOME ? 0 : GUIDE_PAGES - 1 );
+            return;
+        }
         if ( vk == VK_ESCAPE )
         {
             close_modal_dialog ();
@@ -15210,6 +15585,14 @@ void ui_app_on_activate ( bool active )
 
 void ui_app_on_minimized ( void )
 {
+    ui_bitmap_free ( &g_app.guide_backdrop );
+    if ( g_app.modal.kind == MODAL_GETTING_STARTED )
+    {
+        g_app.modal.guide_t = 1.0f;
+        g_app.anim.modal_t = g_app.anim.modal_target;
+        if ( g_app.anim.modal_target < 0.5f )
+            g_app.modal.kind = MODAL_NONE;
+    }
     if ( g_app.anim.timer_running && g_app.hwnd )
     {
         KillTimer ( g_app.hwnd, TIMER_ANIM );

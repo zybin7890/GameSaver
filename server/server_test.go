@@ -83,6 +83,41 @@ func (a *app) device(t *testing.T, vault string) login {
 	check(t, a.request(login{}, "POST", "api/v1/pair", body), 403)
 	return c
 }
+func TestNamedWebDAVAccount(t *testing.T) {
+	a := fixture(t)
+	for _, name := range []string{"", "../test", "gs-111111111111111111111111", "device:pass", "UPPER"} {
+		if _, err := createUser(a.data, "mine", name); err == nil {
+			t.Error("accepted invalid username")
+		}
+	}
+	if _, err := createUser(a.data, "../outside", "player"); err == nil {
+		t.Fatal("accepted invalid vault")
+	}
+	pw, err := createUser(a.data, "mine", "player")
+	if err != nil || !validPasscode.MatchString(pw) {
+		t.Fatal("account generation failed", err)
+	}
+	if _, err := createUser(a.data, "mine", "player"); err == nil {
+		t.Fatal("replaced an existing account")
+	}
+	data, err := os.ReadFile(filepath.Join(a.data, "devices", "player.json"))
+	var devices bytes.Buffer
+	if err != nil || bytes.Contains(data, []byte(pw)) || listDevices(a.data, &devices) != nil ||
+		!strings.Contains(devices.String(), "player\tmine\t") || strings.Contains(devices.String(), pw) {
+		t.Fatal("invalid credential storage or device listing")
+	}
+	cred := login{"player", pw}
+	paired := a.device(t, "mine")
+	check(t, a.request(cred, "PUT", "dav/test.sav", "data"), 201)
+	check(t, a.request(paired, "GET", "dav/test.sav", ""), 200)
+	check(t, a.request(a.device(t, "another"), "GET", "dav/test.sav", ""), 404)
+	if err := revoke(a.data, "player"); err != nil {
+		t.Fatal(err)
+	}
+	check(t, a.request(cred, "PROPFIND", "dav/", ""), 401)
+	check(t, a.request(paired, "GET", "dav/test.sav", ""), 200)
+}
+
 func TestPairOnceEvenWhenSimultaneous(t *testing.T) {
 	a := fixture(t)
 	check(t, a.request(login{}, "POST", "api/v1/pair", a.issue(t, "mine", time.Now().Add(-11*time.Minute))), 403)

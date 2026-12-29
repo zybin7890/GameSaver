@@ -1,4 +1,4 @@
-﻿#define AppVersion "1.5.0"
+﻿#define AppVersion "1.5.1"
 [Setup]
 AppId={{1A20E39B-B73C-45C1-800C-58B1D9B49151}
 AppName=Game Saver

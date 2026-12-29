@@ -24,7 +24,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 )
 
-const version = "1.5.0"
+const version = "1.5.1"
 const defaultState = "/var/lib/gamesaver-server"
 
 var pathPart = regexp.MustCompile("^[A-Za-z0-9_-]+$")
@@ -142,7 +142,7 @@ func start(data, public, listen string, automatic bool, reserveMiB uint64) error
 
 func command(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: gamesaver-server serve | pair [--vault NAME] | devices | revoke DEVICE | version")
+		return errors.New("usage: gamesaver-server serve | pair [--vault NAME] | user [--vault NAME] USER | devices | revoke DEVICE | version")
 	}
 	if args[0] == "version" {
 		fmt.Println(version)
@@ -191,6 +191,20 @@ func command(args []string) error {
 		}
 		fmt.Println(link)
 		return nil
+	case "user":
+		vault := flags.String("vault", "main", "storage shared with devices in this vault")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 1 {
+			return errors.New("expected one user name")
+		}
+		passcode, err := createUser(*data, *vault, flags.Arg(0))
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Println(passcode)
+		return err
 	case "devices":
 		if err := flags.Parse(args[1:]); err != nil {
 			return err

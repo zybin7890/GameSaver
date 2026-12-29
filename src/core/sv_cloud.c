@@ -1217,16 +1217,60 @@ static void url_decode_inplace ( char* s )
     *w = '\0';
 }
 
+// Use the same URL parser as the transport. A port or scheme change also
+// crosses a credential boundary, even when the hostname stays the same.
+typedef struct DavOrigin
+{
+    wchar_t host[ 256 ];
+    INTERNET_SCHEME scheme;
+    INTERNET_PORT   port;
+} DavOrigin;
+
+static bool dav_origin ( const char* url, DavOrigin* origin )
+{
+    if ( !url || !url[ 0 ] || strpbrk ( url, "\\\r\n\t?#" ) )
+        return false;
+    wchar_t wide[ 512 ];
+    if ( !MultiByteToWideChar ( CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, wide, 512 ) )
+        return false;
+    URL_COMPONENTS uc   = { 0 };
+    uc.dwStructSize     = sizeof ( uc );
+    uc.lpszHostName     = origin->host;
+    uc.dwHostNameLength = _countof ( origin->host );
+    if ( !WinHttpCrackUrl ( wide, 0, ICU_REJECT_USERPWD, &uc ) || !uc.dwHostNameLength || !uc.nPort
+         || ( uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS )
+         || wcspbrk ( origin->host, L" @" ) )
+        return false;
+    origin->scheme = uc.nScheme;
+    origin->port   = uc.nPort;
+    return true;
+}
+
+bool sv_webdav_same_origin ( const char* a, const char* b )
+{
+    DavOrigin x, y;
+    return dav_origin ( a, &x ) && dav_origin ( b, &y ) && x.scheme == y.scheme && x.port == y.port
+        && CompareStringOrdinal ( x.host, -1, y.host, -1, TRUE ) == CSTR_EQUAL;
+}
+
+bool sv_webdav_is_jianguoyun ( const char* url )
+{
+    return sv_webdav_same_origin ( url, "https://dav.jianguoyun.com/" );
+}
+
 static bool build_basic_auth ( const char* user, const char* pass, char* out_hdr, size_t cap )
 {
     char raw[ 512 ];
-    snprintf ( raw, sizeof ( raw ), "%s:%s", user ? user : "", pass ? pass : "" );
-    char* b64 = sv_base64_encode ( (const uint8_t*) raw, strlen ( raw ), false );
+    int n = snprintf ( raw, sizeof ( raw ), "%s:%s", user ? user : "", pass ? pass : "" );
+    char* b64 = n > 0 && (size_t) n < sizeof ( raw )
+                    ? sv_base64_encode ( (const uint8_t*) raw, (size_t) n, false ) : nullptr;
+    SecureZeroMemory ( raw, sizeof ( raw ) );
     if ( !b64 )
         return false;
-    snprintf ( out_hdr, cap, "Basic %s", b64 );
+    n = snprintf ( out_hdr, cap, "Basic %s", b64 );
+    SecureZeroMemory ( b64, strlen ( b64 ) );
     free ( b64 );
-    return true;
+    return n > 0 && (size_t) n < cap;
 }
 
 static void extract_oauth_error ( const char* body, int status_code, char* err_buf, size_t err_cap )
@@ -2034,7 +2078,7 @@ static void rclone_quote_arg ( const char* s, char* out, size_t cap )
 
 static SvStatus webdav_mkcol ( const SvWebDavConfig* wd, const char* rel_dir )
 {
-    char auth[ 512 ], url[ 1024 ];
+    char auth[ 544 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     join_url ( wd->url, rel_dir, url, sizeof ( url ) );
@@ -2047,8 +2091,8 @@ static SvStatus webdav_mkcol ( const SvWebDavConfig* wd, const char* rel_dir )
     }
     int sc = resp.status_code;
     sv_http_response_free ( &resp );
-    // 201 Created, 405 Method Not Allowed (already exists), 301/200 OK
-    if ( sc == 201 || sc == 405 || sc == 200 || sc == 301 || sc == 204 )
+    // Some servers use 405 when a collection already exists.
+    if ( sc == 201 || sc == 405 || sc == 200 || sc == 204 )
         return SV_OK;
     if ( sc == 401 || sc == 403 )
         return SV_ERR_AUTH;
@@ -2788,9 +2832,18 @@ bool sv_webdav_pair_base ( const char* link, char* base, size_t cap )
     return true;
 }
 
+// A reverse proxy can answer PROPFIND with an HTTP 200 sign-in page. Saving
+// that address would replace a working login without reaching a DAV server.
+static bool dav_multistatus ( const SvHttpResponse* response )
+{
+    const char* xml = response->body;
+    return xml && sv_strcasestr ( xml, "DAV:" )
+        && ( sv_strcasestr ( xml, ":multistatus" ) || sv_strcasestr ( xml, "<multistatus" ) );
+}
+
 SvStatus sv_webdav_pair ( const char* link, SvWebDavConfig* out, char* msg, size_t cap )
 {
-    char base[ 512 ], endpoint[ 560 ], body[ 80 ], auth[ 512 ] = "";
+    char base[ 512 ], endpoint[ 560 ], body[ 80 ], auth[ 544 ] = "";
     bool en = sv_i18n_get_lang () == SV_LANG_EN;
     if ( !out || !sv_webdav_pair_base ( link, base, sizeof ( base ) ) )
     {
@@ -2844,7 +2897,7 @@ SvStatus sv_webdav_pair ( const char* link, SvWebDavConfig* out, char* msg, size
     {
         SvHttpHeader headers[] = { { "Authorization", auth }, { "Depth", "0" } };
         ok                     = sv_http_fixed_request ( "PROPFIND", candidate.url, headers, 2, nullptr, 0, &resp );
-        if ( ok && resp.status_code == 207 && resp.body && sv_strcasestr ( resp.body, "multistatus" ) )
+        if ( ok && resp.status_code == 207 && dav_multistatus ( &resp ) )
         {
             *out   = candidate;
             status = SV_OK;
@@ -2882,47 +2935,84 @@ bool sv_webdav_save_pair ( SvConfig* cfg, const SvWebDavConfig* wd, const char* 
 
 SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_cap )
 {
-    if ( !wd || !wd->url[ 0 ] )
+    bool en = sv_i18n_get_lang () == SV_LANG_EN;
+    DavOrigin origin;
+    const char* invalid = nullptr;
+    if ( !wd || !dav_origin ( wd->url, &origin ) )
+        invalid = en ? "Enter a WebDAV URL without login details or query parameters."
+                     : "请填写 WebDAV 地址，账号和密码分开填，地址不要带参数。";
+    else if ( !wd->username[ 0 ] || !wd->password[ 0 ] || strchr ( wd->username, ':' ) )
+        invalid = sv_webdav_is_jianguoyun ( wd->url )
+                    ? ( en ? "Enter your Nutstore account and app password." : "请填写坚果云账号和应用密码。" )
+                    : ( en ? "Enter the WebDAV username and password." : "请填写 WebDAV 用户名和密码。" );
+    if ( invalid )
     {
         if ( msg_buf )
-            sv_strlcpy ( msg_buf, "WebDAV URL 为空", msg_cap );
+            sv_strlcpy ( msg_buf, invalid, msg_cap );
         return SV_ERR_INVALID;
     }
-    char auth[ 512 ];
+
+    char auth[ 544 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
-    SvHttpHeader   hdrs[ 2 ] = { { "Authorization", auth }, { "Depth", "0" } };
-    SvHttpResponse resp;
-    if ( !sv_http_request ( "PROPFIND", wd->url, hdrs, 2, nullptr, 0, &resp ) )
+    SvHttpHeader hdrs[] = { { "Authorization", auth }, { "Depth", "0" } };
+    int sc = 0;
+    bool verified = false;
+    for ( int attempt = 0; attempt < 2; ++attempt )
     {
-        if ( msg_buf )
-            sv_strlcpy ( msg_buf, resp.error_msg, msg_cap );
-        sv_http_response_free ( &resp );
-        return SV_ERR_NET;
-    }
-    int sc = resp.status_code;
-    sv_http_response_free ( &resp );
-    if ( sc == 404 )
-    {
-        webdav_ensure_path ( wd, "" );
-        if ( webdav_mkcol ( wd, "" ) == SV_OK )
+        SvHttpResponse resp;
+        if ( !sv_http_fixed_request ( "PROPFIND", wd->url, hdrs, 2, nullptr, 0, &resp ) )
         {
             if ( msg_buf )
-                sv_strlcpy ( msg_buf, "WebDAV 原生连接成功（已自动创建远程目录）", msg_cap );
-            SV_LOG_INFO ( "云同步", "WebDAV 原生连接测试成功并自动创建远程目录: %s", wd->url );
-            return SV_OK;
+                sv_strlcpy ( msg_buf, resp.error_msg, msg_cap );
+            sv_http_response_free ( &resp );
+            SecureZeroMemory ( auth, sizeof ( auth ) );
+            return SV_ERR_NET;
+        }
+        sc = resp.status_code;
+        verified = ( sc == 207 || sc == 200 ) && dav_multistatus ( &resp );
+        sv_http_response_free ( &resp );
+        if ( sc != 404 || attempt != 0 )
+            break;
+        // A successful MKCOL alone does not establish that this login can read the folder.
+        SvStatus status = webdav_mkcol ( wd, "" );
+        if ( status != SV_OK )
+        {
+            if ( msg_buf )
+                sv_strlcpy ( msg_buf, en ? "Cannot create folder. Check the path and permissions."
+                                         : "无法创建目录，请检查路径和写入权限。", msg_cap );
+            SecureZeroMemory ( auth, sizeof ( auth ) );
+            return status;
         }
     }
-    if ( sc == 200 || sc == 207 || sc == 204 )
+    SecureZeroMemory ( auth, sizeof ( auth ) );
+    if ( verified )
     {
         if ( msg_buf )
-            snprintf ( msg_buf, msg_cap, "WebDAV 原生连接正常 (HTTP %d)", sc );
-        SV_LOG_INFO ( "云同步", "WebDAV 原生连接测试成功 (HTTP %d): %s", sc, wd->url );
+            sv_strlcpy ( msg_buf, en ? "WebDAV connected." : "WebDAV 连接成功。", msg_cap );
+        SV_LOG_INFO ( "云同步", "WebDAV 连接成功 (HTTP %d)", sc );
         return SV_OK;
     }
+    const char* reason = nullptr;
+    if ( sc == 401 )
+    {
+        if ( sv_webdav_is_jianguoyun ( wd->url ) )
+            reason = en ? "Nutstore requires an app password. Generate one in Security settings."
+                        : "坚果云需要应用密码。请在「安全选项 → 第三方应用管理」生成。";
+        else
+            reason = en ? "Check your WebDAV username and password." : "请检查此服务器的 WebDAV 用户名和密码。";
+    }
+    else if ( sc == 403 )
+        reason = en ? "This account cannot access the folder." : "当前账号无权访问此目录。";
+    else if ( sc >= 300 && sc < 400 )
+        reason = en ? "Enter the final WebDAV address directly." : "请直接填写跳转后的 WebDAV 地址。";
+    else if ( sc >= 200 && sc < 300 )
+        reason = en ? "No WebDAV response. Check the folder URL." : "未收到 WebDAV 目录信息，请检查地址。";
+    else
+        reason = en ? "Check the WebDAV folder path." : "请检查 WebDAV 目录地址。";
     if ( msg_buf )
-        snprintf ( msg_buf, msg_cap, "WebDAV 响应异常 (HTTP %d)", sc );
-    SV_LOG_ERR ( "云同步", "WebDAV 原生连接测试失败 (HTTP %d): %s", sc, wd->url );
+        snprintf ( msg_buf, msg_cap, "HTTP %d · %s", sc, reason );
+    SV_LOG_ERR ( "云同步", "WebDAV (HTTP %d) %s", sc, reason );
     return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
@@ -2941,7 +3031,7 @@ static SvStatus webdav_list_files_ex (
         sv_strlist_init ( out_sizes );
     if ( out_mtimes )
         sv_strlist_init ( out_mtimes );
-    char auth[ 512 ], url[ 1024 ];
+    char auth[ 544 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     join_url ( wd->url, rel_dir, url, sizeof ( url ) );
@@ -3071,7 +3161,7 @@ static SvStatus webdav_upload_file_ex (
     size_t                err_cap
 )
 {
-    char auth[ 512 ], url[ 1024 ];
+    char auth[ 544 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     char dir_part[ 512 ];
@@ -3132,7 +3222,7 @@ SvStatus sv_webdav_download_file (
     size_t                err_cap
 )
 {
-    char auth[ 512 ], url[ 1024 ];
+    char auth[ 544 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     join_url ( wd->url, rel_path, url, sizeof ( url ) );
@@ -3162,7 +3252,7 @@ SvStatus sv_webdav_download_file (
 
 static SvStatus webdav_delete_file ( const SvWebDavConfig* wd, const char* rel_path, char* err_buf, size_t err_cap )
 {
-    char auth[ 512 ], url[ 1024 ];
+    char auth[ 544 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     join_url ( wd->url, rel_path, url, sizeof ( url ) );
@@ -5683,7 +5773,7 @@ static SvStatus gdrive_download_file (
 static SvStatus webdav_list_subdirs ( const SvWebDavConfig* wd, SvStrList* out_dirs )
 {
     sv_strlist_init ( out_dirs );
-    char auth[ 512 ];
+    char auth[ 544 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
 

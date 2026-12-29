@@ -1,4 +1,4 @@
-# Game Saver Server 1.5.0
+# Game Saver Server 1.5.1
 
 在自己的 Linux 服务器上保存游戏备份。用 Windows 桌面版配对，服务器上无需安装桌面程序。已有普通 WebDAV 账号也可以继续在客户端手动填写，不必使用这个安装包。
 
@@ -36,6 +36,24 @@ sudo gamesaver-server pair --vault player2
 ```sh
 sudo gamesaver-server revoke DEVICE_ID
 ```
+
+## 手动填写 WebDAV 账号
+
+想用自己选的用户名登录，可以在服务器终端创建账号。默认空间是 `main`，与该空间已配对的设备共享存档。给其他人开账号时，请指定单独的空间。
+
+```sh
+# 为自己的默认空间创建账号
+sudo gamesaver-server user player1
+
+# 为另一位用户创建独立空间和账号
+sudo gamesaver-server user --vault player2 player2
+```
+
+用户名以小写字母开头，最多 32 位，可包含小写字母、数字、下划线和短横线。`gs-` 前缀由配对设备占用。已有账号不会被覆盖。
+
+1. 终端只显示一次随机生成的四组密码，复制时保留短横线。
+2. 在桌面版「云同步 → WebDAV」填入地址、用户名和密码。地址是站点地址加上 `dav/`，例如 `https://example.org/gamesaver/dav/`。
+3. 点「测试并保存」。需要更换密码时，用 `sudo gamesaver-server revoke player1` 撤销旧账号，再用同一空间名和用户名重新创建，随后更新客户端。撤销账号会让使用它的设备立即失去访问权，存档仍保留在原空间。
 
 ## 已有 HTTPS 网站
 
