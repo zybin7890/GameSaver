@@ -17,6 +17,7 @@
 #include <ws2tcpip.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <winhttp.h>
 // clang-format on
 
 #include <ctype.h>
@@ -2075,6 +2076,644 @@ static void webdav_ensure_path ( const SvWebDavConfig* wd, const char* rel_dir )
     webdav_mkcol ( wd, tmp );
 }
 
+static void rclone_quote_arg ( const char* s, char* out, size_t cap );
+
+static uint64_t parse_rfc1123_utc_ms ( const char* s )
+{
+    if ( !s || !s[ 0 ] )
+        return 0;
+    wchar_t ws[ 128 ];
+    sv_utf8_to_wide_buf ( s, ws, sizeof ( ws ) / sizeof ( ws[ 0 ] ) );
+    SYSTEMTIME st = { 0 };
+    if ( !WinHttpTimeToSystemTime ( ws, &st ) )
+        return 0;
+    FILETIME ft = { 0 };
+    if ( !SystemTimeToFileTime ( &st, &ft ) )
+        return 0;
+    ULARGE_INTEGER ui;
+    ui.LowPart            = ft.dwLowDateTime;
+    ui.HighPart           = ft.dwHighDateTime;
+    const uint64_t kEpoch = 116444736000000000ULL;
+    if ( ui.QuadPart < kEpoch )
+        return 0;
+    return ( ui.QuadPart - kEpoch ) / 10000ULL;
+}
+
+static bool rclone_resolve_config_file ( const char* custom_path, char* out, size_t cap )
+{
+    if ( !out || cap == 0 )
+        return false;
+    out[ 0 ] = '\0';
+    if ( custom_path && custom_path[ 0 ] )
+    {
+        if ( sv_file_exists ( custom_path ) )
+        {
+            sv_strlcpy ( out, custom_path, cap );
+            return true;
+        }
+        return false;
+    }
+    const char* env_cfg = getenv ( "RCLONE_CONFIG" );
+    if ( env_cfg && env_cfg[ 0 ] && sv_strcasecmp ( env_cfg, "NUL" ) != 0 && sv_file_exists ( env_cfg ) )
+    {
+        sv_strlcpy ( out, env_cfg, cap );
+        return true;
+    }
+    char        cand[ SV_MAX_PATH ];
+    const char* appdata = getenv ( "APPDATA" );
+    if ( appdata && appdata[ 0 ] )
+    {
+        sv_path_join ( cand, sizeof ( cand ), appdata, "rclone\\rclone.conf" );
+        if ( sv_file_exists ( cand ) )
+        {
+            sv_strlcpy ( out, cand, cap );
+            return true;
+        }
+    }
+    const char* up = getenv ( "USERPROFILE" );
+    if ( up && up[ 0 ] )
+    {
+        sv_path_join ( cand, sizeof ( cand ), up, ".config\\rclone\\rclone.conf" );
+        if ( sv_file_exists ( cand ) )
+        {
+            sv_strlcpy ( out, cand, cap );
+            return true;
+        }
+    }
+    char exe_dir[ SV_MAX_PATH ];
+    sv_get_exe_dir ( exe_dir, sizeof ( exe_dir ) );
+    if ( exe_dir[ 0 ] )
+    {
+        sv_path_join ( cand, sizeof ( cand ), exe_dir, "rclone.conf" );
+        if ( sv_file_exists ( cand ) )
+        {
+            sv_strlcpy ( out, cand, cap );
+            return true;
+        }
+    }
+    return false;
+}
+
+SvStatus sv_rclone_list_remotes ( const char* config_path, SvStrList* out_remotes )
+{
+    if ( !out_remotes )
+        return SV_ERR_INVALID;
+    sv_strlist_init ( out_remotes );
+    char cfg_file[ SV_MAX_PATH ];
+    if ( !rclone_resolve_config_file ( config_path, cfg_file, sizeof ( cfg_file ) ) )
+        return SV_ERR_NOT_FOUND;
+    char*  buf = nullptr;
+    size_t len = 0;
+    if ( !sv_read_entire_file ( cfg_file, &buf, &len ) || !buf )
+    {
+        free ( buf );
+        return SV_ERR_IO;
+    }
+    char* p = buf;
+    while ( *p )
+    {
+        char* nl = strchr ( p, '\n' );
+        if ( nl )
+            *nl = '\0';
+        while ( *p == ' ' || *p == '\t' || *p == '\r' )
+            ++p;
+        size_t l = strlen ( p );
+        while ( l > 0 && ( p[ l - 1 ] == ' ' || p[ l - 1 ] == '\t' || p[ l - 1 ] == '\r' ) )
+            p[ --l ] = '\0';
+        if ( l >= 3 && p[ 0 ] == '[' && p[ l - 1 ] == ']' )
+        {
+            p[ l - 1 ] = '\0';
+            char* name = p + 1;
+            while ( *name == ' ' || *name == '\t' )
+                ++name;
+            size_t nl2 = strlen ( name );
+            while ( nl2 > 0 && ( name[ nl2 - 1 ] == ' ' || name[ nl2 - 1 ] == '\t' ) )
+                name[ --nl2 ] = '\0';
+            if ( nl2 > 0 && name[ 0 ] != '#' && name[ 0 ] != ';' )
+                sv_strlist_push_unique_ci ( out_remotes, name );
+        }
+        if ( !nl )
+            break;
+        p = nl + 1;
+    }
+    free ( buf );
+    return SV_OK;
+}
+
+static bool rclone_validate_and_join ( const SvRcloneConfig* rc, const char* rel_path, char* out, size_t cap )
+{
+    if ( !rc || !rc->remote[ 0 ] || !out || cap == 0 )
+        return false;
+    char base[ 512 ];
+    sv_strlcpy ( base, rc->remote, sizeof ( base ) );
+    size_t bl = strlen ( base );
+    while ( bl > 0 && ( base[ bl - 1 ] == ' ' || base[ bl - 1 ] == '\t' ) )
+        base[ --bl ] = '\0';
+    if ( bl == 0 )
+        return false;
+    // Reject Windows drive paths like "C:\foo" or "D:/bar" so local paths aren't misused as rclone remotes.
+    if ( bl >= 2 && isalpha ( (unsigned char) base[ 0 ] ) && base[ 1 ] == ':'
+         && ( bl == 2 || base[ 2 ] == '\\' || base[ 2 ] == '/' ) )
+        return false;
+    const char* colon = strchr ( base, ':' );
+    if ( !colon || colon == base )
+        return false;
+    while ( bl > 0 && base[ bl - 1 ] == '/' )
+        base[ --bl ] = '\0';
+    if ( !rel_path || !rel_path[ 0 ] )
+    {
+        sv_strlcpy ( out, base, cap );
+        return true;
+    }
+    while ( *rel_path == '/' || *rel_path == '\\' )
+        ++rel_path;
+    if ( base[ bl - 1 ] == ':' )
+        snprintf ( out, cap, "%s%s", base, rel_path );
+    else
+        snprintf ( out, cap, "%s/%s", base, rel_path );
+    return true;
+}
+
+static bool rclone_exec (
+    const SvRcloneConfig* rc,
+    const char*           args_utf8,
+    DWORD*                out_exit,
+    char**                out_stdout,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    if ( out_exit )
+        *out_exit = (DWORD) -1;
+    if ( out_stdout )
+        *out_stdout = nullptr;
+    char rclone_exe[ SV_MAX_PATH ];
+    if ( !sv_find_rclone_exe ( rclone_exe, sizeof ( rclone_exe ) ) )
+    {
+        if ( err_buf && err_cap > 0 )
+            sv_strlcpy ( err_buf, "未找到 rclone 可执行文件", err_cap );
+        return false;
+    }
+
+    char cfg_arg[ SV_MAX_PATH + 32 ] = "";
+    if ( rc && rc->config_path[ 0 ] )
+    {
+        char qcfg[ SV_MAX_PATH + 16 ];
+        rclone_quote_arg ( rc->config_path, qcfg, sizeof ( qcfg ) );
+        snprintf ( cfg_arg, sizeof ( cfg_arg ), "--config %s ", qcfg );
+    }
+
+    char cmd_u8[ 3200 ];
+    snprintf (
+        cmd_u8,
+        sizeof ( cmd_u8 ),
+        "\"%s\" %s--retries 2 --low-level-retries 3 --contimeout 15s --timeout 60s %s",
+        rclone_exe,
+        cfg_arg,
+        args_utf8
+    );
+    wchar_t* wcmd = sv_utf8_to_wide ( cmd_u8 );
+    if ( !wcmd )
+        return false;
+
+    SECURITY_ATTRIBUTES sa     = { .nLength = sizeof ( sa ), .bInheritHandle = TRUE };
+    HANDLE              hOutRd = nullptr, hOutWr = nullptr, hErrRd = nullptr, hErrWr = nullptr;
+    if ( !CreatePipe ( &hOutRd, &hOutWr, &sa, 0 ) || !CreatePipe ( &hErrRd, &hErrWr, &sa, 0 ) )
+    {
+        if ( hOutRd )
+            CloseHandle ( hOutRd );
+        if ( hOutWr )
+            CloseHandle ( hOutWr );
+        if ( hErrRd )
+            CloseHandle ( hErrRd );
+        if ( hErrWr )
+            CloseHandle ( hErrWr );
+        free ( wcmd );
+        return false;
+    }
+    SetHandleInformation ( hOutRd, HANDLE_FLAG_INHERIT, 0 );
+    SetHandleInformation ( hErrRd, HANDLE_FLAG_INHERIT, 0 );
+
+    STARTUPINFOW si = {
+        .cb          = sizeof ( si ),
+        .dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+        .wShowWindow = SW_HIDE,
+        .hStdOutput  = hOutWr,
+        .hStdError   = hErrWr,
+    };
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL                ok = CreateProcessW (
+        nullptr,
+        wcmd,
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        nullptr,
+        nullptr,
+        &si,
+        &pi
+    );
+    CloseHandle ( hOutWr );
+    CloseHandle ( hErrWr );
+    free ( wcmd );
+    if ( !ok )
+    {
+        CloseHandle ( hOutRd );
+        CloseHandle ( hErrRd );
+        return false;
+    }
+
+    size_t ocap = 4096, olen = 0, ecap = 2048, elen = 0;
+    char*  obuf = (char*) malloc ( ocap );
+    char*  ebuf = (char*) malloc ( ecap );
+    if ( obuf )
+        obuf[ 0 ] = '\0';
+    if ( ebuf )
+        ebuf[ 0 ] = '\0';
+
+    ULONGLONG start     = GetTickCount64 ();
+    bool      timed_out = false;
+    for ( ;; )
+    {
+        DWORD avail  = 0;
+        bool  did_io = false;
+        if ( PeekNamedPipe ( hOutRd, nullptr, 0, nullptr, &avail, nullptr ) && avail > 0 && obuf )
+        {
+            if ( olen + avail + 1 > ocap )
+            {
+                size_t nc = ( ocap * 2 > olen + avail + 1 ) ? ocap * 2 : ( olen + avail + 1 );
+                char*  nb = (char*) realloc ( obuf, nc );
+                if ( nb )
+                {
+                    obuf = nb;
+                    ocap = nc;
+                }
+            }
+            DWORD rd    = 0;
+            DWORD to_rd = ( olen + avail < ocap ) ? avail : (DWORD) ( ocap - olen - 1 );
+            if ( to_rd > 0 && ReadFile ( hOutRd, obuf + olen, to_rd, &rd, nullptr ) && rd > 0 )
+            {
+                olen += rd;
+                obuf[ olen ] = '\0';
+                did_io       = true;
+            }
+        }
+        if ( PeekNamedPipe ( hErrRd, nullptr, 0, nullptr, &avail, nullptr ) && avail > 0 && ebuf )
+        {
+            if ( elen + avail + 1 > ecap )
+            {
+                size_t nc = ( ecap * 2 > elen + avail + 1 ) ? ecap * 2 : ( elen + avail + 1 );
+                char*  nb = (char*) realloc ( ebuf, nc );
+                if ( nb )
+                {
+                    ebuf = nb;
+                    ecap = nc;
+                }
+            }
+            DWORD rd    = 0;
+            DWORD to_rd = ( elen + avail < ecap ) ? avail : (DWORD) ( ecap - elen - 1 );
+            if ( to_rd > 0 && ReadFile ( hErrRd, ebuf + elen, to_rd, &rd, nullptr ) && rd > 0 )
+            {
+                elen += rd;
+                ebuf[ elen ] = '\0';
+                did_io       = true;
+            }
+        }
+        DWORD wr = WaitForSingleObject ( pi.hProcess, did_io ? 0 : 25 );
+        if ( wr == WAIT_OBJECT_0 )
+        {
+            for ( int k = 0; k < 2; ++k )
+            {
+                HANDLE  hr   = ( k == 0 ) ? hOutRd : hErrRd;
+                char**  pbuf = ( k == 0 ) ? &obuf : &ebuf;
+                size_t* plen = ( k == 0 ) ? &olen : &elen;
+                size_t* pcap = ( k == 0 ) ? &ocap : &ecap;
+                for ( ;; )
+                {
+                    DWORD av = 0;
+                    if ( !PeekNamedPipe ( hr, nullptr, 0, nullptr, &av, nullptr ) || av == 0 || !*pbuf )
+                        break;
+                    if ( *plen + av + 1 > *pcap )
+                    {
+                        char* nb = (char*) realloc ( *pbuf, *plen + av + 1 );
+                        if ( !nb )
+                            break;
+                        *pbuf = nb;
+                        *pcap = *plen + av + 1;
+                    }
+                    DWORD rd = 0;
+                    if ( !ReadFile ( hr, *pbuf + *plen, av, &rd, nullptr ) || rd == 0 )
+                        break;
+                    *plen += rd;
+                    ( *pbuf )[ *plen ] = '\0';
+                }
+            }
+            break;
+        }
+        if ( GetTickCount64 () - start > 300000ULL )
+        {
+            TerminateProcess ( pi.hProcess, 1 );
+            timed_out = true;
+            break;
+        }
+    }
+
+    DWORD code = 1;
+    GetExitCodeProcess ( pi.hProcess, &code );
+    CloseHandle ( pi.hProcess );
+    CloseHandle ( pi.hThread );
+    CloseHandle ( hOutRd );
+    CloseHandle ( hErrRd );
+
+    if ( out_exit )
+        *out_exit = timed_out ? 124 : code;
+    if ( out_stdout )
+        *out_stdout = obuf;
+    else
+        free ( obuf );
+
+    if ( code != 0 && err_buf && err_cap > 0 )
+    {
+        if ( timed_out )
+            sv_strlcpy ( err_buf, "rclone 操作超时", err_cap );
+        else if ( ebuf && ebuf[ 0 ] )
+        {
+            for ( char* p = ebuf; *p; ++p )
+                if ( *p == '\r' || *p == '\n' )
+                    *p = ' ';
+            sv_strlcpy ( err_buf, ebuf, err_cap );
+        }
+        else
+            snprintf ( err_buf, err_cap, "rclone 退出码 %lu", (unsigned long) code );
+    }
+    free ( ebuf );
+    return true;
+}
+
+SvStatus sv_rclone_test ( const SvRcloneConfig* rc, char* msg_buf, size_t msg_cap )
+{
+    char target[ 640 ], qtarget[ 700 ], args[ 800 ];
+    if ( !rclone_validate_and_join ( rc, "", target, sizeof ( target ) ) )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "rclone 远端格式无效（例如 myremote:GameSaver）", msg_cap );
+        return SV_ERR_INVALID;
+    }
+    rclone_quote_arg ( target, qtarget, sizeof ( qtarget ) );
+    snprintf ( args, sizeof ( args ), "lsd %s", qtarget );
+    DWORD code       = 0;
+    char* out        = nullptr;
+    char  err[ 256 ] = "";
+    if ( !rclone_exec ( rc, args, &code, &out, err, sizeof ( err ) ) )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, err[ 0 ] ? err : "未找到 rclone 可执行文件", msg_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    free ( out );
+    if ( code == 0 )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "rclone 连接正常", msg_cap );
+        SV_LOG_INFO ( "云同步", "rclone 连接测试成功: %s", target );
+        return SV_OK;
+    }
+    DWORD mrc         = 0;
+    char  merr[ 256 ] = "";
+    snprintf ( args, sizeof ( args ), "mkdir %s", qtarget );
+    if ( rclone_exec ( rc, args, &mrc, nullptr, merr, sizeof ( merr ) ) && mrc == 0 )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "rclone 连接成功（已创建目录）", msg_cap );
+        SV_LOG_INFO ( "云同步", "rclone 连接测试成功并创建目录: %s", target );
+        return SV_OK;
+    }
+    if ( msg_buf )
+        sv_strlcpy ( msg_buf, err[ 0 ] ? err : "rclone 连接失败", msg_cap );
+    SV_LOG_ERR ( "云同步", "rclone 连接测试失败: %s", err );
+    return ( sv_strcasestr ( err, "401" ) || sv_strcasestr ( err, "403" ) || sv_strcasestr ( err, "unauthorized" ) )
+             ? SV_ERR_AUTH
+             : SV_ERR_NET;
+}
+
+static SvStatus rclone_list_files_ex (
+    const SvRcloneConfig* rc,
+    const char*           rel_dir,
+    SvStrList*            out_names,
+    SvStrList*            out_sizes,
+    SvStrList*            out_mtimes,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    sv_strlist_init ( out_names );
+    if ( out_sizes )
+        sv_strlist_init ( out_sizes );
+    if ( out_mtimes )
+        sv_strlist_init ( out_mtimes );
+    char target[ 640 ], qtarget[ 700 ], args[ 800 ];
+    if ( !rclone_validate_and_join ( rc, rel_dir, target, sizeof ( target ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "rclone 远端格式无效", err_cap );
+        return SV_ERR_INVALID;
+    }
+    rclone_quote_arg ( target, qtarget, sizeof ( qtarget ) );
+    snprintf ( args, sizeof ( args ), "lsf --files-only --max-depth 1 --format \"pst\" --separator \"|\" %s", qtarget );
+    DWORD code        = 0;
+    char* out         = nullptr;
+    char  rerr[ 256 ] = "";
+    if ( !rclone_exec ( rc, args, &code, &out, rerr, sizeof ( rerr ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, rerr[ 0 ] ? rerr : "未找到 rclone 可执行文件", err_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    if ( code == 0 && out )
+    {
+        char* p = out;
+        while ( *p )
+        {
+            char* nl = strchr ( p, '\n' );
+            if ( nl )
+                *nl = '\0';
+            size_t l = strlen ( p );
+            while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
+                p[ --l ] = '\0';
+            if ( l > 0 && p[ 0 ] != '.' )
+            {
+                char* bar1 = strchr ( p, '|' );
+                char* bar2 = bar1 ? strchr ( bar1 + 1, '|' ) : nullptr;
+                if ( bar1 )
+                    *bar1 = '\0';
+                if ( bar2 )
+                    *bar2 = '\0';
+                if ( has_archive_ext ( p ) && !sv_strlist_contains_ci ( out_names, p ) )
+                {
+                    const char* sz_s = ( bar1 && bar1[ 1 ] ) ? ( bar1 + 1 ) : "unknown";
+                    uint64_t    mt_v = ( bar2 && bar2[ 1 ] ) ? parse_iso8601_utc_ms ( bar2 + 1 ) : 0;
+                    char        mt_s[ 32 ];
+                    snprintf ( mt_s, sizeof ( mt_s ), "%llu", (unsigned long long) mt_v );
+                    sv_strlist_push ( out_names, p );
+                    if ( out_sizes )
+                        sv_strlist_push ( out_sizes, sz_s );
+                    if ( out_mtimes )
+                        sv_strlist_push ( out_mtimes, mt_s );
+                }
+            }
+            if ( !nl )
+                break;
+            p = nl + 1;
+        }
+        free ( out );
+        return SV_OK;
+    }
+    free ( out );
+    if ( code == 3 || sv_strcasestr ( rerr, "directory not found" ) || sv_strcasestr ( rerr, "404" ) )
+        return SV_OK;
+    if ( err_buf )
+        sv_strlcpy ( err_buf, rerr, err_cap );
+    return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
+}
+
+SvStatus sv_rclone_list_files (
+    const SvRcloneConfig* rc,
+    const char*           rel_dir,
+    SvStrList*            out_names,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    return rclone_list_files_ex ( rc, rel_dir, out_names, nullptr, nullptr, err_buf, err_cap );
+}
+
+SvStatus sv_rclone_upload_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    char target[ 640 ], qsrc[ SV_MAX_PATH + 32 ], qdst[ 700 ], args[ 2048 ];
+    if ( !rclone_validate_and_join ( rc, rel_path, target, sizeof ( target ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "rclone 远端格式无效", err_cap );
+        return SV_ERR_INVALID;
+    }
+    rclone_quote_arg ( local_file, qsrc, sizeof ( qsrc ) );
+    rclone_quote_arg ( target, qdst, sizeof ( qdst ) );
+    snprintf ( args, sizeof ( args ), "copyto --ignore-existing --transfers 2 --checkers 4 %s %s", qsrc, qdst );
+    DWORD code        = 0;
+    char  rerr[ 256 ] = "";
+    if ( !rclone_exec ( rc, args, &code, nullptr, rerr, sizeof ( rerr ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, rerr[ 0 ] ? rerr : "未找到 rclone 可执行文件", err_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    if ( code == 0 )
+        return SV_OK;
+    if ( err_buf )
+        sv_strlcpy ( err_buf, rerr, err_cap );
+    return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
+}
+
+SvStatus sv_rclone_download_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    char target[ 640 ], qsrc[ 700 ], qdst[ SV_MAX_PATH + 32 ], args[ 2048 ];
+    if ( !rclone_validate_and_join ( rc, rel_path, target, sizeof ( target ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "rclone 远端格式无效", err_cap );
+        return SV_ERR_INVALID;
+    }
+    rclone_quote_arg ( target, qsrc, sizeof ( qsrc ) );
+    rclone_quote_arg ( local_file, qdst, sizeof ( qdst ) );
+    snprintf ( args, sizeof ( args ), "copyto %s %s", qsrc, qdst );
+    DWORD code        = 0;
+    char  rerr[ 256 ] = "";
+    if ( !rclone_exec ( rc, args, &code, nullptr, rerr, sizeof ( rerr ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, rerr[ 0 ] ? rerr : "未找到 rclone 可执行文件", err_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    if ( code == 0 )
+        return SV_OK;
+    if ( err_buf )
+        sv_strlcpy ( err_buf, rerr, err_cap );
+    return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
+}
+
+static SvStatus rclone_delete_file ( const SvRcloneConfig* rc, const char* rel_path, char* err_buf, size_t err_cap )
+{
+    char target[ 640 ], qdst[ 700 ], args[ 800 ];
+    if ( !rclone_validate_and_join ( rc, rel_path, target, sizeof ( target ) ) )
+        return SV_ERR_INVALID;
+    rclone_quote_arg ( target, qdst, sizeof ( qdst ) );
+    snprintf ( args, sizeof ( args ), "deletefile %s", qdst );
+    DWORD code        = 0;
+    char  rerr[ 256 ] = "";
+    if ( !rclone_exec ( rc, args, &code, nullptr, rerr, sizeof ( rerr ) ) )
+    {
+        if ( err_buf )
+            sv_strlcpy ( err_buf, rerr[ 0 ] ? rerr : "未找到 rclone 可执行文件", err_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    if ( code == 0 || code == 3 || sv_strcasestr ( rerr, "404" ) || sv_strcasestr ( rerr, "not found" ) )
+        return SV_OK;
+    if ( err_buf )
+        sv_strlcpy ( err_buf, rerr, err_cap );
+    return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
+}
+
+static SvStatus rclone_list_subdirs ( const SvRcloneConfig* rc, SvStrList* out_dirs )
+{
+    sv_strlist_init ( out_dirs );
+    char target[ 640 ], qtarget[ 700 ], args[ 800 ];
+    if ( !rclone_validate_and_join ( rc, "", target, sizeof ( target ) ) )
+        return SV_ERR_INVALID;
+    rclone_quote_arg ( target, qtarget, sizeof ( qtarget ) );
+    snprintf ( args, sizeof ( args ), "lsf --dirs-only --max-depth 1 %s", qtarget );
+    DWORD code = 0;
+    char* out  = nullptr;
+    if ( !rclone_exec ( rc, args, &code, &out, nullptr, 0 ) )
+        return SV_ERR_NOT_FOUND;
+    if ( code == 0 && out )
+    {
+        char* p = out;
+        while ( *p )
+        {
+            char* nl = strchr ( p, '\n' );
+            if ( nl )
+                *nl = '\0';
+            size_t l = strlen ( p );
+            while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
+                p[ --l ] = '\0';
+            if ( l > 0 && p[ 0 ] != '.' )
+                sv_strlist_push_unique_ci ( out_dirs, p );
+            if ( !nl )
+                break;
+            p = nl + 1;
+        }
+        free ( out );
+        return SV_OK;
+    }
+    free ( out );
+    if ( code == 3 )
+        return SV_OK;
+    return SV_ERR_NET;
+}
+
 SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_cap )
 {
     if ( !wd || !wd->url[ 0 ] )
@@ -2082,36 +2721,6 @@ SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_ca
         if ( msg_buf )
             sv_strlcpy ( msg_buf, "WebDAV URL 为空", msg_cap );
         return SV_ERR_INVALID;
-    }
-    DWORD rc         = 0;
-    char* out        = nullptr;
-    char  err[ 256 ] = "";
-    if ( rclone_webdav_run ( wd, "lsd gsdav:", &rc, &out, err, sizeof ( err ) ) )
-    {
-        free ( out );
-        if ( rc == 0 )
-        {
-            if ( msg_buf )
-                sv_strlcpy ( msg_buf, "WebDAV (rclone) 连接正常", msg_cap );
-            SV_LOG_INFO ( "云同步", "WebDAV (rclone) 连接测试成功: %s", wd->url );
-            return SV_OK;
-        }
-        // Directory may not exist yet: try mkdir
-        DWORD mrc         = 0;
-        char  merr[ 256 ] = "";
-        if ( rclone_webdav_run ( wd, "mkdir gsdav:", &mrc, nullptr, merr, sizeof ( merr ) ) && mrc == 0 )
-        {
-            if ( msg_buf )
-                sv_strlcpy ( msg_buf, "WebDAV (rclone) 连接成功（已创建目录）", msg_cap );
-            SV_LOG_INFO ( "云同步", "WebDAV (rclone) 连接测试成功并创建目录: %s", wd->url );
-            return SV_OK;
-        }
-        if ( msg_buf )
-            sv_strlcpy ( msg_buf, err[ 0 ] ? err : "WebDAV (rclone) 连接失败", msg_cap );
-        SV_LOG_ERR ( "云同步", "WebDAV (rclone) 连接测试失败: %s", err );
-        return ( sv_strcasestr ( err, "401" ) || sv_strcasestr ( err, "403" ) || sv_strcasestr ( err, "unauthorized" ) )
-                 ? SV_ERR_AUTH
-                 : SV_ERR_NET;
     }
     char auth[ 512 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
@@ -2129,24 +2738,25 @@ SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_ca
     sv_http_response_free ( &resp );
     if ( sc == 404 )
     {
+        webdav_ensure_path ( wd, "" );
         if ( webdav_mkcol ( wd, "" ) == SV_OK )
         {
             if ( msg_buf )
-                sv_strlcpy ( msg_buf, "连接成功（已自动创建远程目录）", msg_cap );
-            SV_LOG_INFO ( "云同步", "WebDAV 测试成功并自动创建远程目录: %s", wd->url );
+                sv_strlcpy ( msg_buf, "WebDAV 原生连接成功（已自动创建远程目录）", msg_cap );
+            SV_LOG_INFO ( "云同步", "WebDAV 原生连接测试成功并自动创建远程目录: %s", wd->url );
             return SV_OK;
         }
     }
     if ( sc == 200 || sc == 207 || sc == 204 )
     {
         if ( msg_buf )
-            snprintf ( msg_buf, msg_cap, "WebDAV 连接正常 (HTTP %d)", sc );
-        SV_LOG_INFO ( "云同步", "WebDAV 连接测试成功 (HTTP %d): %s", sc, wd->url );
+            snprintf ( msg_buf, msg_cap, "WebDAV 原生连接正常 (HTTP %d)", sc );
+        SV_LOG_INFO ( "云同步", "WebDAV 原生连接测试成功 (HTTP %d): %s", sc, wd->url );
         return SV_OK;
     }
     if ( msg_buf )
         snprintf ( msg_buf, msg_cap, "WebDAV 响应异常 (HTTP %d)", sc );
-    SV_LOG_ERR ( "云同步", "WebDAV 连接测试失败 (HTTP %d): %s", sc, wd->url );
+    SV_LOG_ERR ( "云同步", "WebDAV 原生连接测试失败 (HTTP %d): %s", sc, wd->url );
     return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
 }
 
@@ -2165,63 +2775,6 @@ static SvStatus webdav_list_files_ex (
         sv_strlist_init ( out_sizes );
     if ( out_mtimes )
         sv_strlist_init ( out_mtimes );
-    char remote[ 640 ], qremote[ 700 ], args[ 800 ];
-    snprintf ( remote, sizeof ( remote ), "gsdav:%s", ( rel_dir && rel_dir[ 0 ] ) ? rel_dir : "" );
-    rclone_quote_arg ( remote, qremote, sizeof ( qremote ) );
-    snprintf ( args, sizeof ( args ), "lsf --files-only --max-depth 1 --format \"pst\" --separator \"|\" %s", qremote );
-    DWORD rc          = 0;
-    char* out         = nullptr;
-    char  rerr[ 256 ] = "";
-    if ( rclone_webdav_run ( wd, args, &rc, &out, rerr, sizeof ( rerr ) ) )
-    {
-        if ( rc == 0 && out )
-        {
-            char* p = out;
-            while ( *p )
-            {
-                char* nl = strchr ( p, '\n' );
-                if ( nl )
-                    *nl = '\0';
-                size_t l = strlen ( p );
-                while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
-                    p[ --l ] = '\0';
-                if ( l > 0 && p[ 0 ] != '.' )
-                {
-                    char* bar1 = strchr ( p, '|' );
-                    char* bar2 = bar1 ? strchr ( bar1 + 1, '|' ) : nullptr;
-                    if ( bar1 )
-                        *bar1 = '\0';
-                    if ( bar2 )
-                        *bar2 = '\0';
-                    if ( has_archive_ext ( p ) && !sv_strlist_contains_ci ( out_names, p ) )
-                    {
-                        const char* sz_s = ( bar1 && bar1[ 1 ] ) ? ( bar1 + 1 ) : "unknown";
-                        uint64_t    mt_v = ( bar2 && bar2[ 1 ] ) ? parse_iso8601_utc_ms ( bar2 + 1 ) : 0;
-                        char        mt_s[ 32 ];
-                        snprintf ( mt_s, sizeof ( mt_s ), "%llu", (unsigned long long) mt_v );
-                        sv_strlist_push ( out_names, p );
-                        if ( out_sizes )
-                            sv_strlist_push ( out_sizes, sz_s );
-                        if ( out_mtimes )
-                            sv_strlist_push ( out_mtimes, mt_s );
-                    }
-                }
-                if ( !nl )
-                    break;
-                p = nl + 1;
-            }
-            free ( out );
-            return SV_OK;
-        }
-        free ( out );
-        if ( rc == 3 || sv_strcasestr ( rerr, "directory not found" ) || sv_strcasestr ( rerr, "404" ) )
-        {
-            return SV_OK; // Empty/missing remote dir
-        }
-        if ( err_buf )
-            sv_strlcpy ( err_buf, rerr, err_cap );
-        return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
-    }
     char auth[ 512 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
@@ -2245,7 +2798,7 @@ static SvStatus webdav_list_files_ex (
     if ( sc == 404 )
     {
         sv_http_response_free ( &resp );
-        return SV_OK; // Empty remote dir
+        return SV_OK;
     }
     if ( sc != 200 && sc != 207 )
     {
@@ -2270,7 +2823,40 @@ static SvStatus webdav_list_files_ex (
             const char* close     = sv_strcasestr ( val_start, "</" );
             if ( !close )
                 break;
-            if ( *lt == '<' )
+            bool        is_collection = false;
+            char        sz_buf[ 32 ]  = "unknown";
+            char        mt_buf[ 32 ]  = "0";
+            const char* resp_end      = sv_strcasestr ( close, "response>" );
+            if ( resp_end && (size_t) ( resp_end - close ) < 4096 )
+            {
+                char   blk[ 4096 ];
+                size_t blen = (size_t) ( resp_end - close );
+                memcpy ( blk, close, blen );
+                blk[ blen ] = '\0';
+                if ( sv_strcasestr ( blk, "collection" ) )
+                    is_collection = true;
+                const char* cl_open  = sv_strcasestr ( blk, "getcontentlength>" );
+                const char* cl_close = cl_open ? sv_strcasestr ( cl_open + 17, "</" ) : nullptr;
+                if ( cl_open && cl_close && (size_t) ( cl_close - ( cl_open + 17 ) ) < sizeof ( sz_buf ) )
+                {
+                    size_t sl = (size_t) ( cl_close - ( cl_open + 17 ) );
+                    memcpy ( sz_buf, cl_open + 17, sl );
+                    sz_buf[ sl ] = '\0';
+                }
+                const char* lm_open  = sv_strcasestr ( blk, "getlastmodified>" );
+                const char* lm_close = lm_open ? sv_strcasestr ( lm_open + 16, "</" ) : nullptr;
+                if ( lm_open && lm_close && (size_t) ( lm_close - ( lm_open + 16 ) ) < 120 )
+                {
+                    char   lm_s[ 128 ];
+                    size_t ml = (size_t) ( lm_close - ( lm_open + 16 ) );
+                    memcpy ( lm_s, lm_open + 16, ml );
+                    lm_s[ ml ]    = '\0';
+                    uint64_t mt_v = parse_rfc1123_utc_ms ( lm_s );
+                    if ( mt_v > 0 )
+                        snprintf ( mt_buf, sizeof ( mt_buf ), "%llu", (unsigned long long) mt_v );
+                }
+            }
+            if ( *lt == '<' && !is_collection )
             {
                 size_t len = (size_t) ( close - val_start );
                 if ( len > 0 && len < 1024 )
@@ -2284,28 +2870,11 @@ static SvStatus webdav_list_files_ex (
                     const char* bn = sv_path_basename ( href );
                     if ( has_archive_ext ( bn ) && !sv_strlist_contains_ci ( out_names, bn ) )
                     {
-                        char        sz_buf[ 32 ] = "unknown";
-                        const char* resp_end     = sv_strcasestr ( close, "response>" );
-                        if ( resp_end && (size_t) ( resp_end - close ) < 4096 )
-                        {
-                            char   blk[ 4096 ];
-                            size_t blen = (size_t) ( resp_end - close );
-                            memcpy ( blk, close, blen );
-                            blk[ blen ]          = '\0';
-                            const char* cl_open  = sv_strcasestr ( blk, "getcontentlength>" );
-                            const char* cl_close = cl_open ? sv_strcasestr ( cl_open + 17, "</" ) : nullptr;
-                            if ( cl_open && cl_close && (size_t) ( cl_close - ( cl_open + 17 ) ) < sizeof ( sz_buf ) )
-                            {
-                                size_t sl = (size_t) ( cl_close - ( cl_open + 17 ) );
-                                memcpy ( sz_buf, cl_open + 17, sl );
-                                sz_buf[ sl ] = '\0';
-                            }
-                        }
                         sv_strlist_push ( out_names, bn );
                         if ( out_sizes )
                             sv_strlist_push ( out_sizes, sz_buf );
                         if ( out_mtimes )
-                            sv_strlist_push ( out_mtimes, "0" );
+                            sv_strlist_push ( out_mtimes, mt_buf );
                     }
                 }
             }
@@ -2336,28 +2905,6 @@ static SvStatus webdav_upload_file_ex (
     size_t                err_cap
 )
 {
-    char qsrc[ SV_MAX_PATH + 32 ], remote[ 640 ], qdst[ 700 ], args[ 2048 ];
-    snprintf ( remote, sizeof ( remote ), "gsdav:%s", rel_path );
-    rclone_quote_arg ( local_file, qsrc, sizeof ( qsrc ) );
-    rclone_quote_arg ( remote, qdst, sizeof ( qdst ) );
-    snprintf (
-        args,
-        sizeof ( args ),
-        "copyto %s--transfers 2 --checkers 4 %s %s",
-        force_replace ? "--ignore-times " : "--ignore-existing ",
-        qsrc,
-        qdst
-    );
-    DWORD rc          = 0;
-    char  rerr[ 256 ] = "";
-    if ( rclone_webdav_run ( wd, args, &rc, nullptr, rerr, sizeof ( rerr ) ) )
-    {
-        if ( rc == 0 )
-            return SV_OK;
-        if ( err_buf )
-            sv_strlcpy ( err_buf, rerr, err_cap );
-        return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
-    }
     char auth[ 512 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
@@ -2376,6 +2923,13 @@ static SvStatus webdav_upload_file_ex (
     SvHttpResponse resp;
     bool           ok = sv_http_upload_file ( "PUT", url, hdrs, force_replace ? 2 : 3, local_file, &resp );
     int            sc = resp.status_code;
+    // Some WebDAV servers reject If-None-Match: * on PUT with 400/501; retry without it.
+    if ( ok && !force_replace && ( sc == 400 || sc == 501 ) )
+    {
+        sv_http_response_free ( &resp );
+        ok = sv_http_upload_file ( "PUT", url, hdrs, 2, local_file, &resp );
+        sc = resp.status_code;
+    }
     if ( !ok )
     {
         if ( err_buf )
@@ -2412,50 +2966,36 @@ SvStatus sv_webdav_download_file (
     size_t                err_cap
 )
 {
-    char remote[ 640 ], qsrc[ 700 ], qdst[ SV_MAX_PATH + 32 ], args[ 2048 ];
-    snprintf ( remote, sizeof ( remote ), "gsdav:%s", rel_path );
-    rclone_quote_arg ( remote, qsrc, sizeof ( qsrc ) );
-    rclone_quote_arg ( local_file, qdst, sizeof ( qdst ) );
-    snprintf ( args, sizeof ( args ), "copyto %s %s", qsrc, qdst );
-    DWORD rc          = 0;
-    char  rerr[ 256 ] = "";
-    if ( rclone_webdav_run ( wd, args, &rc, nullptr, rerr, sizeof ( rerr ) ) )
-    {
-        if ( rc == 0 )
-            return SV_OK;
-        if ( err_buf )
-            sv_strlcpy ( err_buf, rerr, err_cap );
-        return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
-    }
     char auth[ 512 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
     join_url ( wd->url, rel_path, url, sizeof ( url ) );
+    char part[ SV_MAX_PATH + 16 ];
+    snprintf ( part, sizeof ( part ), "%s.part", local_file );
     SvHttpHeader hdrs[ 1 ] = { { "Authorization", auth } };
     int          sc        = 0;
-    if ( !sv_http_download_to_file ( url, hdrs, 1, local_file, &sc, err_buf, err_cap ) )
+    if ( !sv_http_download_to_file ( url, hdrs, 1, part, &sc, err_buf, err_cap ) )
     {
+        sv_remove_tree ( part );
         return ( sc == 401 || sc == 403 ) ? SV_ERR_AUTH : SV_ERR_NET;
+    }
+    wchar_t* wp     = sv_utf8_to_wide ( part );
+    wchar_t* wd_dst = sv_utf8_to_wide ( local_file );
+    bool     moved  = wp && wd_dst && MoveFileExW ( wp, wd_dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH );
+    free ( wp );
+    free ( wd_dst );
+    if ( !moved )
+    {
+        sv_remove_tree ( part );
+        if ( err_buf )
+            sv_strlcpy ( err_buf, "写入 WebDAV 下载文件失败", err_cap );
+        return SV_ERR_IO;
     }
     return SV_OK;
 }
 
 static SvStatus webdav_delete_file ( const SvWebDavConfig* wd, const char* rel_path, char* err_buf, size_t err_cap )
 {
-    char remote[ 640 ], qdst[ 700 ], args[ 800 ];
-    snprintf ( remote, sizeof ( remote ), "gsdav:%s", rel_path );
-    rclone_quote_arg ( remote, qdst, sizeof ( qdst ) );
-    snprintf ( args, sizeof ( args ), "deletefile %s", qdst );
-    DWORD rc          = 0;
-    char  rerr[ 256 ] = "";
-    if ( rclone_webdav_run ( wd, args, &rc, nullptr, rerr, sizeof ( rerr ) ) )
-    {
-        if ( rc == 0 || rc == 3 || sv_strcasestr ( rerr, "404" ) || sv_strcasestr ( rerr, "not found" ) )
-            return SV_OK;
-        if ( err_buf )
-            sv_strlcpy ( err_buf, rerr, err_cap );
-        return ( sv_strcasestr ( rerr, "401" ) || sv_strcasestr ( rerr, "403" ) ) ? SV_ERR_AUTH : SV_ERR_NET;
-    }
     char auth[ 512 ], url[ 1024 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
@@ -4977,35 +5517,6 @@ static SvStatus gdrive_download_file (
 static SvStatus webdav_list_subdirs ( const SvWebDavConfig* wd, SvStrList* out_dirs )
 {
     sv_strlist_init ( out_dirs );
-    DWORD rc  = 0;
-    char* out = nullptr;
-    if ( rclone_webdav_run ( wd, "lsf --dirs-only --max-depth 1 gsdav:", &rc, &out, nullptr, 0 ) )
-    {
-        if ( rc == 0 && out )
-        {
-            char* p = out;
-            while ( *p )
-            {
-                char* nl = strchr ( p, '\n' );
-                if ( nl )
-                    *nl = '\0';
-                size_t l = strlen ( p );
-                while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
-                    p[ --l ] = '\0';
-                if ( l > 0 && p[ 0 ] != '.' )
-                    sv_strlist_push_unique_ci ( out_dirs, p );
-                if ( !nl )
-                    break;
-                p = nl + 1;
-            }
-            free ( out );
-            return SV_OK;
-        }
-        free ( out );
-        if ( rc == 3 )
-            return SV_OK;
-        return SV_ERR_NET;
-    }
     char auth[ 512 ];
     if ( !build_basic_auth ( wd->username, wd->password, auth, sizeof ( auth ) ) )
         return SV_ERR_INVALID;
@@ -5142,6 +5653,8 @@ static const char* provider_display_name ( SvCloudProvider p )
         return "OneDrive";
     case SV_CLOUD_GDRIVE:
         return "Google Drive";
+    case SV_CLOUD_RCLONE:
+        return "rclone";
     default:
         return "Cloud";
     }
@@ -5164,14 +5677,16 @@ static bool is_provider_enabled ( const SvConfig* cfg, SvCloudProvider p )
         return cfg->onedrive.enabled;
     case SV_CLOUD_GDRIVE:
         return cfg->gdrive.enabled;
+    case SV_CLOUD_RCLONE:
+        return cfg->rclone.enabled;
     default:
         return false;
     }
 }
 
-static int select_target_providers ( const SvConfig* cfg, SvCloudProvider filter, SvCloudProvider out[ 3 ] )
+static int select_target_providers ( const SvConfig* cfg, SvCloudProvider filter, SvCloudProvider out[ 4 ] )
 {
-    static const SvCloudProvider kAll[ 3 ] = { SV_CLOUD_WEBDAV, SV_CLOUD_ONEDRIVE, SV_CLOUD_GDRIVE };
+    static const SvCloudProvider kAll[ 4 ] = { SV_CLOUD_WEBDAV, SV_CLOUD_ONEDRIVE, SV_CLOUD_GDRIVE, SV_CLOUD_RCLONE };
     if ( !cfg )
         return 0;
     if ( filter != SV_CLOUD_NONE )
@@ -5186,7 +5701,7 @@ static int select_target_providers ( const SvConfig* cfg, SvCloudProvider filter
     if ( cfg->redundant_cloud_backup )
     {
         int n = 0;
-        for ( int i = 0; i < 3; ++i )
+        for ( int i = 0; i < 4; ++i )
         {
             if ( is_provider_enabled ( cfg, kAll[ i ] ) )
                 out[ n++ ] = kAll[ i ];
@@ -5198,7 +5713,7 @@ static int select_target_providers ( const SvConfig* cfg, SvCloudProvider filter
         out[ 0 ] = cfg->active_cloud;
         return 1;
     }
-    for ( int i = 0; i < 3; ++i )
+    for ( int i = 0; i < 4; ++i )
     {
         if ( is_provider_enabled ( cfg, kAll[ i ] ) )
         {
@@ -5373,11 +5888,11 @@ static void emit_cloud_progress ( CloudPoolCtx* ctx, SvProgressPhase phase, int 
 
 // A provider may own several concurrent scans or transfers. Count each until
 // it finishes instead of treating the most recent progress event as exclusive.
-static volatile LONG s_provider_workers[ SV_CLOUD_GDRIVE + 1 ];
+static volatile LONG s_provider_workers[ SV_CLOUD_RCLONE + 1 ];
 
 bool sv_cloud_provider_busy ( SvCloudProvider provider )
 {
-    return provider > SV_CLOUD_NONE && provider <= SV_CLOUD_GDRIVE
+    return provider > SV_CLOUD_NONE && provider <= SV_CLOUD_RCLONE
         && InterlockedCompareExchange ( &s_provider_workers[ provider ], 0, 0 ) > 0;
 }
 
@@ -5628,7 +6143,7 @@ static DWORD WINAPI cloud_upload_worker ( LPVOID param )
 
         emit_cloud_progress ( ctx, SV_PROG_CLOUD_UPLOAD, t->game_prog_idx, p );
 
-        char   zip_name[ 64 ], local_zip[ SV_MAX_PATH ], rel_path[ 512 ], terr[ 256 ] = "";
+        char   zip_name[ 64 ], local_zip[ SV_MAX_PATH ] = "", rel_path[ 512 ], terr[ 256 ] = "";
         HANDLE permit = sv_acquire_work_slot ( "Upload", ctx->cfg->cloud_upload_concurrency );
         if ( !permit )
         {
@@ -5654,6 +6169,10 @@ static DWORD WINAPI cloud_upload_worker ( LPVOID param )
         if ( p == SV_CLOUD_WEBDAV )
         {
             ust = sv_webdav_upload_file ( &ctx->cfg->webdav, rel_path, local_zip, terr, sizeof ( terr ) );
+        }
+        else if ( p == SV_CLOUD_RCLONE )
+        {
+            ust = sv_rclone_upload_file ( &ctx->cfg->rclone, rel_path, local_zip, terr, sizeof ( terr ) );
         }
         else if ( p == SV_CLOUD_ONEDRIVE )
         {
@@ -5767,6 +6286,10 @@ static DWORD WINAPI cloud_download_worker ( LPVOID param )
         {
             dst = sv_webdav_download_file ( &ctx->cfg->webdav, rel_path, local_zip, terr, sizeof ( terr ) );
         }
+        else if ( p == SV_CLOUD_RCLONE )
+        {
+            dst = sv_rclone_download_file ( &ctx->cfg->rclone, rel_path, local_zip, terr, sizeof ( terr ) );
+        }
         else if ( p == SV_CLOUD_ONEDRIVE )
         {
             dst = ctx->cfg->onedrive.use_local_sync
@@ -5836,6 +6359,10 @@ static DWORD WINAPI cloud_delete_worker ( LPVOID param )
         if ( p == SV_CLOUD_WEBDAV )
         {
             dst = webdav_delete_file ( &ctx->cfg->webdav, rel_path, derr, sizeof ( derr ) );
+        }
+        else if ( p == SV_CLOUD_RCLONE )
+        {
+            dst = rclone_delete_file ( &ctx->cfg->rclone, rel_path, derr, sizeof ( derr ) );
         }
         else if ( p == SV_CLOUD_ONEDRIVE )
         {
@@ -5964,6 +6491,18 @@ static void inspect_game_for_provider (
     {
         st = webdav_list_files_ex (
             &ctx->cfg->webdav,
+            game_id,
+            &remote_names,
+            &remote_sizes,
+            &remote_mtimes,
+            lerr,
+            sizeof ( lerr )
+        );
+    }
+    else if ( p == SV_CLOUD_RCLONE )
+    {
+        st = rclone_list_files_ex (
+            &ctx->cfg->rclone,
             game_id,
             &remote_names,
             &remote_sizes,
@@ -6559,6 +7098,16 @@ static void cloud_scan_slot ( ScanSlotArgs* a )
                     return;
                 }
             }
+            else if ( selected[ s ] == SV_CLOUD_RCLONE )
+            {
+                SvStatus st = rclone_list_subdirs ( &cfg->rclone, &rdirs );
+                if ( st != SV_OK )
+                {
+                    record_slot_error ( cp, s, st, "无法读取 rclone 备份目录" );
+                    sv_strlist_free ( &rdirs );
+                    return;
+                }
+            }
             else if ( selected[ s ] == SV_CLOUD_ONEDRIVE )
             {
                 if ( cfg->onedrive.use_local_sync )
@@ -6657,7 +7206,7 @@ static SvStatus execute_cloud_sync_pool (
     size_t                   err_cap
 )
 {
-    SvCloudProvider selected[ 3 ] = { 0 };
+    SvCloudProvider selected[ 4 ] = { 0 };
     int             n_slots       = select_target_providers ( cfg, provider_filter, selected );
     if ( n_slots == 0 )
     {
@@ -6677,7 +7226,7 @@ static SvStatus execute_cloud_sync_pool (
     const char*      mname      = mode == SV_SYNC_DOWNLOAD_ONLY   ? sv_tr ( STR_CLOUD_DOWNLOAD_NOW )
                                 : ( mode == SV_SYNC_INCREMENTAL ) ? "云端备份 (仅上传)"
                                                                   : "云端同步 (双向)";
-    ProviderSyncSlot slots[ 3 ] = { 0 };
+    ProviderSyncSlot slots[ 4 ] = { 0 };
     CloudPoolCtx     ctx        = {
         .cfg        = cfg,
         .tmp_dir    = tmp_dir,
@@ -6691,8 +7240,8 @@ static SvStatus execute_cloud_sync_pool (
 
     // 1. Preflight tokens & list files per enabled provider to build upload/download queues
     int          total_scan_games = single_game_id ? 1 : (int) ( gcount > 0 ? gcount : 1 );
-    ScanSlotArgs sargs[ 3 ];
-    HANDLE       sth[ 3 ] = { 0 };
+    ScanSlotArgs sargs[ 4 ];
+    HANDLE       sth[ 4 ] = { 0 };
     for ( int s = 0; s < n_slots; ++s )
     {
         sargs[ s ] = (ScanSlotArgs) {
@@ -6734,7 +7283,7 @@ static SvStatus execute_cloud_sync_pool (
     if ( n_slots > 1 && ctx.up_count > 1 )
     {
         CloudUploadTask* mixed    = (CloudUploadTask*) malloc ( ctx.up_count * sizeof ( CloudUploadTask ) );
-        size_t           pos[ 3 ] = { 0, 0, 0 }, out = 0;
+        size_t           pos[ 4 ] = { 0, 0, 0, 0 }, out = 0;
         if ( mixed )
         {
             while ( out < ctx.up_count )
@@ -7429,6 +7978,38 @@ SvStatus sv_cloud_sync_all_with_db (
                 gcount,
                 nullptr,
                 "WebDAV 仅下载",
+                prog_fn,
+                prog_ctx,
+                nullptr,
+                out_downloaded,
+                err_buf,
+                err_cap
+            );
+            sv_backup_groups_free ( groups, gcount );
+            return dst;
+        }
+        if ( provider_filter == SV_CLOUD_RCLONE )
+        {
+            if ( !cfg->backup_dir[ 0 ] || !cfg->rclone.remote[ 0 ] )
+            {
+                if ( err_buf )
+                    sv_strlcpy ( err_buf, "请先配置 rclone 远端目标", err_cap );
+                return SV_ERR_INVALID;
+            }
+            SvConfig           temp   = *cfg;
+            SvBackupGameGroup* groups = nullptr;
+            size_t             gcount = 0;
+            temp.rclone.enabled       = true;
+            sv_list_backups ( &temp, &groups, &gcount );
+            SvStatus dst = execute_cloud_sync_pool (
+                &temp,
+                SV_CLOUD_RCLONE,
+                SV_SYNC_DOWNLOAD_ONLY,
+                nullptr,
+                groups,
+                gcount,
+                nullptr,
+                "rclone 仅下载",
                 prog_fn,
                 prog_ctx,
                 nullptr,

@@ -844,10 +844,270 @@ static void get_cloud_cache_dir ( const SvConfig* cfg, char* out, size_t cap )
     sv_ensure_dir ( out );
 }
 
+static bool linux_rclone_join ( const SvRcloneConfig* rc, const char* rel_path, char* out, size_t cap )
+{
+    if ( !rc || !rc->remote[ 0 ] || !out || cap == 0 )
+        return false;
+    const char* colon = strchr ( rc->remote, ':' );
+    if ( !colon || colon == rc->remote )
+        return false;
+    char base[ 512 ];
+    sv_strlcpy ( base, rc->remote, sizeof ( base ) );
+    size_t bl = strlen ( base );
+    while ( bl > 0 && base[ bl - 1 ] == '/' )
+        base[ --bl ] = '\0';
+    if ( !rel_path || !rel_path[ 0 ] )
+    {
+        sv_strlcpy ( out, base, cap );
+        return true;
+    }
+    while ( *rel_path == '/' )
+        ++rel_path;
+    if ( base[ bl - 1 ] == ':' )
+        snprintf ( out, cap, "%s%s", base, rel_path );
+    else
+        snprintf ( out, cap, "%s/%s", base, rel_path );
+    return true;
+}
+
+SvStatus sv_rclone_list_remotes ( const char* config_path, SvStrList* out_remotes )
+{
+    if ( !out_remotes )
+        return SV_ERR_INVALID;
+    sv_strlist_init ( out_remotes );
+    char        cfg_file[ SV_MAX_PATH ] = "";
+    const char* env_cfg                 = getenv ( "RCLONE_CONFIG" );
+    if ( config_path && config_path[ 0 ] && sv_file_exists ( config_path ) )
+        sv_strlcpy ( cfg_file, config_path, sizeof ( cfg_file ) );
+    else if ( env_cfg && env_cfg[ 0 ] && sv_file_exists ( env_cfg ) )
+        sv_strlcpy ( cfg_file, env_cfg, sizeof ( cfg_file ) );
+    else
+    {
+        const char* xdg  = getenv ( "XDG_CONFIG_HOME" );
+        const char* home = getenv ( "HOME" );
+        char        cand[ SV_MAX_PATH ];
+        if ( xdg && xdg[ 0 ] )
+        {
+            sv_path_join ( cand, sizeof ( cand ), xdg, "rclone/rclone.conf" );
+            if ( sv_file_exists ( cand ) )
+                sv_strlcpy ( cfg_file, cand, sizeof ( cfg_file ) );
+        }
+        if ( !cfg_file[ 0 ] && home && home[ 0 ] )
+        {
+            sv_path_join ( cand, sizeof ( cand ), home, ".config/rclone/rclone.conf" );
+            if ( sv_file_exists ( cand ) )
+                sv_strlcpy ( cfg_file, cand, sizeof ( cfg_file ) );
+        }
+    }
+    if ( !cfg_file[ 0 ] )
+        return SV_ERR_NOT_FOUND;
+    char*  buf = nullptr;
+    size_t len = 0;
+    if ( !sv_read_entire_file ( cfg_file, &buf, &len ) || !buf )
+    {
+        free ( buf );
+        return SV_ERR_IO;
+    }
+    char* p = buf;
+    while ( *p )
+    {
+        char* nl = strchr ( p, '\n' );
+        if ( nl )
+            *nl = '\0';
+        while ( *p == ' ' || *p == '\t' || *p == '\r' )
+            ++p;
+        size_t l = strlen ( p );
+        while ( l > 0 && ( p[ l - 1 ] == ' ' || p[ l - 1 ] == '\t' || p[ l - 1 ] == '\r' ) )
+            p[ --l ] = '\0';
+        if ( l >= 3 && p[ 0 ] == '[' && p[ l - 1 ] == ']' )
+        {
+            p[ l - 1 ] = '\0';
+            char* name = p + 1;
+            if ( name[ 0 ] )
+                sv_strlist_push_unique_ci ( out_remotes, name );
+        }
+        if ( !nl )
+            break;
+        p = nl + 1;
+    }
+    free ( buf );
+    return SV_OK;
+}
+
+SvStatus sv_rclone_test ( const SvRcloneConfig* rc, char* msg_buf, size_t msg_cap )
+{
+    char target[ 640 ], rclone_exe[ SV_MAX_PATH ];
+    if ( !linux_rclone_join ( rc, "", target, sizeof ( target ) ) )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "Invalid rclone remote (e.g. myremote:GameSaver).", msg_cap );
+        return SV_ERR_INVALID;
+    }
+    if ( !sv_find_rclone_exe ( rclone_exe, sizeof ( rclone_exe ) ) )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "rclone binary not found.", msg_cap );
+        return SV_ERR_NOT_FOUND;
+    }
+    char        out[ 1024 ] = "";
+    const char* argv[ 10 ];
+    int         k = 0;
+    argv[ k++ ]   = rclone_exe;
+    if ( rc->config_path[ 0 ] )
+    {
+        argv[ k++ ] = "--config";
+        argv[ k++ ] = rc->config_path;
+    }
+    argv[ k++ ] = "lsd";
+    argv[ k++ ] = target;
+    argv[ k++ ] = nullptr;
+    int status  = sv_exec_capture ( argv, out, sizeof ( out ), 30000 );
+    if ( status == 0 )
+    {
+        if ( msg_buf )
+            sv_strlcpy ( msg_buf, "rclone OK", msg_cap );
+        return SV_OK;
+    }
+    if ( msg_buf )
+        snprintf ( msg_buf, msg_cap, "rclone test failed (rc=%d)", status );
+    return SV_ERR_NET;
+}
+
+SvStatus sv_rclone_list_files (
+    const SvRcloneConfig* rc,
+    const char*           rel_dir,
+    SvStrList*            out_names,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    sv_strlist_init ( out_names );
+    char target[ 640 ], rclone_exe[ SV_MAX_PATH ];
+    if ( !linux_rclone_join ( rc, rel_dir, target, sizeof ( target ) ) )
+        return SV_ERR_INVALID;
+    if ( !sv_find_rclone_exe ( rclone_exe, sizeof ( rclone_exe ) ) )
+        return SV_ERR_NOT_FOUND;
+    bool        dirs_only = ( !rel_dir || !rel_dir[ 0 ] );
+    const char* argv[ 12 ];
+    int         k = 0;
+    argv[ k++ ]   = rclone_exe;
+    if ( rc->config_path[ 0 ] )
+    {
+        argv[ k++ ] = "--config";
+        argv[ k++ ] = rc->config_path;
+    }
+    argv[ k++ ]  = "lsf";
+    argv[ k++ ]  = dirs_only ? "--dirs-only" : "--files-only";
+    argv[ k++ ]  = "--max-depth";
+    argv[ k++ ]  = "1";
+    argv[ k++ ]  = target;
+    argv[ k++ ]  = nullptr;
+    size_t limit = 1024u * 1024u;
+    char*  out   = malloc ( limit );
+    int    st    = out ? sv_exec_capture ( argv, out, limit, 45000 ) : -1;
+    if ( st == 0 && out )
+    {
+        char* p = out;
+        while ( *p )
+        {
+            char* nl = strchr ( p, '\n' );
+            if ( nl )
+                *nl = '\0';
+            size_t l = strlen ( p );
+            while ( l > 0 && ( p[ l - 1 ] == '\r' || p[ l - 1 ] == '/' ) )
+                p[ --l ] = '\0';
+            if ( l > 0 && p[ 0 ] != '.' )
+                sv_strlist_push_unique_ci ( out_names, p );
+            if ( !nl )
+                break;
+            p = nl + 1;
+        }
+        free ( out );
+        return SV_OK;
+    }
+    free ( out );
+    if ( st == 3 )
+        return SV_OK;
+    if ( err_buf )
+        snprintf ( err_buf, err_cap, "rclone lsf failed (rc=%d)", st );
+    return SV_ERR_NET;
+}
+
+SvStatus sv_rclone_upload_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    char target[ 640 ], rclone_exe[ SV_MAX_PATH ];
+    if ( !linux_rclone_join ( rc, rel_path, target, sizeof ( target ) ) || !local_file
+         || !sv_file_exists ( local_file ) )
+        return SV_ERR_INVALID;
+    if ( !sv_find_rclone_exe ( rclone_exe, sizeof ( rclone_exe ) ) )
+        return SV_ERR_NOT_FOUND;
+    char        out[ 512 ] = "";
+    const char* argv[ 12 ];
+    int         k = 0;
+    argv[ k++ ]   = rclone_exe;
+    if ( rc->config_path[ 0 ] )
+    {
+        argv[ k++ ] = "--config";
+        argv[ k++ ] = rc->config_path;
+    }
+    argv[ k++ ] = "copyto";
+    argv[ k++ ] = "--ignore-existing";
+    argv[ k++ ] = local_file;
+    argv[ k++ ] = target;
+    argv[ k++ ] = nullptr;
+    int st      = sv_exec_capture ( argv, out, sizeof ( out ), 180000 );
+    if ( st == 0 )
+        return SV_OK;
+    if ( err_buf )
+        snprintf ( err_buf, err_cap, "rclone upload failed (rc=%d)", st );
+    return SV_ERR_NET;
+}
+
+SvStatus sv_rclone_download_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+)
+{
+    char target[ 640 ], rclone_exe[ SV_MAX_PATH ];
+    if ( !linux_rclone_join ( rc, rel_path, target, sizeof ( target ) ) || !local_file )
+        return SV_ERR_INVALID;
+    if ( !sv_find_rclone_exe ( rclone_exe, sizeof ( rclone_exe ) ) )
+        return SV_ERR_NOT_FOUND;
+    char        out[ 512 ] = "";
+    const char* argv[ 12 ];
+    int         k = 0;
+    argv[ k++ ]   = rclone_exe;
+    if ( rc->config_path[ 0 ] )
+    {
+        argv[ k++ ] = "--config";
+        argv[ k++ ] = rc->config_path;
+    }
+    argv[ k++ ] = "copyto";
+    argv[ k++ ] = target;
+    argv[ k++ ] = local_file;
+    argv[ k++ ] = nullptr;
+    int st      = sv_exec_capture ( argv, out, sizeof ( out ), 180000 );
+    if ( st == 0 )
+        return SV_OK;
+    if ( err_buf )
+        snprintf ( err_buf, err_cap, "rclone download failed (rc=%d)", st );
+    return SV_ERR_NET;
+}
+
 typedef struct CloudStore
 {
     const char*           name;
     const SvWebDavConfig* dav;
+    const SvRcloneConfig* rclone;
     char                  root[ SV_MAX_PATH ];
 } CloudStore;
 
@@ -878,6 +1138,8 @@ static SvStatus list_remote ( SyncJob* job, const CloudStore* store, const char*
 {
     if ( store->dav )
         return sv_webdav_list_files ( store->dav, game, names, job->error, job->cap );
+    if ( store->rclone )
+        return sv_rclone_list_files ( store->rclone, game, names, job->error, job->cap );
     char dir[ SV_MAX_PATH ];
     sv_path_join ( dir, sizeof ( dir ), store->root, game ? game : "" );
     DIR* d = opendir ( dir );
@@ -939,21 +1201,22 @@ static SvStatus download_one (
     snprintf ( rel, sizeof ( rel ), "%s/%s", gid, name );
     if ( existing && ( !sv_has_progress_schema ( existing ) || job->mode == SV_SYNC_DOWNLOAD_ONLY ) )
         return SV_OK;
-    if ( store->dav && existing )
+    if ( ( store->dav || store->rclone ) && existing )
     {
-        // WebDAV confirms an immutable (game,version) pair. Do not download all old ZIPs on every sync.
+        // Remote confirms an immutable (game,version) pair. Do not download all old ZIPs on every sync.
         if ( !sv_strlist_contains_ci ( &job->remote, rel ) && !sv_strlist_push ( &job->remote, rel ) )
             return SV_ERR_IO;
         return SV_OK;
     }
-    if ( store->dav )
+    if ( store->dav || store->rclone )
     {
         sv_path_join ( zip, sizeof ( zip ), job->cache, "download-XXXXXX" );
         int fd = mkstemp ( zip );
         if ( fd < 0 )
             return SV_ERR_IO;
         close ( fd );
-        SvStatus st = sv_webdav_download_file ( store->dav, rel, zip, job->error, job->cap );
+        SvStatus st = store->dav ? sv_webdav_download_file ( store->dav, rel, zip, job->error, job->cap )
+                                 : sv_rclone_download_file ( store->rclone, rel, zip, job->error, job->cap );
         if ( st != SV_OK )
         {
             unlink ( zip );
@@ -997,7 +1260,7 @@ static SvStatus download_one (
             SV_LOG_INFO ( "cloud", "[%s] Downloaded %s", store->name, rel );
         }
     }
-    if ( store->dav )
+    if ( store->dav || store->rclone )
         unlink ( zip );
     if ( st == SV_OK && !sv_strlist_contains_ci ( &job->remote, rel ) && !sv_strlist_push ( &job->remote, rel ) )
         st = SV_ERR_IO;
@@ -1056,7 +1319,7 @@ static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBac
         bool replace = false;
         if ( sv_strlist_contains_ci ( &names, name ) )
         {
-            if ( !sv_has_progress_schema ( v ) || job->mode != SV_SYNC_BIDIRECTIONAL || store->dav )
+            if ( !sv_has_progress_schema ( v ) || job->mode != SV_SYNC_BIDIRECTIONAL || store->dav || store->rclone )
                 continue;
             char     fp[ 65 ];
             uint64_t remote_ms;
@@ -1082,6 +1345,8 @@ static SvStatus upload_game ( SyncJob* job, const CloudStore* store, const SvBac
         }
         if ( store->dav )
             st = sv_webdav_upload_file ( store->dav, rel, packed, job->error, job->cap );
+        else if ( store->rclone )
+            st = sv_rclone_upload_file ( store->rclone, rel, packed, job->error, job->cap );
         else if (
             ( replace && !sv_preserve_cloud_zip ( g->game_id, dst ) ) || ( !replace && sv_path_exists ( dst ) )
             || !sv_copy_file_atomic_sync ( packed, dst, nullptr, 0 )
@@ -1293,10 +1558,10 @@ static SvStatus run_sync (
          || ( mode != SV_SYNC_INCREMENTAL && mode != SV_SYNC_BIDIRECTIONAL && mode != SV_SYNC_DOWNLOAD_ONLY ) )
         return SV_ERR_INVALID;
     SyncJob    job = { .cfg = cfg, .mode = mode, .game = gid, .progress = fn, .ctx = ctx, .error = err, .cap = cap };
-    CloudStore stores[ 3 ]               = { 0 };
-    static const SvCloudProvider order[] = { SV_CLOUD_GDRIVE, SV_CLOUD_ONEDRIVE, SV_CLOUD_WEBDAV };
+    CloudStore stores[ 4 ]               = { 0 };
+    static const SvCloudProvider order[] = { SV_CLOUD_GDRIVE, SV_CLOUD_ONEDRIVE, SV_CLOUD_WEBDAV, SV_CLOUD_RCLONE };
     size_t                       n       = 0;
-    for ( size_t i = 0; i < 3; ++i )
+    for ( size_t i = 0; i < 4; ++i )
     {
         SvCloudProvider p = order[ i ];
         if ( provider != SV_CLOUD_NONE && provider != p )
@@ -1312,6 +1577,15 @@ static SvStatus run_sync (
                 return sync_error ( &job, SV_ERR_INVALID, "WebDAV URL is empty." );
             stores[ n ].dav    = &cfg->webdav;
             stores[ n++ ].name = "WebDAV";
+        }
+        else if ( p == SV_CLOUD_RCLONE )
+        {
+            if ( !cfg->rclone.enabled )
+                continue;
+            if ( !cfg->rclone.remote[ 0 ] )
+                return sync_error ( &job, SV_ERR_INVALID, "rclone remote is empty." );
+            stores[ n ].rclone = &cfg->rclone;
+            stores[ n++ ].name = "rclone";
         }
         else
         {

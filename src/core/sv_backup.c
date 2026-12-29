@@ -105,7 +105,22 @@ static bool make_stage ( const char* parent, char* out, size_t cap )
 static bool move_path ( const char* source, const char* target, DWORD flags )
 {
     wchar_t *from = sv_utf8_to_wide ( source ), *to = sv_utf8_to_wide ( target );
-    bool     ok = from && to && MoveFileExW ( from, to, flags );
+    bool     ok = false;
+    if ( from && to )
+    {
+        for ( int attempt = 0; attempt < 5; ++attempt )
+        {
+            if ( MoveFileExW ( from, to, flags ) )
+            {
+                ok = true;
+                break;
+            }
+            DWORD err = GetLastError ();
+            if ( err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION )
+                break;
+            Sleep ( 15 );
+        }
+    }
     free ( from );
     free ( to );
     return ok;
@@ -4267,7 +4282,8 @@ bool sv_pack_version_zip_cached (
     if ( !ver || !out_zip || out_cap == 0 )
         return false;
     if ( !cache_dir || !cache_dir[ 0 ] )
-        return sv_pack_version_zip ( ver, out_zip );
+        return out_zip[ 0 ] != '\0' && sv_pack_version_zip ( ver, out_zip );
+    out_zip[ 0 ] = '\0';
     if ( !sv_ensure_dir ( cache_dir ) )
         return false;
 
@@ -4309,7 +4325,7 @@ bool sv_pack_version_zip_cached (
         snprintf (
             tmp_path,
             sizeof ( tmp_path ),
-            "%s.tmp%lu_%lu",
+            "%s.tmp_%lu_%lu.zip",
             zip_path,
             (unsigned long) GetCurrentProcessId (),
             (unsigned long) GetCurrentThreadId ()
@@ -4339,13 +4355,40 @@ bool sv_pack_version_zip_cached (
                     *out_zip_bytes = zsize;
                 ok = true;
             }
+            else if ( stable )
+            {
+                // Keep the already-valid packed archive when replacing the cached slot fails
+                // (for example, another reader still holds zip_path open).
+                uint64_t zsize = 0, zmt = 0, zfiles = 0;
+                sv_walk_stats ( tmp_path, false, &zsize, &zmt, &zfiles );
+                sv_strlcpy ( out_zip, tmp_path, out_cap );
+                if ( out_zip_bytes )
+                    *out_zip_bytes = zsize;
+                ok = true;
+            }
             else
             {
                 // Source changed while packing: do not cache a possibly mixed archive,
-                // but still hand the caller a freshly packed file for this upload.
+                // but still hand the caller a freshly packed file at a valid path.
                 sv_remove_tree ( tmp_path );
-                if ( sv_pack_version_zip ( ver, out_zip ) )
+                char once_path[ SV_MAX_PATH + 64 ];
+                snprintf (
+                    once_path,
+                    sizeof ( once_path ),
+                    "%s.once_%lu_%lu.zip",
+                    zip_path,
+                    (unsigned long) GetCurrentProcessId (),
+                    (unsigned long) GetCurrentThreadId ()
+                );
+                if ( sv_pack_version_zip ( ver, once_path ) )
+                {
+                    uint64_t zsize = 0, zmt = 0, zfiles = 0;
+                    sv_walk_stats ( once_path, false, &zsize, &zmt, &zfiles );
+                    sv_strlcpy ( out_zip, once_path, out_cap );
+                    if ( out_zip_bytes )
+                        *out_zip_bytes = zsize;
                     ok = true;
+                }
             }
         }
     }

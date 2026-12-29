@@ -63,6 +63,9 @@ typedef struct UiApp
     GtkWidget* cloud_wd_url;
     GtkWidget* cloud_wd_user;
     GtkWidget* cloud_wd_pass;
+    GtkWidget* cloud_rc_chk;
+    GtkWidget* cloud_rc_remote;
+    GtkWidget* cloud_rc_cfg;
     GtkWidget* cloud_status_lbl;
     GtkWidget* schedule_enabled;
     GtkWidget* schedule_action;
@@ -1645,6 +1648,17 @@ static void on_cloud_save_and_sync ( GtkButton* btn, gpointer user_data )
         gtk_entry_get_text ( GTK_ENTRY ( app->cloud_wd_pass ) ),
         sizeof ( app->cfg.webdav.password )
     );
+    app->cfg.rclone.enabled = gtk_toggle_button_get_active ( GTK_TOGGLE_BUTTON ( app->cloud_rc_chk ) );
+    sv_strlcpy (
+        app->cfg.rclone.remote,
+        gtk_entry_get_text ( GTK_ENTRY ( app->cloud_rc_remote ) ),
+        sizeof ( app->cfg.rclone.remote )
+    );
+    sv_strlcpy (
+        app->cfg.rclone.config_path,
+        gtk_entry_get_text ( GTK_ENTRY ( app->cloud_rc_cfg ) ),
+        sizeof ( app->cfg.rclone.config_path )
+    );
     app->cfg.redundant_cloud_backup = true;
     read_schedule ( app );
     if ( !sv_config_save ( &app->cfg, nullptr ) )
@@ -1707,6 +1721,19 @@ static void on_cloud_test_webdav ( GtkButton* btn, gpointer user_data )
     sv_strlcpy ( wd.password, gtk_entry_get_text ( GTK_ENTRY ( app->cloud_wd_pass ) ), sizeof ( wd.password ) );
     char msg[ 256 ] = "";
     sv_webdav_test ( &wd, msg, sizeof ( msg ) );
+    gtk_label_set_text ( GTK_LABEL ( app->cloud_status_lbl ), msg );
+    set_status ( app, msg );
+}
+
+static void on_cloud_test_rclone ( GtkButton* btn, gpointer user_data )
+{
+    (void) btn;
+    UiApp*         app = (UiApp*) user_data;
+    SvRcloneConfig rc  = app->cfg.rclone;
+    sv_strlcpy ( rc.remote, gtk_entry_get_text ( GTK_ENTRY ( app->cloud_rc_remote ) ), sizeof ( rc.remote ) );
+    sv_strlcpy ( rc.config_path, gtk_entry_get_text ( GTK_ENTRY ( app->cloud_rc_cfg ) ), sizeof ( rc.config_path ) );
+    char msg[ 256 ] = "";
+    sv_rclone_test ( &rc, msg, sizeof ( msg ) );
     gtk_label_set_text ( GTK_LABEL ( app->cloud_status_lbl ), msg );
     set_status ( app, msg );
 }
@@ -2221,6 +2248,28 @@ static GtkWidget* build_cloud_page ( UiApp* app )
     gtk_box_pack_start ( GTK_BOX ( wd_card ), app->cloud_wd_pass, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( wd_card ), wd_btns, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( vbox ), wd_card, FALSE, FALSE, 0 );
+
+    // 4. rclone
+    GtkWidget* rc_card = gtk_box_new ( GTK_ORIENTATION_VERTICAL, 6 );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( rc_card ), "sv-card" );
+    app->cloud_rc_chk = gtk_check_button_new_with_label ( "rclone · Remote (S3 / SFTP / SMB / WebDAV)" );
+    gtk_toggle_button_set_active ( GTK_TOGGLE_BUTTON ( app->cloud_rc_chk ), app->cfg.rclone.enabled );
+    app->cloud_rc_remote = gtk_entry_new ();
+    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_rc_remote ), "myremote:GameSaver" );
+    gtk_entry_set_text ( GTK_ENTRY ( app->cloud_rc_remote ), app->cfg.rclone.remote );
+    app->cloud_rc_cfg = gtk_entry_new ();
+    gtk_entry_set_placeholder_text ( GTK_ENTRY ( app->cloud_rc_cfg ), "Optional rclone.conf path" );
+    gtk_entry_set_text ( GTK_ENTRY ( app->cloud_rc_cfg ), app->cfg.rclone.config_path );
+    GtkWidget* rc_btns = gtk_box_new ( GTK_ORIENTATION_HORIZONTAL, 8 );
+    GtkWidget* b_rtest = gtk_button_new_with_label ( sv_tr ( STR_CLOUD_TEST_CONN ) );
+    gtk_style_context_add_class ( gtk_widget_get_style_context ( b_rtest ), "sv-sec-btn" );
+    g_signal_connect ( b_rtest, "clicked", G_CALLBACK ( on_cloud_test_rclone ), app );
+    gtk_box_pack_start ( GTK_BOX ( rc_btns ), b_rtest, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( rc_card ), app->cloud_rc_chk, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( rc_card ), app->cloud_rc_remote, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( rc_card ), app->cloud_rc_cfg, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( rc_card ), rc_btns, FALSE, FALSE, 0 );
+    gtk_box_pack_start ( GTK_BOX ( vbox ), rc_card, FALSE, FALSE, 0 );
     gtk_box_pack_start ( GTK_BOX ( vbox ), schedule_card ( app ), FALSE, FALSE, 0 );
     gtk_widget_set_halign ( b_save, GTK_ALIGN_START );
     gtk_box_pack_start ( GTK_BOX ( vbox ), b_save, FALSE, FALSE, 0 );

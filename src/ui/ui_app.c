@@ -49,6 +49,8 @@ typedef enum EditId
     EDIT_WD_URL,
     EDIT_WD_USER,
     EDIT_WD_PASS,
+    EDIT_RC_REMOTE,
+    EDIT_RC_CONFIG,
     EDIT_OD_CID,
     EDIT_OD_FOLDER,
     EDIT_GD_CID,
@@ -147,6 +149,13 @@ typedef enum HitAction
     ACT_TOGGLE_WD,
     ACT_TEST_WD,
     ACT_SYNC_WD,
+    ACT_TOGGLE_RC,
+    ACT_TEST_RC,
+    ACT_SYNC_RC,
+    ACT_DOWNLOAD_RC,
+    ACT_RCLONE_PRESET,
+    ACT_REFRESH_RC_REMOTES,
+    ACT_PICK_RC_CONFIG,
     ACT_TOGGLE_OD,
     ACT_QUICK_OD,
     ACT_PICK_OD_DIR,
@@ -268,6 +277,7 @@ typedef enum WorkerTask
     WTASK_AUTH_GD,
     WTASK_TEST_GD,
     WTASK_TEST_WD,
+    WTASK_TEST_RC,
     WTASK_AGENT_START,
     WTASK_AGENT_STOP,
     WTASK_AGENT_PAUSE_RESUME,
@@ -361,24 +371,26 @@ typedef struct AppState
     char               selected_restore_ver_id[ 64 ];
     SvAgentStatus      agent_status;
 
-    char search_query[ 128 ];
-    char restore_search_query[ 128 ];
-    char custom_title[ SV_MAX_NAME ];
-    char custom_exe[ SV_MAX_NAME ];
-    char custom_path[ SV_MAX_PATH ];
-    char custom_reg[ SV_MAX_PATH ];
-    char custom_poster[ SV_MAX_PATH ];
-    bool export_include_cfg;
-    bool export_include_sec;
-    bool od_show_advanced;
-    bool gd_show_advanced;
-    bool local_od_available;
-    bool local_od_installed;
-    char local_od_dir[ SV_MAX_PATH ];
-    char local_od_email[ 128 ];
-    bool local_gd_available;
-    bool local_gd_installed;
-    char local_gd_dir[ SV_MAX_PATH ];
+    char      search_query[ 128 ];
+    char      restore_search_query[ 128 ];
+    char      custom_title[ SV_MAX_NAME ];
+    char      custom_exe[ SV_MAX_NAME ];
+    char      custom_path[ SV_MAX_PATH ];
+    char      custom_reg[ SV_MAX_PATH ];
+    char      custom_poster[ SV_MAX_PATH ];
+    bool      export_include_cfg;
+    bool      export_include_sec;
+    bool      od_show_advanced;
+    bool      gd_show_advanced;
+    bool      local_od_available;
+    bool      local_od_installed;
+    char      local_od_dir[ SV_MAX_PATH ];
+    char      local_od_email[ 128 ];
+    bool      local_gd_available;
+    bool      local_gd_installed;
+    char      local_gd_dir[ SV_MAX_PATH ];
+    bool      rclone_bin_available;
+    SvStrList rclone_remotes;
 
     volatile LONG  active_workers;
     volatile LONG  deep_scan_busy;
@@ -442,9 +454,9 @@ typedef struct AppState
         double hero_ring_t0;
         bool   hero_ring_active;
 
-        float card_en[ 3 ];
-        float card_en_vel[ 3 ];
-        float card_en_target[ 3 ];
+        float card_en[ 4 ];
+        float card_en_vel[ 4 ];
+        float card_en_target[ 4 ];
 
         float sched_en;
         float sched_en_vel;
@@ -466,8 +478,8 @@ typedef struct AppState
         float card_adv_vel[ 2 ];
         float card_adv_target[ 2 ];
 
-        float card_hov[ 3 ];
-        float card_hov_target[ 3 ];
+        float card_hov[ 4 ];
+        float card_hov_target[ 4 ];
 
         float toggle_pos[ 18 ];
         float toggle_vel[ 18 ];
@@ -615,7 +627,7 @@ static void anim_kick ( void )
 static int anim_enabled_cloud_count ( void )
 {
     return ( g_app.cfg.gdrive.enabled ? 1 : 0 ) + ( g_app.cfg.onedrive.enabled ? 1 : 0 )
-         + ( g_app.cfg.webdav.enabled ? 1 : 0 );
+         + ( g_app.cfg.webdav.enabled ? 1 : 0 ) + ( g_app.cfg.rclone.enabled ? 1 : 0 );
 }
 
 static const struct
@@ -668,7 +680,7 @@ static void anim_init_from_state ( void )
     g_app.anim.seg_target = g_app.anim.seg_pos;
     g_app.anim.seg_vel    = 0.0f;
 
-    float ring                  = (float) anim_enabled_cloud_count () / 3.0f;
+    float ring                  = (float) anim_enabled_cloud_count () / 4.0f;
     g_app.anim.hero_ring        = ring;
     g_app.anim.hero_ring_from   = ring;
     g_app.anim.hero_ring_to     = ring;
@@ -677,6 +689,7 @@ static void anim_init_from_state ( void )
     g_app.anim.card_en[ 0 ] = g_app.anim.card_en_target[ 0 ] = g_app.cfg.gdrive.enabled ? 1.0f : 0.0f;
     g_app.anim.card_en[ 1 ] = g_app.anim.card_en_target[ 1 ] = g_app.cfg.onedrive.enabled ? 1.0f : 0.0f;
     g_app.anim.card_en[ 2 ] = g_app.anim.card_en_target[ 2 ] = g_app.cfg.webdav.enabled ? 1.0f : 0.0f;
+    g_app.anim.card_en[ 3 ] = g_app.anim.card_en_target[ 3 ] = g_app.cfg.rclone.enabled ? 1.0f : 0.0f;
     g_app.anim.auto_bk_en = g_app.anim.auto_bk_en_target = g_app.cfg.auto_backup_enabled ? 1.0f : 0.0f;
     g_app.anim.auto_bk_en_vel                            = 0.0f;
     g_app.anim.auto_mode_pos                             = g_app.anim.auto_mode_target =
@@ -706,7 +719,7 @@ static void anim_init_from_state ( void )
 
 static void anim_sync_cloud_targets ( void )
 {
-    float next_ring = (float) anim_enabled_cloud_count () / 3.0f;
+    float next_ring = (float) anim_enabled_cloud_count () / 4.0f;
     if ( fabsf ( next_ring - g_app.anim.hero_ring_to ) > 0.001f )
     {
         if ( !anim_system_enabled () )
@@ -723,12 +736,13 @@ static void anim_sync_cloud_targets ( void )
             anim_kick ();
         }
     }
-    float en_t[ 3 ] = {
+    float en_t[ 4 ] = {
         g_app.cfg.gdrive.enabled ? 1.0f : 0.0f,
         g_app.cfg.onedrive.enabled ? 1.0f : 0.0f,
         g_app.cfg.webdav.enabled ? 1.0f : 0.0f,
+        g_app.cfg.rclone.enabled ? 1.0f : 0.0f,
     };
-    for ( int i = 0; i < 3; ++i )
+    for ( int i = 0; i < 4; ++i )
     {
         if ( fabsf ( en_t[ i ] - g_app.anim.card_en_target[ i ] ) > 0.001f )
         {
@@ -890,6 +904,8 @@ static int anim_toggle_slot_for_action ( HitAction act )
         return 2;
     case ACT_TOGGLE_WD:
         return 3;
+    case ACT_TOGGLE_RC:
+        return 17;
     case ACT_TOGGLE_GD_FORCE_API:
         return 4;
     case ACT_TOGGLE_OD_FORCE_API:
@@ -1092,7 +1108,7 @@ static void anim_tick ( void )
              dt
          ) )
         any = true;
-    for ( int i = 0; i < 3; ++i )
+    for ( int i = 0; i < 4; ++i )
     {
         if ( anim_step_spring (
                  &g_app.anim.card_en[ i ],
@@ -1625,6 +1641,12 @@ static void apply_edit_change ( EditId id )
     case EDIT_WD_PASS:
         sv_strlcpy ( g_app.cfg.webdav.password, val, sizeof ( g_app.cfg.webdav.password ) );
         break;
+    case EDIT_RC_REMOTE:
+        sv_strlcpy ( g_app.cfg.rclone.remote, val, sizeof ( g_app.cfg.rclone.remote ) );
+        break;
+    case EDIT_RC_CONFIG:
+        sv_strlcpy ( g_app.cfg.rclone.config_path, val, sizeof ( g_app.cfg.rclone.config_path ) );
+        break;
     case EDIT_OD_CID:
         sv_strlcpy ( g_app.cfg.onedrive.client_id, val, sizeof ( g_app.cfg.onedrive.client_id ) );
         break;
@@ -1781,6 +1803,10 @@ static size_t edit_field_max_bytes ( EditId id )
         return sizeof ( g_app.cfg.webdav.username ) - 1;
     case EDIT_WD_PASS:
         return sizeof ( g_app.cfg.webdav.password ) - 1;
+    case EDIT_RC_REMOTE:
+        return sizeof ( g_app.cfg.rclone.remote ) - 1;
+    case EDIT_RC_CONFIG:
+        return sizeof ( g_app.cfg.rclone.config_path ) - 1;
     case EDIT_OD_CID:
         return sizeof ( g_app.cfg.onedrive.client_id ) - 1;
     case EDIT_OD_FOLDER:
@@ -1988,6 +2014,9 @@ static void refresh_local_cloud_detection ( void )
     );
     g_app.local_gd_available =
         sv_detect_local_gdrive ( g_app.local_gd_dir, sizeof ( g_app.local_gd_dir ), &g_app.local_gd_installed );
+    g_app.rclone_bin_available = sv_find_rclone_exe ( nullptr, 0 );
+    sv_strlist_free ( &g_app.rclone_remotes );
+    sv_rclone_list_remotes ( g_app.cfg.rclone.config_path, &g_app.rclone_remotes );
 }
 
 static int cmp_display_indices ( const void* a, const void* b )
@@ -3775,6 +3804,10 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
             {
                 source = "WebDAV";
             }
+            else if ( job->sync_provider == SV_CLOUD_RCLONE )
+            {
+                source = "rclone";
+            }
             else if ( job->sync_provider == SV_CLOUD_GDRIVE || job->sync_provider == SV_CLOUD_ONEDRIVE )
             {
                 bool                      google = job->sync_provider == SV_CLOUD_GDRIVE;
@@ -3934,6 +3967,10 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
     else if ( job->task == WTASK_TEST_WD )
     {
         res->ok = ( sv_webdav_test ( &job->cfg.webdav, res->msg, sizeof ( res->msg ) ) == SV_OK );
+    }
+    else if ( job->task == WTASK_TEST_RC )
+    {
+        res->ok = ( sv_rclone_test ( &job->cfg.rclone, res->msg, sizeof ( res->msg ) ) == SV_OK );
     }
     else if ( job->task == WTASK_QUICK_OD )
     {
@@ -4182,7 +4219,7 @@ static void start_simple_task ( WorkerTask task, const char* busy_msg )
 {
     if ( !cfg )
         return "未启用";
-    static const SvCloudProvider kAll[ 3 ] = { SV_CLOUD_WEBDAV, SV_CLOUD_ONEDRIVE, SV_CLOUD_GDRIVE };
+    static const SvCloudProvider kAll[ 4 ] = { SV_CLOUD_WEBDAV, SV_CLOUD_ONEDRIVE, SV_CLOUD_GDRIVE, SV_CLOUD_RCLONE };
     SvCloudProvider              chosen    = SV_CLOUD_NONE;
     if ( cfg->active_cloud == SV_CLOUD_WEBDAV && cfg->webdav.enabled )
         chosen = SV_CLOUD_WEBDAV;
@@ -4190,13 +4227,16 @@ static void start_simple_task ( WorkerTask task, const char* busy_msg )
         chosen = SV_CLOUD_ONEDRIVE;
     else if ( cfg->active_cloud == SV_CLOUD_GDRIVE && cfg->gdrive.enabled )
         chosen = SV_CLOUD_GDRIVE;
+    else if ( cfg->active_cloud == SV_CLOUD_RCLONE && cfg->rclone.enabled )
+        chosen = SV_CLOUD_RCLONE;
     else
     {
-        for ( int i = 0; i < 3; ++i )
+        for ( int i = 0; i < 4; ++i )
         {
             if ( ( kAll[ i ] == SV_CLOUD_WEBDAV && cfg->webdav.enabled )
                  || ( kAll[ i ] == SV_CLOUD_ONEDRIVE && cfg->onedrive.enabled )
-                 || ( kAll[ i ] == SV_CLOUD_GDRIVE && cfg->gdrive.enabled ) )
+                 || ( kAll[ i ] == SV_CLOUD_GDRIVE && cfg->gdrive.enabled )
+                 || ( kAll[ i ] == SV_CLOUD_RCLONE && cfg->rclone.enabled ) )
             {
                 chosen = kAll[ i ];
                 break;
@@ -4211,6 +4251,8 @@ static void start_simple_task ( WorkerTask task, const char* busy_msg )
         return "OneDrive";
     case SV_CLOUD_GDRIVE:
         return "Google Drive";
+    case SV_CLOUD_RCLONE:
+        return "rclone";
     default:
         return "未启用";
     }
@@ -4222,7 +4264,8 @@ static void sync_active_cloud_fallback ( SvConfig* cfg )
         return;
     if ( ( cfg->active_cloud == SV_CLOUD_WEBDAV && cfg->webdav.enabled )
          || ( cfg->active_cloud == SV_CLOUD_ONEDRIVE && cfg->onedrive.enabled )
-         || ( cfg->active_cloud == SV_CLOUD_GDRIVE && cfg->gdrive.enabled ) )
+         || ( cfg->active_cloud == SV_CLOUD_GDRIVE && cfg->gdrive.enabled )
+         || ( cfg->active_cloud == SV_CLOUD_RCLONE && cfg->rclone.enabled ) )
     {
         return;
     }
@@ -4232,6 +4275,8 @@ static void sync_active_cloud_fallback ( SvConfig* cfg )
         cfg->active_cloud = SV_CLOUD_ONEDRIVE;
     else if ( cfg->gdrive.enabled )
         cfg->active_cloud = SV_CLOUD_GDRIVE;
+    else if ( cfg->rclone.enabled )
+        cfg->active_cloud = SV_CLOUD_RCLONE;
     else
         cfg->active_cloud = SV_CLOUD_NONE;
 }
@@ -4247,6 +4292,8 @@ static void set_cloud_provider_enabled ( SvCloudProvider p, bool on )
             g_app.cfg.onedrive.enabled = true;
         else if ( p == SV_CLOUD_GDRIVE )
             g_app.cfg.gdrive.enabled = true;
+        else if ( p == SV_CLOUD_RCLONE )
+            g_app.cfg.rclone.enabled = true;
         if ( !g_app.cfg.redundant_cloud_backup )
         {
             if ( p != SV_CLOUD_WEBDAV )
@@ -4255,6 +4302,8 @@ static void set_cloud_provider_enabled ( SvCloudProvider p, bool on )
                 g_app.cfg.onedrive.enabled = false;
             if ( p != SV_CLOUD_GDRIVE )
                 g_app.cfg.gdrive.enabled = false;
+            if ( p != SV_CLOUD_RCLONE )
+                g_app.cfg.rclone.enabled = false;
         }
     }
     else
@@ -4265,6 +4314,8 @@ static void set_cloud_provider_enabled ( SvCloudProvider p, bool on )
             g_app.cfg.onedrive.enabled = false;
         else if ( p == SV_CLOUD_GDRIVE )
             g_app.cfg.gdrive.enabled = false;
+        else if ( p == SV_CLOUD_RCLONE )
+            g_app.cfg.rclone.enabled = false;
         sync_active_cloud_fallback ( &g_app.cfg );
     }
 }
@@ -7206,6 +7257,7 @@ typedef enum ProviderIconKind
     PROV_ICON_GDRIVE   = 0,
     PROV_ICON_ONEDRIVE = 1,
     PROV_ICON_WEBDAV   = 2,
+    PROV_ICON_RCLONE   = 3,
 } ProviderIconKind;
 
 static void draw_provider_icon_box ( float x, float y, bool enabled, ProviderIconKind kind )
@@ -7228,6 +7280,17 @@ static void draw_provider_icon_box ( float x, float y, bool enabled, ProviderIco
         {
             ui_draw_onedrive_logo ( &g_app.ren, x + 20.0f, y + 20.0f, 26.0f, alpha );
         }
+        return;
+    }
+    if ( kind == PROV_ICON_RCLONE )
+    {
+        D2D1_COLOR_F g0 =
+            enabled ? (D2D1_COLOR_F) { 0.082f, 0.565f, 0.659f, 1.0f } : (D2D1_COLOR_F) { 0.54f, 0.54f, 0.56f, 0.85f };
+        D2D1_COLOR_F g1 =
+            enabled ? (D2D1_COLOR_F) { 0.212f, 0.761f, 0.835f, 1.0f } : (D2D1_COLOR_F) { 0.39f, 0.39f, 0.41f, 0.85f };
+        ui_fill_linear_gradient_round_rect ( &g_app.ren, x, y, 40.0f, 40.0f, 9.0f, x, y, x + 40.0f, y + 40.0f, g0, g1 );
+        D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, enabled ? 0.98f : 0.78f };
+        ui_draw_icon ( &g_app.ren, 0xE895, x, y, 40.0f, 40.0f, white );
         return;
     }
     D2D1_COLOR_F g0 =
@@ -7315,6 +7378,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
     bool gd_busy        = sv_cloud_provider_busy ( SV_CLOUD_GDRIVE );
     bool od_busy        = sv_cloud_provider_busy ( SV_CLOUD_ONEDRIVE );
     bool wd_busy        = sv_cloud_provider_busy ( SV_CLOUD_WEBDAV );
+    bool rc_busy        = sv_cloud_provider_busy ( SV_CLOUD_RCLONE );
     bool busy           = InterlockedCompareExchange ( &g_app.batch_sync_active, 0, 0 ) > 0;
     int  enabled_clouds = anim_enabled_cloud_count ();
     bool download_only  = ( g_app.cfg.sync_mode == SV_SYNC_DOWNLOAD_ONLY );
@@ -7480,7 +7544,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
         pal->accent
     );
     char ring_txt[ 16 ];
-    snprintf ( ring_txt, sizeof ( ring_txt ), "%d/3", enabled_clouds );
+    snprintf ( ring_txt, sizeof ( ring_txt ), "%d/4", enabled_clouds );
     ui_draw_text (
         &g_app.ren,
         g_app.ren.tf_heading,
@@ -7498,7 +7562,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
     snprintf (
         hero_title,
         sizeof ( hero_title ),
-        "%s · %d/3",
+        "%s · %d/4",
         enabled_clouds > 0 ? sv_tr ( STR_CLOUD_HERO_ALL_OK ) : sv_tr ( STR_CLOUD_HERO_DISABLED ),
         enabled_clouds
     );
@@ -7574,9 +7638,22 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
     }
     if ( g_app.cfg.webdav.enabled )
     {
-        const char* t  = "WebDAV (rclone)";
-        float       pw = ui_btn_w ( g_app.ren.tf_caption_bold, t, 20.0f, 96.0f );
+        const char* t  = "WebDAV";
+        float       pw = ui_btn_w ( g_app.ren.tf_caption_bold, t, 20.0f, 68.0f );
         draw_badge ( pal, px, py, pw, 20.0f, t, pal->text_secondary, pal->neutral_pill_bg );
+        px += pw + 8.0f;
+        ++pills_drawn;
+    }
+    if ( g_app.cfg.rclone.enabled )
+    {
+        char t[ 96 ];
+        if ( g_app.cfg.rclone.remote[ 0 ] )
+            snprintf ( t, sizeof ( t ), "rclone → %.40s", g_app.cfg.rclone.remote );
+        else
+            sv_strlcpy ( t, "rclone", sizeof ( t ) );
+        float pw = ui_btn_w ( g_app.ren.tf_caption_bold, t, 20.0f, 68.0f );
+        draw_badge ( pal, px, py, pw, 20.0f, t, pal->text_secondary, pal->neutral_pill_bg );
+        px += pw + 8.0f;
         ++pills_drawn;
     }
     if ( pills_drawn == 0 )
@@ -9211,10 +9288,10 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
         ui_draw_text (
             &g_app.ren,
             g_app.ren.tf_heading,
-            "WebDAV (rclone)",
+            "WebDAV",
             col_x,
             y + 17.0f,
-            144.0f,
+            84.0f,
             22.0f,
             g_app.cfg.webdav.enabled ? pal->text_primary : pal->text_secondary,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -9226,7 +9303,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
             const char* st = sv_tr ( STR_CLOUD_STATUS_DISABLED );
             draw_status_pill (
                 pal,
-                col_x + 148.0f,
+                col_x + 88.0f,
                 y + 18.0f,
                 ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 70.0f ),
                 20.0f,
@@ -9241,9 +9318,9 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
             const char* st = sv_tr ( STR_CLOUD_STATUS_CONFIGURED );
             draw_status_pill (
                 pal,
-                col_x + 148.0f,
+                col_x + 88.0f,
                 y + 18.0f,
-                ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 96.0f ),
+                ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 76.0f ),
                 20.0f,
                 st,
                 pal->accent,
@@ -9256,7 +9333,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
             const char* st = sv_tr ( STR_CLOUD_STATUS_NOT_SETUP );
             draw_status_pill (
                 pal,
-                col_x + 148.0f,
+                col_x + 88.0f,
                 y + 18.0f,
                 ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 74.0f ),
                 20.0f,
@@ -9490,6 +9567,370 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
                 false,
                 false,
                 ACT_DOWNLOAD_WD,
+                0,
+                nullptr
+            );
+            ui_pop_clip ( &g_app.ren );
+        }
+        y += card_h + 12.0f;
+    }
+
+    // ------------------------------------------------------------------
+    // 6. rclone Card (Auto-detected rclone.conf remotes + custom config)
+    // ------------------------------------------------------------------
+    {
+        float en_t = g_app.anim.card_en[ 3 ];
+        if ( en_t < 0.0f )
+            en_t = 0.0f;
+        if ( en_t > 1.0f )
+            en_t = 1.0f;
+
+        float base_h = 80.0f;
+        float form_h = 216.0f;
+        float card_h = base_h + en_t * form_h;
+
+        bool hov = is_hovered ( bx, y, bw, card_h );
+        if ( ( hov ? 1.0f : 0.0f ) != g_app.anim.card_hov_target[ 3 ] )
+        {
+            g_app.anim.card_hov_target[ 3 ] = hov ? 1.0f : 0.0f;
+            if ( anim_system_enabled () )
+                anim_kick ();
+            else
+                g_app.anim.card_hov[ 3 ] = g_app.anim.card_hov_target[ 3 ];
+        }
+        float        ht   = g_app.anim.card_hov[ 3 ];
+        D2D1_COLOR_F cbg  = ui_lerp_color ( pal->card_bg, pal->card_hover, ht );
+        D2D1_COLOR_F cbrd = ui_lerp_color ( pal->card_border, pal->ctrl_border, ht );
+
+        ui_fill_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbg );
+        ui_draw_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f );
+        if ( rc_busy )
+            draw_cloud_shimmer ( pal, bx + 8.0f, y + 1.0f, bw - 16.0f );
+
+        draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.rclone.enabled, PROV_ICON_RCLONE );
+
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_heading,
+            "rclone",
+            col_x,
+            y + 17.0f,
+            72.0f,
+            22.0f,
+            g_app.cfg.rclone.enabled ? pal->text_primary : pal->text_secondary,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+
+        if ( !g_app.cfg.rclone.enabled )
+        {
+            const char* st = sv_tr ( STR_CLOUD_STATUS_DISABLED );
+            draw_status_pill (
+                pal,
+                col_x + 76.0f,
+                y + 18.0f,
+                ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 70.0f ),
+                20.0f,
+                st,
+                pal->text_tertiary,
+                pal->text_secondary,
+                pal->neutral_pill_bg
+            );
+        }
+        else if ( g_app.cfg.rclone.remote[ 0 ] )
+        {
+            const char* st = sv_tr ( STR_CLOUD_STATUS_CONFIGURED );
+            draw_status_pill (
+                pal,
+                col_x + 76.0f,
+                y + 18.0f,
+                ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 76.0f ),
+                20.0f,
+                st,
+                pal->accent,
+                pal->accent,
+                pal->badge_bg
+            );
+        }
+        else
+        {
+            const char* st = sv_tr ( STR_CLOUD_STATUS_NOT_SETUP );
+            draw_status_pill (
+                pal,
+                col_x + 76.0f,
+                y + 18.0f,
+                ui_btn_w ( g_app.ren.tf_caption_bold, st, 24.0f, 74.0f ),
+                20.0f,
+                st,
+                pal->warning,
+                pal->warning,
+                pal->warning_bg
+            );
+        }
+        draw_toggle ( pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.rclone.enabled, ACT_TOGGLE_RC, 0, nullptr );
+
+        char rc_meta[ SV_MAX_PATH + 64 ];
+        if ( g_app.cfg.rclone.remote[ 0 ] )
+            snprintf ( rc_meta, sizeof ( rc_meta ), "%s", g_app.cfg.rclone.remote );
+        else
+            sv_strlcpy ( rc_meta, sv_tr ( STR_CLOUD_RCLONE_DESC ), sizeof ( rc_meta ) );
+        ui_draw_icon ( &g_app.ren, 0xE774, col_x - 2.0f, y + 43.0f, 16.0f, 18.0f, pal->text_tertiary );
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_caption,
+            rc_meta,
+            col_x + 18.0f,
+            y + 43.0f,
+            col_w - 86.0f,
+            18.0f,
+            pal->text_secondary,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+
+        if ( en_t > 0.02f )
+        {
+            ui_push_clip ( &g_app.ren, bx, y + base_h - 2.0f, bw, card_h - base_h + 2.0f );
+            float fy = y + 78.0f;
+            ui_draw_line ( &g_app.ren, bx + 20.0f, fy, bx + bw - 20.0f, fy, pal->divider, 1.0f );
+
+            const char* rm_lbl = sv_tr ( STR_CLOUD_RC_REMOTES );
+            float       rm_w   = ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, rm_lbl ) + 8.0f;
+            ui_draw_text (
+                &g_app.ren,
+                g_app.ren.tf_caption,
+                rm_lbl,
+                bx + 20.0f,
+                fy + 12.0f,
+                rm_w,
+                22.0f,
+                pal->text_tertiary,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            float chip_x   = bx + 24.0f + rm_w;
+            float max_chip = bx + bw - 88.0f;
+            if ( g_app.rclone_remotes.count == 0 )
+            {
+                ui_draw_text (
+                    &g_app.ren,
+                    g_app.ren.tf_caption,
+                    sv_tr ( STR_CLOUD_RC_NO_REMOTES ),
+                    chip_x,
+                    fy + 12.0f,
+                    fmaxf ( 120.0f, max_chip - chip_x ),
+                    22.0f,
+                    pal->text_tertiary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            }
+            else
+            {
+                size_t show_n = g_app.rclone_remotes.count < 6 ? g_app.rclone_remotes.count : 6;
+                for ( size_t p = 0; p < show_n; ++p )
+                {
+                    const char* rname = g_app.rclone_remotes.items[ p ];
+                    float       cw_p  = ui_btn_w ( g_app.ren.tf_caption_bold, rname, 18.0f, 52.0f );
+                    if ( chip_x + cw_p > max_chip )
+                        break;
+                    bool chov = is_hovered ( chip_x, fy + 11.0f, cw_p, 24.0f );
+                    ui_fill_round_rect (
+                        &g_app.ren,
+                        chip_x,
+                        fy + 11.0f,
+                        cw_p,
+                        24.0f,
+                        12.0f,
+                        chov ? pal->ctrl_hover : pal->neutral_pill_bg
+                    );
+                    ui_draw_text (
+                        &g_app.ren,
+                        g_app.ren.tf_caption_bold,
+                        rname,
+                        chip_x,
+                        fy + 11.0f,
+                        cw_p,
+                        24.0f,
+                        chov ? pal->text_primary : pal->text_secondary,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+                    add_hit ( chip_x, fy + 11.0f, cw_p, 24.0f, ACT_RCLONE_PRESET, (int) p, rname );
+                    chip_x += cw_p + 8.0f;
+                }
+            }
+            const char* ref_lbl = sv_tr ( STR_CLOUD_RC_REFRESH );
+            float       ref_w   = ui_btn_w ( g_app.ren.tf_caption_bold, ref_lbl, 18.0f, 52.0f );
+            float       ref_x   = bx + bw - 20.0f - ref_w;
+            bool        rhov    = is_hovered ( ref_x, fy + 11.0f, ref_w, 24.0f );
+            ui_fill_round_rect (
+                &g_app.ren,
+                ref_x,
+                fy + 11.0f,
+                ref_w,
+                24.0f,
+                12.0f,
+                rhov ? pal->ctrl_hover : pal->neutral_pill_bg
+            );
+            ui_draw_text (
+                &g_app.ren,
+                g_app.ren.tf_caption_bold,
+                ref_lbl,
+                ref_x,
+                fy + 11.0f,
+                ref_w,
+                24.0f,
+                rhov ? pal->text_primary : pal->text_secondary,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            add_hit ( ref_x, fy + 11.0f, ref_w, 24.0f, ACT_REFRESH_RC_REMOTES, 0, nullptr );
+
+            bool  vis_rc  = ( en_t > 0.65f ) && ( fy + 160.0f > clip_top ) && ( fy < clip_top + clip_h );
+            float inner_w = bw - 40.0f;
+            float brw_w   = ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_SET_BROWSE ), 18.0f, 76.0f );
+
+            ui_draw_text (
+                &g_app.ren,
+                g_app.ren.tf_caption_bold,
+                sv_tr ( STR_CLOUD_RC_REMOTE_LBL ),
+                bx + 20.0f,
+                fy + 44.0f,
+                320.0f,
+                16.0f,
+                pal->text_secondary,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            draw_textbox (
+                pal,
+                EDIT_RC_REMOTE,
+                bx + 20.0f,
+                fy + 64.0f,
+                inner_w,
+                32.0f,
+                sv_tr ( STR_CLOUD_RC_REMOTE_HINT ),
+                vis_rc
+            );
+
+            ui_draw_text (
+                &g_app.ren,
+                g_app.ren.tf_caption_bold,
+                sv_tr ( STR_CLOUD_RC_CFG_LBL ),
+                bx + 20.0f,
+                fy + 106.0f,
+                inner_w,
+                16.0f,
+                pal->text_secondary,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            draw_textbox (
+                pal,
+                EDIT_RC_CONFIG,
+                bx + 20.0f,
+                fy + 126.0f,
+                inner_w - brw_w - 8.0f,
+                32.0f,
+                sv_tr ( STR_CLOUD_RC_CFG_HINT ),
+                vis_rc
+            );
+            draw_button_ex (
+                pal,
+                bx + 20.0f + inner_w - brw_w,
+                fy + 126.0f,
+                brw_w,
+                32.0f,
+                sv_tr ( STR_SET_BROWSE ),
+                0,
+                0.0f,
+                0.0f,
+                false,
+                false,
+                ACT_PICK_RC_CONFIG,
+                0,
+                nullptr
+            );
+
+            const char* rc_up  = ( g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ) ? sv_tr ( STR_CLOUD_UPLOAD_NOW )
+                                                                                : sv_tr ( STR_CLOUD_SYNC_NOW );
+            wchar_t     rc_ico = ( g_app.cfg.sync_mode == SV_SYNC_INCREMENTAL ) ? 0xE898 : 0xE895;
+            float       w_rdl  = ui_icon_btn_w ( g_app.ren.tf_body_bold, sv_tr ( STR_CLOUD_DOWNLOAD_NOW ), 100.0f );
+            float       w_rdu  = ui_icon_btn_w ( g_app.ren.tf_body_bold, rc_up, 100.0f );
+            float       w_rdt  = ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_CLOUD_TEST_CONN ), 20.0f, 80.0f );
+            float       rdl_x  = bx + bw - w_rdl - 20.0f;
+            float       rdu_x  = download_only ? rdl_x : rdl_x - 8.0f - w_rdu;
+            float       rdt_x  = rdu_x - 8.0f - w_rdt;
+
+            ui_draw_icon (
+                &g_app.ren,
+                g_app.rclone_bin_available ? 0xE73E : 0xE7BA,
+                bx + 18.0f,
+                fy + 174.0f,
+                16.0f,
+                20.0f,
+                g_app.rclone_bin_available ? pal->success : pal->warning
+            );
+            ui_draw_text (
+                &g_app.ren,
+                g_app.ren.tf_caption,
+                g_app.rclone_bin_available ? sv_tr ( STR_CLOUD_RC_BIN_OK ) : sv_tr ( STR_CLOUD_RC_BIN_MISSING ),
+                bx + 38.0f,
+                fy + 174.0f,
+                fmaxf ( 120.0f, rdt_x - ( bx + 48.0f ) ),
+                20.0f,
+                g_app.rclone_bin_available ? pal->text_tertiary : pal->warning,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            draw_button_ex (
+                pal,
+                rdt_x,
+                fy + 168.0f,
+                w_rdt,
+                32.0f,
+                sv_tr ( STR_CLOUD_TEST_CONN ),
+                0,
+                0.0f,
+                0.0f,
+                false,
+                false,
+                ACT_TEST_RC,
+                0,
+                nullptr
+            );
+            if ( !download_only )
+                draw_button_ex (
+                    pal,
+                    rdu_x,
+                    fy + 168.0f,
+                    w_rdu,
+                    32.0f,
+                    rc_up,
+                    rc_ico,
+                    0.0f,
+                    ht,
+                    false,
+                    false,
+                    ACT_SYNC_RC,
+                    0,
+                    nullptr
+                );
+            draw_button_ex (
+                pal,
+                rdl_x,
+                fy + 168.0f,
+                w_rdl,
+                32.0f,
+                sv_tr ( STR_CLOUD_DOWNLOAD_NOW ),
+                0xE896,
+                0.0f,
+                ht,
+                false,
+                false,
+                ACT_DOWNLOAD_RC,
                 0,
                 nullptr
             );
@@ -11718,6 +12159,8 @@ static void sync_edits_from_state ( void )
     set_edit_text_utf8 ( EDIT_WD_URL, g_app.cfg.webdav.url );
     set_edit_text_utf8 ( EDIT_WD_USER, g_app.cfg.webdav.username );
     set_edit_text_utf8 ( EDIT_WD_PASS, g_app.cfg.webdav.password );
+    set_edit_text_utf8 ( EDIT_RC_REMOTE, g_app.cfg.rclone.remote );
+    set_edit_text_utf8 ( EDIT_RC_CONFIG, g_app.cfg.rclone.config_path );
     set_edit_text_utf8 ( EDIT_OD_CID, g_app.cfg.onedrive.client_id );
     set_edit_text_utf8 ( EDIT_OD_FOLDER, g_app.cfg.onedrive.remote_folder );
     set_edit_text_utf8 ( EDIT_GD_CID, g_app.cfg.gdrive.client_id );
@@ -11768,6 +12211,8 @@ static void commit_edit_focus_loss ( int prev_idx )
     else if ( id >= EDIT_WD_URL && id <= EDIT_GD_FOLDER )
     {
         sv_config_save ( &g_app.cfg, nullptr );
+        if ( id == EDIT_RC_CONFIG )
+            refresh_local_cloud_detection ();
         notify_agent_reload_async ();
     }
 }
@@ -13241,6 +13686,67 @@ static void execute_hit ( const HitBox* hb )
         spawn_worker_job ( job, "正在同步到 WebDAV..." );
         break;
     }
+    case ACT_TOGGLE_RC:
+        set_cloud_provider_enabled ( SV_CLOUD_RCLONE, !g_app.cfg.rclone.enabled );
+        sv_config_save ( &g_app.cfg, nullptr );
+        notify_agent_reload_async ();
+        anim_sync_cloud_targets ();
+        if ( g_app.cfg.rclone.enabled )
+            refresh_local_cloud_detection ();
+        break;
+    case ACT_RCLONE_PRESET:
+        if ( hb->str_arg[ 0 ] )
+        {
+            snprintf ( g_app.cfg.rclone.remote, sizeof ( g_app.cfg.rclone.remote ), "%s:GameSaver", hb->str_arg );
+            sv_config_save ( &g_app.cfg, nullptr );
+            sync_edits_from_state ();
+            set_focused_edit ( EDIT_RC_REMOTE - EDIT_SEARCH );
+            show_toast ( 0, "已填入 rclone 远端模板，点击「测试连接」验证" );
+        }
+        break;
+    case ACT_REFRESH_RC_REMOTES:
+        refresh_local_cloud_detection ();
+        show_toast ( 0, g_app.rclone_remotes.count > 0 ? "已刷新 rclone.conf 远端列表" : "未检测到 rclone.conf 远端" );
+        break;
+    case ACT_PICK_RC_CONFIG:
+    {
+        char file[ SV_MAX_PATH ] = "";
+        if ( pick_file_dialog (
+                 g_app.hwnd,
+                 false,
+                 L"rclone 配置 (*.conf)\0*.conf\0所有文件 (*.*)\0*.*\0",
+                 L"conf",
+                 "rclone.conf",
+                 file,
+                 sizeof ( file )
+             ) )
+        {
+            sv_strlcpy ( g_app.cfg.rclone.config_path, file, sizeof ( g_app.cfg.rclone.config_path ) );
+            sv_config_save ( &g_app.cfg, nullptr );
+            sync_edits_from_state ();
+            refresh_local_cloud_detection ();
+            notify_agent_reload_async ();
+        }
+        break;
+    }
+    case ACT_TEST_RC:
+        sv_config_save ( &g_app.cfg, nullptr );
+        start_simple_task ( WTASK_TEST_RC, "正在测试 rclone 连接..." );
+        break;
+    case ACT_SYNC_RC:
+    {
+        set_cloud_provider_enabled ( SV_CLOUD_RCLONE, true );
+        sv_config_save ( &g_app.cfg, nullptr );
+        WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
+        if ( !job )
+            break;
+        job->task          = WTASK_SYNC_ALL;
+        job->cfg           = g_app.cfg;
+        job->sync_mode     = g_app.cfg.sync_mode;
+        job->sync_provider = SV_CLOUD_RCLONE;
+        spawn_worker_job ( job, "正在通过 rclone 同步..." );
+        break;
+    }
     case ACT_TOGGLE_OD:
         set_cloud_provider_enabled ( SV_CLOUD_ONEDRIVE, !g_app.cfg.onedrive.enabled );
         sv_config_save ( &g_app.cfg, nullptr );
@@ -13322,6 +13828,7 @@ static void execute_hit ( const HitBox* hb )
     case ACT_DOWNLOAD_GD:
     case ACT_DOWNLOAD_OD:
     case ACT_DOWNLOAD_WD:
+    case ACT_DOWNLOAD_RC:
     {
         WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
         if ( !job )
@@ -13331,7 +13838,9 @@ static void execute_hit ( const HitBox* hb )
         job->sync_mode     = SV_SYNC_DOWNLOAD_ONLY;
         job->sync_provider = ( hb->act == ACT_DOWNLOAD_GD )
                                ? SV_CLOUD_GDRIVE
-                               : ( ( hb->act == ACT_DOWNLOAD_OD ) ? SV_CLOUD_ONEDRIVE : SV_CLOUD_WEBDAV );
+                               : ( ( hb->act == ACT_DOWNLOAD_OD )
+                                         ? SV_CLOUD_ONEDRIVE
+                                         : ( ( hb->act == ACT_DOWNLOAD_RC ) ? SV_CLOUD_RCLONE : SV_CLOUD_WEBDAV ) );
         spawn_worker_job (
             job,
             sv_i18n_get_lang () == SV_LANG_EN ? "Downloading missing backups..." : "正在下载缺失的备份..."
@@ -13739,6 +14248,7 @@ void ui_app_destroy ( void )
     sv_backup_groups_free ( g_app.backups, g_app.backup_group_count );
     sv_detected_games_free ( g_app.detected, g_app.detected_count );
     sv_game_entries_free ( g_app.custom_games, g_app.custom_count );
+    sv_strlist_free ( &g_app.rclone_remotes );
     sv_gamedb_free ( &g_app.db );
     sv_launcher_free ( &g_app.launcher );
     ui_renderer_free ( &g_app.ren );

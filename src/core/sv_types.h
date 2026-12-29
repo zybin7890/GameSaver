@@ -22,10 +22,10 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.3.2"
+#define SV_APP_VERSION "1.4.0"
 #endif
 #ifndef SV_APP_VERSION_TAG
-#define SV_APP_VERSION_TAG "v1.3.2"
+#define SV_APP_VERSION_TAG "v1.4.0"
 #endif
 
 #define SV_MAX_PATH 1024
@@ -60,6 +60,7 @@ typedef enum SvCloudProvider
     SV_CLOUD_WEBDAV   = 1,
     SV_CLOUD_ONEDRIVE = 2,
     SV_CLOUD_GDRIVE   = 3,
+    SV_CLOUD_RCLONE   = 4,
 } SvCloudProvider;
 
 typedef enum SvThemeMode
@@ -305,6 +306,13 @@ typedef struct SvWebDavConfig
     char password[ 256 ]; // Stored DPAPI encrypted in JSON, plain in memory
 } SvWebDavConfig;
 
+typedef struct SvRcloneConfig
+{
+    bool enabled;
+    char remote[ 512 ];              // e.g. "gsm-webdav:GameSaver"
+    char config_path[ SV_MAX_PATH ]; // Optional custom rclone.conf path; empty = default
+} SvRcloneConfig;
+
 typedef struct SvOAuthCloudConfig
 {
     bool     enabled;
@@ -366,6 +374,7 @@ typedef struct SvConfig
     SvWebDavConfig     webdav;
     SvOAuthCloudConfig onedrive;
     SvOAuthCloudConfig gdrive;
+    SvRcloneConfig     rclone;
     SvStrList install_override_ids;   // game ids with user-specified install paths (custom/non-standard installs)
     SvStrList install_override_paths; // absolute install paths, parallel to install_override_ids
 } SvConfig;

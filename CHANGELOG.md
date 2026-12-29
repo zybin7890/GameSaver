@@ -2,6 +2,15 @@
 
 本文件记录 Game Saver 各正式版本的主要改动。下载安装包请前往 [GitHub Releases](https://github.com/zybin7890/GameSaver/releases)。
 
+## v1.4.0 (2026-12-29)
+
+### 独立保留原生 WebDAV 与 rclone 双后端
+
+- 新增独立的 **rclone** 云端存储提供者（`SV_CLOUD_RCLONE`），支持直接读取系统或自定义 `rclone.conf` 中的任意远端（S3、SFTP、SMB、WebDAV、网盘等），在「云同步」页面独立卡片中自动检测并展示远端快捷芯片，支持刷新、浏览自定义 `.conf`、测试连接、仅上传、仅下载与双向同步。
+- **WebDAV** 解耦为纯原生 HTTP/HTTPS（Windows 使用 WinHTTP，Linux 使用 curl），不再依赖 `rclone.exe` 即可独立运行；补充 RFC 1123 `<getlastmodified>` 时间戳解析、集合项过滤、404 递归 `MKCOL`、`PUT` 遇 `400`/`501` 自动去除 `If-None-Match` 重试及 `.part` 原子下载。
+- 后台守护进程 `gs` 与多云并发同步池扩展至 **4 路并行**（Google Drive / OneDrive / WebDAV / rclone），可同时开启或单独使用。
+- 同步补充 Linux 端 `sv_rclone_*` 核心实现与 GTK 3 配置界面（本机无 Linux 工具链，暂沿用 `v1.3.1` DEB 包）。
+
 ## v1.3.2 (2026-12-28)
 
 ### 静默启动修复

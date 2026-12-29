@@ -376,7 +376,8 @@ static void perform_post_exit_backup_and_sync (
     agent_log ( "已自动备份 [%s] -> 版本 %s", game_title, ver_id );
 
     int  up = 0, down = 0;
-    bool any_cloud = cfg_copy.webdav.enabled || cfg_copy.onedrive.enabled || cfg_copy.gdrive.enabled;
+    bool any_cloud =
+        cfg_copy.webdav.enabled || cfg_copy.onedrive.enabled || cfg_copy.gdrive.enabled || cfg_copy.rclone.enabled;
     if ( cfg_copy.auto_sync_after_backup && any_cloud )
     {
         SvConfig sync_cfg = cfg_copy;
@@ -1283,7 +1284,7 @@ int WINAPI wWinMain ( HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow 
         if ( !sv_config_load_strict ( &cfg, nullptr ) )
             return 1;
         sv_prune_all_backups ( &cfg );
-        if ( cfg.webdav.enabled || cfg.onedrive.enabled || cfg.gdrive.enabled )
+        if ( cfg.webdav.enabled || cfg.onedrive.enabled || cfg.gdrive.enabled || cfg.rclone.enabled )
         {
             int  up = 0, down = 0;
             char err[ 256 ] = "";

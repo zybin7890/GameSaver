@@ -160,6 +160,9 @@ static void test_config_roundtrip ( const char* root )
     sv_strlcpy ( cfg.webdav.url, "https://dav.example.com/SaveVault", sizeof ( cfg.webdav.url ) );
     sv_strlcpy ( cfg.webdav.username, "tester", sizeof ( cfg.webdav.username ) );
     sv_strlcpy ( cfg.webdav.password, "wd_secret_xyz", sizeof ( cfg.webdav.password ) );
+    cfg.rclone.enabled = true;
+    sv_strlcpy ( cfg.rclone.remote, "gsm-webdav:GameSaver", sizeof ( cfg.rclone.remote ) );
+    sv_strlcpy ( cfg.rclone.config_path, "C:\\FakeRclone\\rclone.conf", sizeof ( cfg.rclone.config_path ) );
     sv_strlcpy ( cfg.gdrive.refresh_token, "gd_rt_secret_999", sizeof ( cfg.gdrive.refresh_token ) );
     cfg.onedrive.use_local_sync = true;
     sv_strlcpy ( cfg.onedrive.local_sync_dir, "C:\\FakeOneDrive", sizeof ( cfg.onedrive.local_sync_dir ) );
@@ -200,6 +203,11 @@ static void test_config_roundtrip ( const char* root )
         "use_local_sync & local_sync_dir preserved"
     );
     CHECK ( strcmp ( loaded.webdav.password, "wd_secret_xyz" ) == 0, "WebDAV password decrypted" );
+    CHECK (
+        loaded.rclone.enabled && strcmp ( loaded.rclone.remote, "gsm-webdav:GameSaver" ) == 0
+            && strcmp ( loaded.rclone.config_path, "C:\\FakeRclone\\rclone.conf" ) == 0,
+        "rclone config roundtrip preserved"
+    );
     CHECK ( strcmp ( loaded.gdrive.refresh_token, "gd_rt_secret_999" ) == 0, "GDrive token decrypted" );
 
     char disp_time[ 32 ] = "";
@@ -1197,11 +1205,8 @@ static void test_webdav_sync_roundtrip ( const char* root )
     char srv_sv[ SV_MAX_PATH ];
     sv_path_join ( srv_sv, sizeof ( srv_sv ), md.root_dir, "GameSaver" );
     sv_ensure_dir ( srv_sv );
-    CHECK ( sv_webdav_test ( &cfg.webdav, msg, sizeof ( msg ) ) == SV_OK, "WebDAV PROPFIND test OK" );
-    CHECK (
-        md.auth_hits > 0,
-        "rclone WebDAV authenticated with real Basic Auth header decoded from sv_obscure_encode"
-    );
+    CHECK ( sv_webdav_test ( &cfg.webdav, msg, sizeof ( msg ) ) == SV_OK, "Native WebDAV PROPFIND test OK" );
+    CHECK ( md.auth_hits > 0, "Native WebDAV authenticated with Basic Auth header via WinHTTP" );
 
     SvDetectedGame dg = { 0 };
     sv_strlcpy ( dg.entry.id, "custom_dav_1", sizeof ( dg.entry.id ) );
@@ -1424,6 +1429,80 @@ static void test_webdav_sync_roundtrip ( const char* root )
         "Damaged cloud backup reports the failed provider and preserves other providers' success"
     );
     CHECK ( !sv_dir_exists ( partial ), "Failed download does not publish a partial backup" );
+
+    // Dedicated rclone provider test (independent from native WebDAV)
+    sv_remove_tree ( damaged );
+    char rc_root[ SV_MAX_PATH ], rc_conf[ SV_MAX_PATH ], rc_obs[ 256 ] = "";
+    sv_path_join ( rc_root, sizeof ( rc_root ), md.root_dir, "RcloneRoot" );
+    sv_ensure_dir ( rc_root );
+    sv_path_join ( rc_conf, sizeof ( rc_conf ), root, "test_rclone.conf" );
+    CHECK ( sv_obscure_encode ( "p", rc_obs, sizeof ( rc_obs ) ), "Obscure password for temp rclone.conf" );
+    char rc_ini[ 1024 ];
+    snprintf (
+        rc_ini,
+        sizeof ( rc_ini ),
+        "[mockdav]\ntype = webdav\nurl = http://127.0.0.1:%d/RcloneRoot\nvendor = other\nuser = u\npass = %s\n",
+        md.port,
+        rc_obs
+    );
+    sv_write_entire_file ( rc_conf, rc_ini, strlen ( rc_ini ) );
+
+    SvStrList rc_remotes;
+    sv_strlist_init ( &rc_remotes );
+    CHECK (
+        sv_rclone_list_remotes ( rc_conf, &rc_remotes ) == SV_OK && rc_remotes.count == 1
+            && strcmp ( rc_remotes.items[ 0 ], "mockdav" ) == 0,
+        "sv_rclone_list_remotes discovers [mockdav] from rclone.conf"
+    );
+    sv_strlist_free ( &rc_remotes );
+
+    cfg.rclone.enabled = true;
+    sv_strlcpy ( cfg.rclone.remote, "mockdav:GameSaver", sizeof ( cfg.rclone.remote ) );
+    sv_strlcpy ( cfg.rclone.config_path, rc_conf, sizeof ( cfg.rclone.config_path ) );
+    CHECK (
+        sv_rclone_test ( &cfg.rclone, msg, sizeof ( msg ) ) == SV_OK,
+        "sv_rclone_test connects to mockdav:GameSaver"
+    );
+
+    // Single-provider rclone upload (3 versions), download-only, bidirectional sync
+    up   = 0;
+    down = 0;
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_RCLONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+            && up == 3 && down == 0,
+        "rclone incremental sync uploaded 3 versions"
+    );
+    sv_remove_tree ( cfg.backup_dir );
+    sv_ensure_dir ( cfg.backup_dir );
+    LONG rc_mut_before = md.mutations;
+    up                 = 0;
+    down               = 0;
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_RCLONE, SV_SYNC_DOWNLOAD_ONLY, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+            && down == 3 && up == 0 && md.mutations == rc_mut_before,
+        "rclone download-only fetches 3 versions with zero remote mutations"
+    );
+    sv_remove_tree ( cfg.backup_dir );
+    sv_ensure_dir ( cfg.backup_dir );
+    up   = 0;
+    down = 0;
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_RCLONE, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+            && down == 3,
+        "rclone bidirectional sync restores 3 versions"
+    );
+    // 4-provider concurrent redundant sync check (all 4 already hold 3 versions -> up == 0, down == 0)
+    up   = 0;
+    down = 0;
+    CHECK (
+        sv_cloud_sync_all ( &cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+            && up == 0 && down == 0,
+        "4-provider redundant sync (WebDAV + rclone + OneDrive + GDrive) completes cleanly"
+    );
+    // Invalid Windows local path rejected by rclone validator
+    SvRcloneConfig bad_rc = cfg.rclone;
+    sv_strlcpy ( bad_rc.remote, "C:\\NotARemote\\Backups", sizeof ( bad_rc.remote ) );
+    CHECK ( sv_rclone_test ( &bad_rc, msg, sizeof ( msg ) ) == SV_ERR_INVALID, "rclone rejects Windows drive path" );
 
     InterlockedExchange ( &md.stop, 1 );
     WaitForSingleObject ( ht, 2000 );

@@ -55,6 +55,7 @@ typedef enum SvCloudProvider
     SV_CLOUD_WEBDAV   = 1,
     SV_CLOUD_ONEDRIVE = 2,
     SV_CLOUD_GDRIVE   = 3,
+    SV_CLOUD_RCLONE   = 4,
 } SvCloudProvider;
 
 typedef enum SvThemeMode
@@ -263,6 +264,13 @@ typedef struct SvWebDavConfig
     char password[ 256 ];
 } SvWebDavConfig;
 
+typedef struct SvRcloneConfig
+{
+    bool enabled;
+    char remote[ 512 ];
+    char config_path[ SV_MAX_PATH ];
+} SvRcloneConfig;
+
 typedef struct SvOAuthCloudConfig
 {
     bool     enabled;
@@ -318,6 +326,7 @@ typedef struct SvConfig
     SvWebDavConfig     webdav;
     SvOAuthCloudConfig onedrive;
     SvOAuthCloudConfig gdrive;
+    SvRcloneConfig     rclone;
     SvStrList          install_override_ids;
     SvStrList          install_override_paths;
 } SvConfig;

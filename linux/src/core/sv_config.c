@@ -296,6 +296,16 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
         json_get_secret ( wd, "password_enc", "password", cfg->webdav.password, sizeof ( cfg->webdav.password ) );
     }
 
+    const cJSON* rc = cJSON_GetObjectItemCaseSensitive ( root, "rclone" );
+    if ( cJSON_IsObject ( rc ) )
+    {
+        const cJSON* en = cJSON_GetObjectItemCaseSensitive ( rc, "enabled" );
+        if ( cJSON_IsBool ( en ) )
+            cfg->rclone.enabled = cJSON_IsTrue ( en );
+        json_get_str ( rc, "remote", cfg->rclone.remote, sizeof ( cfg->rclone.remote ) );
+        json_get_str ( rc, "config_path", cfg->rclone.config_path, sizeof ( cfg->rclone.config_path ) );
+    }
+
     parse_oauth_cfg ( cJSON_GetObjectItemCaseSensitive ( root, "onedrive" ), &cfg->onedrive );
     parse_oauth_cfg ( cJSON_GetObjectItemCaseSensitive ( root, "gdrive" ), &cfg->gdrive );
 
@@ -393,6 +403,11 @@ static cJSON* config_to_cjson ( const SvConfig* cfg, bool include_secrets )
     cJSON_AddStringToObject ( wd, "url", cfg->webdav.url );
     cJSON_AddStringToObject ( wd, "username", cfg->webdav.username );
     add_protected_secret ( wd, "password_enc", cfg->webdav.password, include_secrets );
+
+    cJSON* rc = cJSON_AddObjectToObject ( root, "rclone" );
+    cJSON_AddBoolToObject ( rc, "enabled", cfg->rclone.enabled );
+    cJSON_AddStringToObject ( rc, "remote", cfg->rclone.remote );
+    cJSON_AddStringToObject ( rc, "config_path", cfg->rclone.config_path );
 
     add_oauth_json ( root, "onedrive", &cfg->onedrive, include_secrets );
     add_oauth_json ( root, "gdrive", &cfg->gdrive, include_secrets );

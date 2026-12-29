@@ -26,6 +26,31 @@ SvStatus sv_webdav_download_file (
     size_t                err_cap
 );
 
+// rclone (any remote defined in rclone.conf: S3 / SFTP / SMB / WebDAV / cloud drives)
+SvStatus sv_rclone_list_remotes ( const char* config_path, SvStrList* out_remotes );
+SvStatus sv_rclone_test ( const SvRcloneConfig* rc, char* msg_buf, size_t msg_cap );
+SvStatus sv_rclone_list_files (
+    const SvRcloneConfig* rc,
+    const char*           rel_dir,
+    SvStrList*            out_names,
+    char*                 err_buf,
+    size_t                err_cap
+);
+SvStatus sv_rclone_upload_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+);
+SvStatus sv_rclone_download_file (
+    const SvRcloneConfig* rc,
+    const char*           rel_path,
+    const char*           local_file,
+    char*                 err_buf,
+    size_t                err_cap
+);
+
 // Local desktop sync detection (OneDrive / Google Drive for Desktop)
 bool sv_detect_local_onedrive (
     char*  out_dir,
