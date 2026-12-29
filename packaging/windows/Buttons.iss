@@ -9,6 +9,9 @@ const
   RoleClose = 5;
   RoleTerms = 6;
 type
+  TGraphicsStartup = record
+    Version, DebugCallback, NoThread, NoCodecs: Cardinal;
+  end;
   TPaintData = record
     dc, erase, left, top, right, bottom, restore, update: Integer;
     reserved: array [0..7] of Integer;
@@ -24,12 +27,26 @@ function EndButton(Window: Integer; var Paint: TPaintData): Boolean; external 'E
 function RedrawButton(Window, Rect, Erase: Integer): Boolean; external 'InvalidateRect@user32.dll stdcall';
 function TraceMouse(var Trace: TMouseTrace): Boolean; external 'TrackMouseEvent@user32.dll stdcall';
 function ButtonFocus: Integer; external 'GetFocus@user32.dll stdcall';
+function StartGraphics(var Token: Cardinal; var Options: TGraphicsStartup; Unused: Integer): Integer; external 'GdiplusStartup@gdiplus.dll stdcall';
+procedure StopGraphics(Token: Cardinal); external 'GdiplusShutdown@gdiplus.dll stdcall';
+function OpenSurface(DC: Integer; var Surface: Integer): Integer; external 'GdipCreateFromHDC@gdiplus.dll stdcall';
+function CloseSurface(Surface: Integer): Integer; external 'GdipDeleteGraphics@gdiplus.dll stdcall';
+function CopyBitmap(Bitmap, Kind, Width, Height, Flags: Integer): Integer; external 'CopyImage@user32.dll stdcall';
+function DeleteBitmap(Bitmap: Integer): Boolean; external 'DeleteObject@gdi32.dll stdcall';
+function OpenBitmap(Bitmap, Palette: Integer; var Image: Integer): Integer; external 'GdipCreateBitmapFromHBITMAP@gdiplus.dll stdcall';
+function CloseBitmap(Image: Integer): Integer; external 'GdipDisposeImage@gdiplus.dll stdcall';
+function Interpolation(Surface, Mode: Integer): Integer; external 'GdipSetInterpolationMode@gdiplus.dll stdcall';
+function PixelOffset(Surface, Mode: Integer): Integer; external 'GdipSetPixelOffsetMode@gdiplus.dll stdcall';
+function NewAttributes(var Attr: Integer): Integer; external 'GdipCreateImageAttributes@gdiplus.dll stdcall';
+function FreeAttributes(Attr: Integer): Integer; external 'GdipDisposeImageAttributes@gdiplus.dll stdcall';
+function SetWrap(Attr, Mode, Color, Clamp: Integer): Integer; external 'GdipSetImageAttributesWrapMode@gdiplus.dll stdcall';
+function DrawScaled(Surface, Image, X, Y, W, H, SX, SY, SW, SH, Units, Attr, Callback, Data: Integer): Integer; external 'GdipDrawImageRectRectI@gdiplus.dll stdcall';
 function ScaleMode(DC, Mode: Integer): Integer; external 'SetStretchBltMode@gdi32.dll stdcall';
-function SetBrushOffset(DC, X, Y, Old: Integer): Boolean; external 'SetBrushOrgEx@gdi32.dll stdcall';
 function ScaleCopy(DC, X, Y, W, H, SrcDC, SX, SY, SW, SH, Mode: Integer): Boolean; external 'StretchBlt@gdi32.dll stdcall';
 function Rounded(DC, X, Y, R, B, W, H: Integer): Boolean; external 'RoundRect@gdi32.dll stdcall';
 var
-  ButtonCallback, Hover: Integer;
+  GraphicsToken: Cardinal;
+  ButtonCallback, Hover, EdgeMode: Integer;
   Styled: array [1..6] of TNewButton;
 
 function Tone(Light, Dark: String): TColor;
@@ -38,11 +55,38 @@ begin
   else Result := StrToColor(Light);
 end;
 
+{ High quality bilinear sampling keeps the edge between the two source
+  colours. GDI's HALFTONE filter adds a dark fringe and a bright rim. }
+function DrawButtonSurface(DC: Integer; Bmp: TBitmap; Width, Height: Integer): Boolean;
+var
+  Surface, Image, Snapshot: Integer;
+begin
+  Result := False;
+  if GraphicsToken = 0 then exit;
+  if OpenSurface(DC, Surface) <> 0 then exit;
+  { GDI+ requires an HBITMAP that has never been selected into a DC. }
+  Snapshot := CopyBitmap(Bmp.Handle, 0, 0, 0, $2000);
+  try
+    if Snapshot = 0 then exit;
+    if OpenBitmap(Snapshot, 0, Image) <> 0 then exit;
+    try
+      if Interpolation(Surface, 6) <> 0 then exit;
+      if PixelOffset(Surface, 4) <> 0 then exit;
+      Result := DrawScaled(Surface, Image, 0, 0, Width, Height, 0, 0, Bmp.Width, Bmp.Height, 2, EdgeMode, 0, 0) = 0;
+    finally
+      CloseBitmap(Image);
+    end;
+  finally
+    if Snapshot <> 0 then DeleteBitmap(Snapshot);
+    CloseSurface(Surface);
+  end;
+end;
+
 procedure PaintButton(Btn: TNewButton; Role, DC: Integer);
 var
   Bmp: TBitmap;
   C: TCanvas;
-  W, H, R, Inset, X, Y: Integer;
+  W, H, R, X, Y, CueWidth, CueHeight: Integer;
   Surface, Fill, Ink: TColor;
   Hot, Pressed, Focus: Boolean;
   Text: String;
@@ -83,19 +127,10 @@ begin
     C.Pen.Color := Surface;
     C.Rectangle(0, 0, W, H);
     R := ScaleY(8) * 6;
-    Inset := 3;
-    if Focus and Btn.Enabled then begin
-      C.Pen.Color := Ink;
-      C.Brush.Color := Tone('#163E65', '#C2E4FF');
-      Rounded(C.Handle, 0, 0, W, H, R, R);
-      C.Pen.Color := Surface;
-      C.Brush.Color := Surface;
-      Rounded(C.Handle, 5, 5, W-5, H-5, R-4, R-4);
-      Inset := 10;
-    end;
+    { One fixed outline for idle, hover, pressed and keyboard focus. }
     C.Pen.Color := Fill;
     C.Brush.Color := Fill;
-    Rounded(C.Handle, Inset, Inset, W-Inset, H-Inset, R, R);
+    Rounded(C.Handle, 3, 3, W-3, H-3, R, R);
     C.Font.Name := WizardForm.Font.Name;
     C.Font.Height := -ScaleY(12) * 3;
     if Role = RoleTerms then C.Font.Height := WizardForm.Font.Height * 3;
@@ -106,8 +141,18 @@ begin
     X := (W - C.TextWidth(Text)) div 2;
     Y := (H - C.TextHeight(Text)) div 2;
     C.TextOut(X,Y,Text);
-    ScaleMode(DC, 4);
-    SetBrushOffset(DC,0,0,0);
+    { Use a short in-button cue when Windows requests visible keyboard focus. }
+    if Focus and Btn.Enabled then begin
+      CueWidth := ScaleX(14) * 3;
+      CueHeight := ScaleY(1) * 3;
+      X := (W - CueWidth) div 2;
+      Y := H - ScaleY(6) * 3;
+      C.Pen.Color := Ink;
+      C.Brush.Color := Ink;
+      Rounded(C.Handle, X, Y, X+CueWidth, Y+CueHeight, CueHeight, CueHeight);
+    end;
+    if DrawButtonSurface(DC, Bmp, Btn.Width, Btn.Height) then exit;
+    ScaleMode(DC, 3);
     ScaleCopy(DC,0,0,Btn.Width,Btn.Height,C.Handle,0,0,W,H,$CC0020);
   finally
     Bmp.Free();
@@ -153,9 +198,21 @@ begin
 end;
 
 procedure StyleButton(Btn: TNewButton; Role: Integer);
+var
+  Startup: TGraphicsStartup;
 begin
   if WizardSilent or HighContrastActive then exit;
-  if ButtonCallback = 0 then ButtonCallback := CreateCallback(@ButtonPaint);
+  if ButtonCallback = 0 then begin
+    Startup.Version := 1;
+    Startup.DebugCallback := 0;
+    Startup.NoThread := 0;
+    Startup.NoCodecs := 0;
+    if StartGraphics(GraphicsToken, Startup, 0) <> 0 then GraphicsToken := 0
+    else if NewAttributes(EdgeMode) = 0 then
+      { Mirror the edge texels instead of blending in an undefined background. }
+      SetWrap(EdgeMode, 3, 0, 0);
+    ButtonCallback := CreateCallback(@ButtonPaint);
+  end;
   Styled[Role] := Btn;
   AttachPaint(Btn.Handle, ButtonCallback, PaintID, Role);
 end;
@@ -168,4 +225,6 @@ begin
       DetachPaint(Styled[I].Handle, ButtonCallback, PaintID);
       Styled[I] := nil;
     end;
+  if EdgeMode <> 0 then FreeAttributes(EdgeMode);
+  if GraphicsToken <> 0 then StopGraphics(GraphicsToken);
 end;
