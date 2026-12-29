@@ -1165,6 +1165,57 @@ static DWORD WINAPI mock_dav_thread ( LPVOID param )
     return 0;
 }
 
+typedef struct CloudProgressProbe
+{
+    int  scans;
+    int  started;
+    int  active;
+    int  transferred[ SV_CLOUD_RCLONE + 1 ];
+    int  planned[ SV_CLOUD_RCLONE + 1 ];
+    int  checked;
+    int  pruned[ SV_CLOUD_RCLONE + 1 ];
+    int  prune_total;
+    bool invalid;
+    bool up_to_date;
+} CloudProgressProbe;
+
+static void probe_cloud_progress ( void* ctx, const SvProgressInfo* p )
+{
+    CloudProgressProbe* r  = ctx;
+    SvCloudProvider     id = p->provider;
+    if ( id <= SV_CLOUD_NONE || id > SV_CLOUD_RCLONE || !p->cur_provider[ 0 ] )
+    {
+        r->invalid = true;
+        return;
+    }
+    r->invalid |= p->provider_done < 0 || p->provider_done > p->provider_total;
+    if ( p->provider_active )
+        r->active |= 1 << id;
+    else
+        r->active &= ~( 1 << id );
+    if ( p->phase == SV_PROG_CLOUD_SCAN )
+    {
+        r->invalid |= p->overall_items_done < r->checked || p->overall_items_done > p->overall_items_total;
+        r->checked = p->overall_items_done;
+        r->scans |= 1 << id;
+        r->up_to_date |= p->up_to_date;
+        return;
+    }
+    if ( p->phase == SV_PROG_CLOUD_PRUNE )
+    {
+        r->invalid |= p->provider_done < r->pruned[ id ] || p->overall_items_done > p->overall_items_total;
+        r->pruned[ id ] = p->provider_done;
+        r->prune_total  = p->overall_items_total;
+        return;
+    }
+    r->invalid |= p->provider_done < r->transferred[ id ] || !p->provider_total
+               || ( r->planned[ id ] && r->planned[ id ] != p->provider_total );
+    if ( p->provider_active )
+        r->started |= 1 << id;
+    r->transferred[ id ] = p->provider_done;
+    r->planned[ id ]     = p->provider_total;
+}
+
 static void test_webdav_sync_roundtrip ( const char* root )
 {
     printf ( "--- test_webdav_sync_roundtrip ---\n" );
@@ -1395,10 +1446,28 @@ static void test_webdav_sync_roundtrip ( const char* root )
     cfg.redundant_cloud_backup = true;
     up                         = 0;
     down                       = 0;
+    CloudProgressProbe copies  = { 0 };
     CHECK (
-        sv_cloud_sync_all ( &cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+        sv_cloud_sync_all_ex (
+            &cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_INCREMENTAL,
+            probe_cloud_progress,
+            &copies,
+            &up,
+            &down,
+            msg,
+            sizeof ( msg )
+        ) == SV_OK
             && up == 6 && down == 0,
         "Redundant multi-cloud mode uploads copies to all enabled clouds concurrently"
+    );
+    CHECK (
+        !copies.invalid && !copies.active && !copies.up_to_date && copies.checked == 3
+            && copies.started == ( ( 1 << SV_CLOUD_WEBDAV ) | ( 1 << SV_CLOUD_GDRIVE ) )
+            && copies.transferred[ SV_CLOUD_WEBDAV ] == 3 && copies.transferred[ SV_CLOUD_GDRIVE ] == 3
+            && !copies.planned[ SV_CLOUD_ONEDRIVE ],
+        "Only providers needing copies report transfers, each counts its own three versions"
     );
     CHECK ( sv_dir_exists ( gd_gs_dir ), "GDrive /game_saver populated in redundant mode" );
 
@@ -1423,12 +1492,28 @@ static void test_webdav_sync_roundtrip ( const char* root )
     sv_path_join ( damaged, sizeof ( damaged ), gd_gs_dir, "damaged.zip" );
     sv_write_entire_file ( damaged, "incomplete archive", 18 );
     sv_path_join ( partial, sizeof ( partial ), cfg.backup_dir, "custom_dav_1\\damaged" );
+    CloudProgressProbe failed = { 0 };
     CHECK (
-        sv_cloud_sync_all ( &cfg, SV_CLOUD_NONE, SV_SYNC_BIDIRECTIONAL, &up, &down, msg, sizeof ( msg ) ) != SV_OK
+        sv_cloud_sync_all_ex (
+            &cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_BIDIRECTIONAL,
+            probe_cloud_progress,
+            &failed,
+            &up,
+            &down,
+            msg,
+            sizeof ( msg )
+        ) != SV_OK
             && down == 0 && strstr ( msg, "Google Drive" ) && strstr ( msg, "2/3" ),
         "Damaged cloud backup reports the failed provider and preserves other providers' success"
     );
     CHECK ( !sv_dir_exists ( partial ), "Failed download does not publish a partial backup" );
+    CHECK (
+        !failed.invalid && !failed.active && !failed.up_to_date && failed.planned[ SV_CLOUD_GDRIVE ] == 1
+            && failed.transferred[ SV_CLOUD_GDRIVE ] == 0,
+        "A failed download never fills the provider bar or signals up to date"
+    );
 
     // Dedicated rclone provider test (independent from native WebDAV)
     sv_remove_tree ( damaged );
@@ -1474,13 +1559,29 @@ static void test_webdav_sync_roundtrip ( const char* root )
     );
     sv_remove_tree ( cfg.backup_dir );
     sv_ensure_dir ( cfg.backup_dir );
-    LONG rc_mut_before = md.mutations;
-    up                 = 0;
-    down               = 0;
+    LONG rc_mut_before         = md.mutations;
+    up                         = 0;
+    down                       = 0;
+    CloudProgressProbe fetched = { 0 };
     CHECK (
-        sv_cloud_sync_all ( &cfg, SV_CLOUD_RCLONE, SV_SYNC_DOWNLOAD_ONLY, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+        sv_cloud_sync_all_ex (
+            &cfg,
+            SV_CLOUD_RCLONE,
+            SV_SYNC_DOWNLOAD_ONLY,
+            probe_cloud_progress,
+            &fetched,
+            &up,
+            &down,
+            msg,
+            sizeof ( msg )
+        ) == SV_OK
             && down == 3 && up == 0 && md.mutations == rc_mut_before,
         "rclone download-only fetches 3 versions with zero remote mutations"
+    );
+    CHECK (
+        !fetched.invalid && !fetched.active && fetched.scans == ( 1 << SV_CLOUD_RCLONE )
+            && fetched.planned[ SV_CLOUD_RCLONE ] == 3 && fetched.transferred[ SV_CLOUD_RCLONE ] == 3,
+        "A single rclone download reports only rclone, ending at 3/3"
     );
     sv_remove_tree ( cfg.backup_dir );
     sv_ensure_dir ( cfg.backup_dir );
@@ -1492,12 +1593,27 @@ static void test_webdav_sync_roundtrip ( const char* root )
         "rclone bidirectional sync restores 3 versions"
     );
     // 4-provider concurrent redundant sync check (all 4 already hold 3 versions -> up == 0, down == 0)
-    up   = 0;
-    down = 0;
+    up                           = 0;
+    down                         = 0;
+    CloudProgressProbe unchanged = { 0 };
     CHECK (
-        sv_cloud_sync_all ( &cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+        sv_cloud_sync_all_ex (
+            &cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_INCREMENTAL,
+            probe_cloud_progress,
+            &unchanged,
+            &up,
+            &down,
+            msg,
+            sizeof ( msg )
+        ) == SV_OK
             && up == 0 && down == 0,
         "4-provider redundant sync (WebDAV + rclone + OneDrive + GDrive) completes cleanly"
+    );
+    CHECK (
+        !unchanged.invalid && !unchanged.active && !unchanged.started && unchanged.up_to_date && unchanged.checked == 4,
+        "All four checks finish without any false transfer activity when already up to date"
     );
     // Invalid Windows local path rejected by rclone validator
     SvRcloneConfig bad_rc = cfg.rclone;
@@ -2568,11 +2684,28 @@ static void test_retention_pruning_local_and_cloud ( const char* root )
 
     // Incremental cloud backup (N=2): stale v1..v3 already pruned locally; deletes v1..v3 from BOTH WebDAV and Local
     // OneDrive
-    int up = 0, down = 0;
+    int                up = 0, down = 0;
+    CloudProgressProbe retained = { 0 };
     CHECK (
-        sv_cloud_sync_all ( &cfg, SV_CLOUD_NONE, SV_SYNC_INCREMENTAL, &up, &down, msg, sizeof ( msg ) ) == SV_OK
+        sv_cloud_sync_all_ex (
+            &cfg,
+            SV_CLOUD_NONE,
+            SV_SYNC_INCREMENTAL,
+            probe_cloud_progress,
+            &retained,
+            &up,
+            &down,
+            msg,
+            sizeof ( msg )
+        ) == SV_OK
             && up == 4,
         "Cloud incremental backup uploads v4 & v5 to both providers"
+    );
+    CHECK (
+        !retained.invalid && !retained.active && retained.prune_total == 6 && retained.pruned[ SV_CLOUD_WEBDAV ] == 3
+            && retained.pruned[ SV_CLOUD_ONEDRIVE ] == 3 && retained.transferred[ SV_CLOUD_WEBDAV ] == 2
+            && retained.transferred[ SV_CLOUD_ONEDRIVE ] == 2,
+        "Provider progress counts six removals separately from four uploads"
     );
 
     uint64_t dav_fcnt = 0, od_fcnt = 0;

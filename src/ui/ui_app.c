@@ -406,6 +406,7 @@ typedef struct AppState
     SRWLOCK        db_lock;
     SRWLOCK        prog_lock;
     SvProgressInfo prog_live;
+    SvProgressInfo prog_cloud[ SV_CLOUD_RCLONE + 1 ];
     bool           prog_visible;
     char           toast_msg[ 256 ];
     int            toast_level; // 0=info, 1=success, 2=error
@@ -497,7 +498,6 @@ typedef struct AppState
         float toast_target;
 
         float sync_spin_deg;
-        float sync_shimmer_phase;
 
         float restore_sel_y;
         float restore_sel_vel;
@@ -601,15 +601,6 @@ static float anim_ease_out_quint ( float t )
         return 1.0f;
     float u = 1.0f - t;
     return 1.0f - u * u * u * u * u;
-}
-
-static float anim_ease_in_out_cubic ( float t )
-{
-    if ( t <= 0.0f )
-        return 0.0f;
-    if ( t >= 1.0f )
-        return 1.0f;
-    return ( t < 0.5f ) ? ( 4.0f * t * t * t ) : ( 1.0f - powf ( -2.0f * t + 2.0f, 3.0f ) * 0.5f );
 }
 
 static void anim_kick ( void )
@@ -1194,12 +1185,11 @@ static void anim_tick ( void )
         g_app.toast_visible = false;
     }
 
-    // 10. Active worker spinner & top shimmer (ONLY while workers are running!)
-    if ( InterlockedCompareExchange ( &g_app.active_workers, 0, 0 ) > 0 )
+    // 10. Rotate the batch action icon while a batch is running.
+    if ( InterlockedCompareExchange ( &g_app.batch_sync_active, 0, 0 ) > 0 )
     {
-        g_app.anim.sync_spin_deg      = fmodf ( g_app.anim.sync_spin_deg + 360.0f * dt, 360.0f );
-        g_app.anim.sync_shimmer_phase = fmodf ( g_app.anim.sync_shimmer_phase + dt / 1.4f, 1.0f );
-        any                           = true;
+        g_app.anim.sync_spin_deg = fmodf ( g_app.anim.sync_spin_deg + 360.0f * dt, 360.0f );
+        any                      = true;
     }
 
     // 11. Restore left active pill spring (omega=28, zeta=0.92)
@@ -3312,8 +3302,36 @@ static void ui_worker_progress_cb ( void* ctx, const SvProgressInfo* info )
     if ( !info )
         return;
     AcquireSRWLockExclusive ( &g_app.prog_lock );
-    g_app.prog_live    = *info;
-    g_app.prog_visible = true;
+    // Keep the current provider in view while it has work. Other workers still
+    // update their own snapshots, so a handoff never borrows another cloud's count.
+    if ( info->provider != SV_CLOUD_NONE )
+    {
+        g_app.prog_cloud[ info->provider ] = *info;
+        SvCloudProvider focus              = g_app.prog_live.provider;
+        if ( !g_app.prog_cloud[ focus ].provider_active )
+        {
+            focus = info->provider;
+            for ( int i = SV_CLOUD_NONE + 1; i <= SV_CLOUD_RCLONE; ++i )
+            {
+                if ( g_app.prog_cloud[ i ].provider_active )
+                {
+                    focus = (SvCloudProvider) i;
+                    break;
+                }
+            }
+        }
+        g_app.prog_live = g_app.prog_cloud[ focus ];
+        // Independent jobs can run at the same time. Never combine their denominators.
+        if ( InterlockedCompareExchange ( &g_app.prog_task_active, 0, 0 ) == 1 )
+        {
+            g_app.prog_live.overall_games_done  = info->overall_games_done;
+            g_app.prog_live.overall_games_total = info->overall_games_total;
+            g_app.prog_live.overall_items_done  = info->overall_items_done;
+            g_app.prog_live.overall_items_total = info->overall_items_total;
+        }
+    }
+    else
+        g_app.prog_live = *info;
     ReleaseSRWLockExclusive ( &g_app.prog_lock );
     if ( g_app.hwnd )
     {
@@ -4125,10 +4143,12 @@ static bool spawn_worker_job ( WorkerJob* job, const char* toast_msg )
         KillTimer ( g_app.hwnd, TIMER_PROG_HIDE );
         AcquireSRWLockExclusive ( &g_app.prog_lock );
         memset ( &g_app.prog_live, 0, sizeof ( g_app.prog_live ) );
-        g_app.prog_live.phase = ( job->task == WTASK_BACKUP_ONE || job->task == WTASK_BACKUP_ALL )
-                                  ? SV_PROG_LOCAL_BACKUP
-                                  : SV_PROG_CLOUD_SCAN;
-        const char* init_mode = "本地存档备份";
+        memset ( g_app.prog_cloud, 0, sizeof ( g_app.prog_cloud ) );
+        g_app.prog_live.provider = job->sync_provider;
+        g_app.prog_live.phase    = ( job->task == WTASK_BACKUP_ONE || job->task == WTASK_BACKUP_ALL )
+                                     ? SV_PROG_LOCAL_BACKUP
+                                     : SV_PROG_CLOUD_SCAN;
+        const char* init_mode    = "本地存档备份";
         if ( job->task == WTASK_SCHEDULED_RUN )
         {
             init_mode = job->cfg.scheduled_action == SV_SCHED_BACKUP_AND_UPLOAD
@@ -4145,7 +4165,11 @@ static bool spawn_worker_job ( WorkerJob* job, const char* toast_msg )
                                                                   : "云端同步 (双向)";
         }
         sv_strlcpy ( g_app.prog_live.mode_label, init_mode, sizeof ( g_app.prog_live.mode_label ) );
-        sv_strlcpy ( g_app.prog_live.cur_game_title, "正在准备任务...", sizeof ( g_app.prog_live.cur_game_title ) );
+        sv_strlcpy (
+            g_app.prog_live.cur_game_title,
+            sv_i18n_get_lang () == SV_LANG_EN ? "Preparing" : "正在准备任务…",
+            sizeof ( g_app.prog_live.cur_game_title )
+        );
         g_app.prog_live.overall_games_total = ( job->task == WTASK_BACKUP_ALL ) ? (int) job->batch_count : 1;
         g_app.prog_visible                  = true;
         ReleaseSRWLockExclusive ( &g_app.prog_lock );
@@ -4405,7 +4429,7 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         {
             InterlockedExchange ( &g_app.prog_task_active, 0 );
             AcquireSRWLockExclusive ( &g_app.prog_lock );
-            if ( res->ok )
+            if ( res->ok && g_app.prog_live.phase == SV_PROG_LOCAL_BACKUP )
             {
                 if ( g_app.prog_live.overall_games_total > 0 )
                 {
@@ -7244,12 +7268,68 @@ static void draw_tab_custom ( const UiPalette* pal, float cx, float cy, float cw
     g_app.content_h[ TAB_CUSTOM ] = ( y + g_app.scroll_y[ TAB_CUSTOM ] ) - ( cy + 44.0f ) + 20.0f;
 }
 
-static void draw_cloud_shimmer ( const UiPalette* pal, float x, float y, float w )
+static void draw_progress_bar_line (
+    const UiPalette* pal,
+    float            x,
+    float            y,
+    float            w,
+    float            h,
+    float            ratio,
+    D2D1_COLOR_F     fill_col
+)
 {
-    float p     = anim_ease_in_out_cubic ( g_app.anim.sync_shimmer_phase );
-    float seg_w = w * 0.30f;
-    float sx    = x + ( w - seg_w ) * p;
-    ui_fill_round_rect ( &g_app.ren, sx, y, seg_w, 2.5f, 1.25f, pal->accent );
+    if ( ratio < 0.0f )
+        ratio = 0.0f;
+    if ( ratio > 1.0f )
+        ratio = 1.0f;
+    float        rad   = h * 0.5f;
+    D2D1_COLOR_F track = fill_col;
+    track.a            = pal->is_dark ? 0.16f : 0.13f;
+    ui_fill_round_rect ( &g_app.ren, x, y, w, h, rad, track );
+    if ( ratio > 0.0f )
+    {
+        float fw = w * ratio;
+        if ( fw < h )
+            fw = h;
+        ui_fill_round_rect ( &g_app.ren, x, y, fw, h, rad, fill_col );
+    }
+}
+
+static D2D1_COLOR_F cloud_progress_color ( const UiPalette* pal, SvCloudProvider provider )
+{
+    // Use a facet of the corresponding icon, with a deeper shade on light cards.
+    switch ( provider )
+    {
+    case SV_CLOUD_GDRIVE:
+        return pal->is_dark ? (D2D1_COLOR_F) { 0.000f, 0.675f, 0.278f, 1.0f }
+                            : (D2D1_COLOR_F) { 0.000f, 0.514f, 0.176f, 1.0f };
+    case SV_CLOUD_ONEDRIVE:
+        return pal->is_dark ? (D2D1_COLOR_F) { 0.157f, 0.659f, 0.918f, 1.0f }
+                            : (D2D1_COLOR_F) { 0.000f, 0.471f, 0.831f, 1.0f };
+    case SV_CLOUD_WEBDAV:
+        return pal->is_dark ? (D2D1_COLOR_F) { 0.706f, 0.627f, 1.0f, 1.0f }
+                            : (D2D1_COLOR_F) { 0.529f, 0.392f, 0.722f, 1.0f };
+    case SV_CLOUD_RCLONE:
+        return pal->is_dark ? (D2D1_COLOR_F) { 0.212f, 0.761f, 0.835f, 1.0f }
+                            : (D2D1_COLOR_F) { 0.082f, 0.565f, 0.659f, 1.0f };
+    default:
+        return pal->accent;
+    }
+}
+
+static void draw_cloud_progress (
+    const UiPalette*      pal,
+    const SvProgressInfo* p,
+    SvCloudProvider       provider,
+    float                 x,
+    float                 y,
+    float                 w
+)
+{
+    if ( p->provider != provider || !p->provider_active || p->provider_total <= 0 )
+        return;
+    float ratio = (float) p->provider_done / (float) p->provider_total;
+    draw_progress_bar_line ( pal, x + 8.0f, y + 1.0f, w - 16.0f, 3.0f, ratio, cloud_progress_color ( pal, provider ) );
 }
 
 typedef enum ProviderIconKind
@@ -7361,7 +7441,14 @@ static float draw_cloud_mode_seg ( const UiPalette* pal, float right_edge_x, flo
     return seg_w;
 }
 
-static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw, float ch )
+static void draw_tab_cloud (
+    const UiPalette*      pal,
+    float                 cx,
+    float                 cy,
+    float                 cw,
+    float                 ch,
+    const SvProgressInfo* progress
+)
 {
     anim_sync_cloud_targets ();
 
@@ -7375,10 +7462,6 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
         bw = max_w;
     }
 
-    bool gd_busy        = sv_cloud_provider_busy ( SV_CLOUD_GDRIVE );
-    bool od_busy        = sv_cloud_provider_busy ( SV_CLOUD_ONEDRIVE );
-    bool wd_busy        = sv_cloud_provider_busy ( SV_CLOUD_WEBDAV );
-    bool rc_busy        = sv_cloud_provider_busy ( SV_CLOUD_RCLONE );
     bool busy           = InterlockedCompareExchange ( &g_app.batch_sync_active, 0, 0 ) > 0;
     int  enabled_clouds = anim_enabled_cloud_count ();
     bool download_only  = ( g_app.cfg.sync_mode == SV_SYNC_DOWNLOAD_ONLY );
@@ -8267,8 +8350,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
 
         ui_fill_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbg );
         ui_draw_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f );
-        if ( gd_busy )
-            draw_cloud_shimmer ( pal, bx + 8.0f, y + 1.0f, bw - 16.0f );
+        draw_cloud_progress ( pal, progress, SV_CLOUD_GDRIVE, bx, y, bw );
 
         // Official Google Drive multicolor vector brand icon
         draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.gdrive.enabled, PROV_ICON_GDRIVE );
@@ -8799,8 +8881,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
 
         ui_fill_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbg );
         ui_draw_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f );
-        if ( od_busy )
-            draw_cloud_shimmer ( pal, bx + 8.0f, y + 1.0f, bw - 16.0f );
+        draw_cloud_progress ( pal, progress, SV_CLOUD_ONEDRIVE, bx, y, bw );
 
         // Official Microsoft OneDrive layered vector brand icon
         draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.onedrive.enabled, PROV_ICON_ONEDRIVE );
@@ -9279,8 +9360,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
 
         ui_fill_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbg );
         ui_draw_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f );
-        if ( wd_busy )
-            draw_cloud_shimmer ( pal, bx + 8.0f, y + 1.0f, bw - 16.0f );
+        draw_cloud_progress ( pal, progress, SV_CLOUD_WEBDAV, bx, y, bw );
 
         // WebDAV server-rack vector icon
         draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.webdav.enabled, PROV_ICON_WEBDAV );
@@ -9604,8 +9684,7 @@ static void draw_tab_cloud ( const UiPalette* pal, float cx, float cy, float cw,
 
         ui_fill_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbg );
         ui_draw_round_rect ( &g_app.ren, bx, y, bw, card_h, 8.0f, cbrd, 1.0f );
-        if ( rc_busy )
-            draw_cloud_shimmer ( pal, bx + 8.0f, y + 1.0f, bw - 16.0f );
+        draw_cloud_progress ( pal, progress, SV_CLOUD_RCLONE, bx, y, bw );
 
         draw_provider_icon_box ( bx + 20.0f, y + 20.0f, g_app.cfg.rclone.enabled, PROV_ICON_RCLONE );
 
@@ -10758,83 +10837,68 @@ static void draw_tab_settings ( const UiPalette* pal, float cx, float cy, float 
     g_app.content_h[ TAB_SETTINGS ] = ( y + g_app.scroll_y[ TAB_SETTINGS ] ) - ( clip_top + 4.0f ) + 28.0f;
 }
 
-static void draw_progress_bar_line (
-    const UiPalette* pal,
-    float            x,
-    float            y,
-    float            w,
-    float            h,
-    float            ratio,
-    D2D1_COLOR_F     fill_col
-)
+static void draw_progress_banner ( const UiPalette* pal, float x, float y, float w, const SvProgressInfo* progress )
 {
-    if ( ratio < 0.0f )
-        ratio = 0.0f;
-    if ( ratio > 1.0f )
-        ratio = 1.0f;
-    float rad = h * 0.5f;
-    ui_fill_round_rect ( &g_app.ren, x, y, w, h, rad, pal->ctrl_bg );
-    if ( ratio > 0.0f )
-    {
-        float fw = w * ratio;
-        if ( fw < h )
-            fw = h;
-        ui_fill_round_rect ( &g_app.ren, x, y, fw, h, rad, fill_col );
-    }
-}
-
-static void draw_progress_banner ( const UiPalette* pal, float x, float y, float w )
-{
-    SvProgressInfo p;
-    AcquireSRWLockShared ( &g_app.prog_lock );
-    p = g_app.prog_live;
-    ReleaseSRWLockShared ( &g_app.prog_lock );
-
+    const SvProgressInfo p             = *progress;
+    D2D1_COLOR_F         accent        = cloud_progress_color ( pal, p.provider );
+    D2D1_COLOR_F         overall_color = p.provider != SV_CLOUD_NONE ? accent : pal->success;
+    D2D1_COLOR_F caption = p.provider != SV_CLOUD_NONE ? ui_lerp_color ( accent, pal->text_primary, 0.23f ) : accent;
     ui_fill_round_rect ( &g_app.ren, x, y, w - 8.0f, 92.0f, 8.0f, pal->card_bg );
-    ui_draw_round_rect ( &g_app.ren, x, y, w - 8.0f, 92.0f, 8.0f, pal->accent, 1.2f );
+    ui_draw_round_rect ( &g_app.ren, x, y, w - 8.0f, 92.0f, 8.0f, accent, 1.2f );
 
     bool        en      = sv_i18n_get_lang () == SV_LANG_EN;
     bool        scan    = p.phase == SV_PROG_CLOUD_SCAN;
-    bool        checked = scan && p.overall_items_total > 0 && p.overall_items_done == p.overall_items_total;
+    bool        checked = p.up_to_date;
+    bool        prune   = p.phase == SV_PROG_CLOUD_PRUNE;
     bool        local   = p.phase == SV_PROG_LOCAL_BACKUP;
     char        top_left[ 384 ], top_right[ 96 ];
     float       inner_w = w - 36.0f;
     const char* title   = p.cur_game_title[ 0 ] ? p.cur_game_title : ( en ? "Preparing" : "准备中" );
-    const char* label   = scan  ? ( en ? "Checking backups" : "核对备份" )
-                        : local ? ( en ? "Save paths" : "当前游戏存档路径" )
-                                : ( en ? "Backup versions" : "当前游戏存档版本" );
-    snprintf (
-        top_left,
-        sizeof ( top_left ),
-        "%s  ·  %s%s%s%s",
-        label,
-        title,
-        p.cur_provider[ 0 ] ? "  (" : "",
-        p.cur_provider,
-        p.cur_provider[ 0 ] ? ")" : ""
-    );
-    float top_ratio = p.cur_total > 0 ? (float) p.cur_done / (float) p.cur_total : 0.0f;
-    if ( scan )
-    {
-        // A provider scan is not a completed transfer. Totals are known after planning.
-        top_ratio = checked ? 1.0f : 0.0f;
-        sv_strlcpy (
-            top_right,
-            checked ? ( en ? "Up to date" : "已是最新" ) : ( en ? "Checking..." : "正在核对…" ),
-            sizeof ( top_right )
+    const char* label   = local ? ( en ? "Save paths" : "当前游戏存档路径" )
+                        : scan  ? ( p.remote_scan ? ( en ? "Checking folders" : "核对云端目录" )
+                                                  : ( en ? "Checking backups" : "核对备份" ) )
+                        : p.phase == SV_PROG_CLOUD_DOWNLOAD ? ( en ? "Downloading" : "下载备份" )
+                                                            : ( en ? "Uploading" : "上传备份" );
+    if ( checked || prune )
+        snprintf (
+            top_left,
+            sizeof ( top_left ),
+            "%s  ·  %s",
+            prune ? ( en ? "Removing old backups" : "清理旧备份" ) : ( en ? "Check complete" : "核对完成" ),
+            p.cur_provider
         );
-    }
+    else
+        snprintf (
+            top_left,
+            sizeof ( top_left ),
+            "%s  ·  %s%s%s%s",
+            label,
+            title,
+            p.cur_provider[ 0 ] ? "  (" : "",
+            p.cur_provider,
+            p.cur_provider[ 0 ] ? ")" : ""
+        );
+    int   done      = local ? p.cur_done : p.provider_done;
+    int   total     = local ? p.cur_total : p.provider_total;
+    float top_ratio = checked ? 1.0f : total > 0 ? (float) done / (float) total : 0.0f;
+    if ( checked )
+        sv_strlcpy ( top_right, en ? "Up to date" : "已是最新", sizeof ( top_right ) );
+    else if ( scan && !total )
+        sv_strlcpy ( top_right, en ? "Checking..." : "正在核对…", sizeof ( top_right ) );
     else
     {
+        const char* unit = local ? ( en ? ( total == 1 ? "path" : "paths" ) : "处" )
+                         : scan  ? ( p.remote_scan ? ( en ? ( total == 1 ? "folder" : "folders" ) : "个目录" )
+                                                   : ( en ? ( total == 1 ? "game" : "games" ) : "款游戏" ) )
+                                 : ( en ? ( total == 1 ? "version" : "versions" ) : "份" );
         snprintf (
             top_right,
             sizeof ( top_right ),
             "%d / %d %s (%d%%)",
-            p.cur_done,
-            p.cur_total,
-            local ? ( en ? ( p.cur_total == 1 ? "path" : "paths" ) : "处" )
-                  : ( en ? ( p.cur_total == 1 ? "version" : "versions" ) : "份" ),
-            p.cur_total ? p.cur_done * 100 / p.cur_total : 0
+            done,
+            total,
+            unit,
+            total ? (int) ( (int64_t) done * 100 / total ) : 0
         );
     }
 
@@ -10858,26 +10922,32 @@ static void draw_progress_banner ( const UiPalette* pal, float x, float y, float
         y + 7.0f,
         146.0f,
         20.0f,
-        pal->accent,
+        caption,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
-    draw_progress_bar_line ( pal, x + 14.0f, y + 31.0f, inner_w, 7.0f, top_ratio, pal->accent );
+    draw_progress_bar_line ( pal, x + 14.0f, y + 31.0f, inner_w, 7.0f, top_ratio, accent );
 
     char bot_left[ 192 ], bot_right[ 128 ];
     snprintf (
         bot_left,
         sizeof ( bot_left ),
         "%s  ·  %s",
-        en ? "Games completed" : "游戏完成进度",
+        scan    ? ( en ? "Clouds checked" : "云盘核对进度" )
+        : prune ? ( en ? "Overall cleanup" : "清理总进度" )
+                : ( en ? "Games completed" : "游戏完成进度" ),
         p.mode_label[ 0 ] ? p.mode_label : ( en ? "Running" : "执行中" )
     );
-    int ov_den = scan && !checked ? 0 : p.overall_games_total;
-    int ov_num = scan && !checked ? 0 : p.overall_games_done;
+    int ov_den = scan || prune ? p.overall_items_total : p.overall_games_total;
+    int ov_num = scan || prune ? p.overall_items_done : p.overall_games_done;
     if ( checked )
         sv_strlcpy ( bot_right, en ? "No changes needed" : "无需传输", sizeof ( bot_right ) );
+    else if ( prune )
+        snprintf ( bot_right, sizeof ( bot_right ), en ? "%d / %d removed" : "已清理 %d / %d 份", ov_num, ov_den );
+    else if ( scan && ov_den > 0 )
+        snprintf ( bot_right, sizeof ( bot_right ), en ? "%d / %d checked" : "已核对 %d / %d 个云盘", ov_num, ov_den );
     else if ( scan )
-        sv_strlcpy ( bot_right, en ? "Counting games..." : "正在统计游戏…", sizeof ( bot_right ) );
+        sv_strlcpy ( bot_right, en ? "Preparing..." : "正在准备…", sizeof ( bot_right ) );
     else
         snprintf (
             bot_right,
@@ -10908,7 +10978,7 @@ static void draw_progress_banner ( const UiPalette* pal, float x, float y, float
         y + 48.0f,
         246.0f,
         20.0f,
-        pal->success,
+        p.provider != SV_CLOUD_NONE ? caption : overall_color,
         DWRITE_TEXT_ALIGNMENT_TRAILING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
@@ -10919,7 +10989,7 @@ static void draw_progress_banner ( const UiPalette* pal, float x, float y, float
         inner_w,
         7.0f,
         ov_den > 0 ? (float) ov_num / (float) ov_den : 0.0f,
-        pal->success
+        overall_color
     );
 }
 
@@ -11246,9 +11316,16 @@ void ui_app_on_paint ( void )
     float enter_dy = ( 1.0f - g_app.anim.tab_enter_t ) * 12.0f + ( 1.0f - g_app.anim.open_enter_t ) * 8.0f;
     float cx = lx + 24.0f, cy = ly + 22.0f + enter_dy, cw = lw - 44.0f, ch = lh - 34.0f;
     ui_push_clip ( &g_app.ren, lx + 1.0f, ly + 1.0f, lw - 2.0f, lh - 2.0f );
-    if ( g_app.prog_visible )
+    // Take one snapshot per frame so the banner and the highlighted card always agree.
+    SvProgressInfo progress = { 0 };
+    AcquireSRWLockShared ( &g_app.prog_lock );
+    bool show_progress = g_app.prog_visible;
+    if ( show_progress )
+        progress = g_app.prog_live;
+    ReleaseSRWLockShared ( &g_app.prog_lock );
+    if ( show_progress )
     {
-        draw_progress_banner ( &pal, cx, cy, cw );
+        draw_progress_banner ( &pal, cx, cy, cw, &progress );
         cy += 102.0f;
         ch -= 102.0f;
     }
@@ -11264,7 +11341,7 @@ void ui_app_on_paint ( void )
         draw_tab_custom ( &pal, cx, cy, cw, ch );
         break;
     case TAB_CLOUD:
-        draw_tab_cloud ( &pal, cx, cy, cw, ch );
+        draw_tab_cloud ( &pal, cx, cy, cw, ch, &progress );
         break;
     case TAB_LOGS:
         draw_tab_logs ( &pal, cx, cy, cw, ch );

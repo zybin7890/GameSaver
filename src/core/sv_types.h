@@ -22,10 +22,10 @@ static_assert ( sizeof ( void* ) == 8, "SaveVault requires 64-bit pointers" );
 #endif
 
 #ifndef SV_APP_VERSION
-#define SV_APP_VERSION "1.4.0"
+#define SV_APP_VERSION "1.4.1"
 #endif
 #ifndef SV_APP_VERSION_TAG
-#define SV_APP_VERSION_TAG "v1.4.0"
+#define SV_APP_VERSION_TAG "v1.4.1"
 #endif
 
 #define SV_MAX_PATH 1024
@@ -104,6 +104,7 @@ typedef enum SvProgressPhase
     SV_PROG_CLOUD_SCAN     = 2,
     SV_PROG_CLOUD_UPLOAD   = 3,
     SV_PROG_CLOUD_DOWNLOAD = 4,
+    SV_PROG_CLOUD_PRUNE    = 5,
 } SvProgressPhase;
 
 typedef struct SvProgressInfo
@@ -112,12 +113,19 @@ typedef struct SvProgressInfo
     char            mode_label[ 64 ];
     char            cur_game_title[ SV_MAX_NAME ];
     char            cur_provider[ 32 ];
-    int             cur_done;
-    int             cur_total;
-    int             overall_games_done;
-    int             overall_games_total;
-    int             overall_items_done;
-    int             overall_items_total;
+    SvCloudProvider provider;
+    // Work completed on this provider only. Cross-cloud version counts stay separate.
+    int  provider_done;
+    int  provider_total;
+    bool provider_active;
+    bool remote_scan;
+    bool up_to_date;
+    int  cur_done;
+    int  cur_total;
+    int  overall_games_done;
+    int  overall_games_total;
+    int  overall_items_done;
+    int  overall_items_total;
 } SvProgressInfo;
 
 typedef void ( *SvProgressFn ) ( void* ctx, const SvProgressInfo* info );
