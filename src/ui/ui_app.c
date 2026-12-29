@@ -14,6 +14,7 @@
 #include <imm.h>
 #include <math.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,7 @@ extern int sv_compare_version_ids_asc ( const char* a, const char* b );
 #define TIMER_PROG_HIDE   4
 #define TIMER_SCHED_POLL  5
 #define TIMER_ANIM        6
+#define TIMER_POSTERS     7
 #define SERVER_SETUP_CMD  "sudo bash GameSaver-Server.run"
 
 typedef enum EditId
@@ -206,13 +208,14 @@ typedef enum HitAction
     ACT_HIDE_TO_TRAY,
     ACT_TOGGLE_CLOSE_TO_TRAY,
     ACT_TOGGLE_HIDE_TRAY,
+    ACT_TOGGLE_CONFIRM_DELETE_VERSION,
+    ACT_MODAL_TOGGLE_DELETE_SKIP,
     ACT_TOGGLE_RESTORE_POPOVER,
     ACT_CLOSE_RESTORE_POPOVER,
     ACT_RESTORE_POPOVER_NOOP,
     ACT_SET_RESTORE_SORT_CAT,
     ACT_SET_RESTORE_VIEW,
     ACT_OPEN_GAME_DETAILS,
-    ACT_POSTER_CLICK,
     ACT_MODAL_BACKDROP_CLOSE,
     ACT_MODAL_CLOSE,
     ACT_MODAL_NOOP,
@@ -254,8 +257,7 @@ typedef struct ModalState
     bool            local_is_newer;
     SvBackupVersion restore_ver;
     bool            has_restore_ver;
-    int             group_idx;
-    int             ver_idx;
+    bool            skip_delete_prompt;
     SvCloudProvider provider;
     wchar_t         server_package[ SV_MAX_PATH ];
     bool            copied_command;
@@ -301,6 +303,7 @@ typedef enum WorkerTask
     WTASK_AGENT_START,
     WTASK_AGENT_STOP,
     WTASK_AGENT_PAUSE_RESUME,
+    WTASK_RECYCLE_VERSION,
 } WorkerTask;
 
 typedef struct PosterSlot
@@ -310,6 +313,8 @@ typedef struct PosterSlot
     UiBitmap poster_bmp;
     UiBitmap icon_bmp;
     bool     has_poster;
+    bool     pending, visible;
+    FILETIME modified;
     bool     has_icon;
     uint32_t hash_color;
 } PosterSlot;
@@ -326,6 +331,12 @@ typedef struct PosterReadyMsg
     char game_id[ SV_MAX_ID ];
     char img_path[ SV_MAX_PATH ];
 } PosterReadyMsg;
+
+typedef struct LibraryId
+{
+    char               id[ SV_MAX_ID ];
+    const SvGameEntry* entry;
+} LibraryId;
 
 typedef struct AppState
 {
@@ -348,6 +359,7 @@ typedef struct AppState
     float      mouse_x;
     float      mouse_y;
     bool       mouse_down;
+    HitAction  last_press;
 
     HitBox hits[ 1536 ];
     int    hit_count;
@@ -368,6 +380,7 @@ typedef struct AppState
     SvConfig           cfg;
     SvLauncherInfo     launcher;
     SvGameDb           db;
+    LibraryId*         library_ids;
     SvGameEntry*       custom_games;
     size_t             custom_count;
     SvDetectedGame*    detected;
@@ -376,8 +389,13 @@ typedef struct AppState
     size_t             display_order_count;
     PosterSlot*        posters;
     size_t             poster_count;
+    PosterFetchJob*    poster_jobs;
+    size_t             poster_job_count;
     SvBackupGameGroup* backups;
     size_t             backup_group_count;
+    char               history_target[ SV_MAX_ID ]; // A game can have no versions yet.
+    unsigned           history_serial;
+    bool               history_loading;
     size_t*            restore_order;
     size_t             restore_order_count;
     float              restore_left_x;
@@ -390,6 +408,8 @@ typedef struct AppState
     int                selected_restore_group;
     int                selected_restore_version;
     char               selected_restore_ver_id[ 64 ];
+    char               restore_hits_game_id[ SV_MAX_ID ];
+    bool               deleting_version;
     SvAgentStatus      agent_status;
 
     char      search_query[ 128 ];
@@ -508,10 +528,10 @@ typedef struct AppState
         float card_hov[ 4 ];
         float card_hov_target[ 4 ];
 
-        float toggle_pos[ 18 ];
-        float toggle_vel[ 18 ];
-        float toggle_target[ 18 ];
-        bool  toggle_init[ 18 ];
+        float toggle_pos[ 19 ];
+        float toggle_vel[ 19 ];
+        float toggle_target[ 19 ];
+        bool  toggle_init[ 19 ];
 
         float modal_t;
         float modal_target;
@@ -544,6 +564,8 @@ static AppState    g_app;
 static void        sync_edits_from_state ( void );
 static void        rebuild_display_order ( void );
 static void        rebuild_restore_order ( void );
+static int         find_detected_idx_by_id ( const char* game_id );
+static int         history_group_for_id ( const char* game_id );
 static const char* backup_group_display_name ( const SvBackupGameGroup* g, char* buf, size_t cap );
 static bool        restore_group_matches_search ( const SvBackupGameGroup* g, const char* disp_name );
 static void        notify_agent_reload_async ( void );
@@ -637,8 +659,9 @@ static void anim_kick ( void )
     {
         g_app.anim.last_tick_s = anim_now_s ();
         // A 16 ms timer can round up to two 15.6 ms ticks. Ask for the
-        // shorter interval during the guide without changing system timers.
-        UINT interval = g_app.modal.kind == MODAL_GETTING_STARTED ? USER_TIMER_MINIMUM : 16;
+        // shorter interval for short transitions without changing system timers.
+        UINT interval = g_app.modal.kind == MODAL_GETTING_STARTED || g_app.tab == TAB_RESTORE
+                            ? USER_TIMER_MINIMUM : 16;
         SetTimer ( g_app.hwnd, TIMER_ANIM, interval, nullptr );
         g_app.anim.timer_running = true;
     }
@@ -952,6 +975,8 @@ static int anim_toggle_slot_for_action ( HitAction act )
         return 15;
     case ACT_MODAL_TOGGLE_GAME_AUTO_BACKUP:
         return 16;
+    case ACT_TOGGLE_CONFIRM_DELETE_VERSION:
+        return 18;
     default:
         return 17;
     }
@@ -1157,7 +1182,7 @@ static void anim_tick ( void )
     }
 
     // 7. Toggle switch springs (omega=30, zeta=0.82 -> crisp ~2% overshoot)
-    for ( int i = 0; i < 18; ++i )
+    for ( size_t i = 0; i < _countof ( g_app.anim.toggle_init ); ++i )
     {
         if ( g_app.anim.toggle_init[ i ] )
         {
@@ -1244,11 +1269,11 @@ static void anim_tick ( void )
         }
     }
 
-    // 12. Restore right version cards staggered entrance (8 rows * 40ms + 220ms)
+    // 12. All version rows are interactive from the first frame.
     if ( g_app.anim.restore_ver_enter_active )
     {
         double el = now - g_app.anim.restore_ver_enter_t0;
-        if ( el >= 0.52 )
+        if ( el >= 0.14 )
         {
             g_app.anim.restore_ver_enter_active = false;
         }
@@ -1639,6 +1664,7 @@ static void apply_edit_change ( EditId id )
         g_app.scroll_y[ TAB_BACKUP ] = 0;
         break;
     case EDIT_RESTORE_SEARCH:
+        g_app.history_target[ 0 ] = '\0';
         sv_strlcpy ( g_app.restore_search_query, val, sizeof ( g_app.restore_search_query ) );
         g_app.scroll_restore_left   = 0;
         g_app.anim.restore_sel_snap = true;
@@ -2120,6 +2146,10 @@ static void rebuild_display_order ( void )
 // ======================================================================
 static void free_poster_cache ( void )
 {
+    KillTimer ( g_app.hwnd, TIMER_POSTERS );
+    free ( g_app.poster_jobs );
+    g_app.poster_jobs = nullptr;
+    g_app.poster_job_count = 0;
     InterlockedIncrement ( &g_app.poster_gen );
     if ( g_app.posters )
     {
@@ -2246,27 +2276,61 @@ static void normalize_poster_id ( const char* id, char* out, size_t cap )
     }
 }
 
-static PosterSlot* find_poster_slot_mut_by_id ( const char* game_id )
+// The manifest is replaced only by the UI thread. Index it once, so drawing
+// or searching a history row never walks all the games in the manifest.
+static int compare_library_ids ( const void* a, const void* b )
 {
-    if ( !game_id || !game_id[ 0 ] )
-        return nullptr;
-    char target_norm[ SV_MAX_ID ];
-    normalize_poster_id ( game_id, target_norm, sizeof ( target_norm ) );
-    for ( size_t i = 0; i < g_app.poster_count; ++i )
+    return sv_strcasecmp ( ( (const LibraryId*) a )->id, ( (const LibraryId*) b )->id );
+}
+
+static void index_library_ids ( void )
+{
+    free ( g_app.library_ids );
+    g_app.library_ids = (LibraryId*) calloc ( g_app.db.count, sizeof ( LibraryId ) );
+    if ( !g_app.library_ids )
+        return;
+    for ( size_t i = 0; i < g_app.db.count; ++i )
     {
-        if ( sv_strcasecmp ( g_app.posters[ i ].game_id, game_id ) == 0 )
-            return &g_app.posters[ i ];
-        char norm[ SV_MAX_ID ];
-        normalize_poster_id ( g_app.posters[ i ].game_id, norm, sizeof ( norm ) );
-        if ( sv_strcasecmp ( norm, target_norm ) == 0 )
-            return &g_app.posters[ i ];
+        LibraryId* item = &g_app.library_ids[ i ];
+        item->entry = &g_app.db.entries[ i ];
+        normalize_poster_id ( item->entry->id, item->id, sizeof ( item->id ) );
     }
+    qsort ( g_app.library_ids, g_app.db.count, sizeof ( LibraryId ), compare_library_ids );
+}
+
+static const SvGameEntry* library_entry ( const char* normalized_id )
+{
+    if ( !g_app.library_ids )
+        return nullptr;
+    LibraryId key;
+    sv_strlcpy ( key.id, normalized_id, sizeof ( key.id ) );
+    const LibraryId* found = bsearch ( &key, g_app.library_ids, g_app.db.count, sizeof ( key ), compare_library_ids );
+    return found ? found->entry : nullptr;
+}
+
+static PosterSlot* poster_slot ( PosterSlot* slots, size_t count, const char* id )
+{
+    if ( !id || !id[ 0 ] )
+        return nullptr;
+    char key[ SV_MAX_ID ];
+    normalize_poster_id ( id, key, sizeof ( key ) );
+    for ( size_t i = 0; i < count; ++i )
+        if ( sv_strcasecmp ( slots[ i ].game_id, key ) == 0 )
+            return &slots[ i ];
     return nullptr;
 }
 
-static const PosterSlot* find_poster_slot_by_id ( const char* game_id )
+static PosterSlot* find_poster_slot_mut_by_id ( const char* game_id )
 {
-    return find_poster_slot_mut_by_id ( game_id );
+    return poster_slot ( g_app.posters, g_app.poster_count, game_id );
+}
+
+static const PosterSlot* visible_poster ( const char* game_id )
+{
+    PosterSlot* slot = find_poster_slot_mut_by_id ( game_id );
+    if ( slot && slot->pending )
+        slot->visible = true;
+    return slot;
 }
 
 static void build_entry_for_backup_group ( const SvBackupGameGroup* g, SvGameEntry* out )
@@ -2299,31 +2363,18 @@ static void build_entry_for_backup_group ( const SvBackupGameGroup* g, SvGameEnt
         }
     }
 
-    AcquireSRWLockShared ( &g_app.db_lock );
-    for ( size_t i = 0; i < g_app.db.count; ++i )
+    const SvGameEntry* entry = library_entry ( target_norm );
+    if ( entry )
     {
-        char norm[ SV_MAX_ID ];
-        normalize_poster_id ( g_app.db.entries[ i ].id, norm, sizeof ( norm ) );
-        if ( sv_strcasecmp ( norm, target_norm ) == 0 )
-        {
-            sv_strlcpy ( out->steam_id, g_app.db.entries[ i ].steam_id, sizeof ( out->steam_id ) );
-            sv_strlcpy ( out->gog_id, g_app.db.entries[ i ].gog_id, sizeof ( out->gog_id ) );
-            if ( g_app.db.entries[ i ].title[ 0 ] )
-                sv_strlcpy ( out->title, g_app.db.entries[ i ].title, sizeof ( out->title ) );
-            if ( !out->install_path[ 0 ] )
-            {
-                sv_launcher_find_install (
-                    &g_app.launcher,
-                    g_app.db.entries[ i ].install_folder,
-                    out->steam_id,
-                    out->install_path,
-                    sizeof ( out->install_path )
-                );
-            }
-            break;
-        }
+        sv_strlcpy ( out->steam_id, entry->steam_id, sizeof ( out->steam_id ) );
+        sv_strlcpy ( out->gog_id, entry->gog_id, sizeof ( out->gog_id ) );
+        if ( entry->title[ 0 ] )
+            sv_strlcpy ( out->title, entry->title, sizeof ( out->title ) );
+        if ( !out->install_path[ 0 ] )
+            sv_launcher_find_install (
+                &g_app.launcher, entry->install_folder, out->steam_id, out->install_path, sizeof ( out->install_path )
+            );
     }
-    ReleaseSRWLockShared ( &g_app.db_lock );
 
     if ( !out->steam_id[ 0 ] && sv_strncasecmp ( target_norm, "steam_", 6 ) == 0 && target_norm[ 6 ] != '\0' )
     {
@@ -2343,15 +2394,33 @@ static void build_entry_for_backup_group ( const SvBackupGameGroup* g, SvGameEnt
     }
 }
 
-static void populate_poster_slot ( PosterSlot* ps, const SvGameEntry* e, PosterFetchJob* jobs, size_t* job_cnt )
+static FILETIME poster_modified ( const char* path )
 {
-    sv_strlcpy ( ps->game_id, e->id, sizeof ( ps->game_id ) );
-    ps->hash_color = hash_str_u32 ( e->id[ 0 ] ? e->id : e->title );
-
-    if ( sv_poster_find_local ( e, &g_app.launcher, &g_app.cfg, ps->img_path, sizeof ( ps->img_path ) ) )
+    WIN32_FILE_ATTRIBUTE_DATA attr = { 0 };
+    wchar_t* wide = sv_utf8_to_wide ( path );
+    if ( wide )
     {
-        ps->has_poster = ui_load_bitmap_file ( &g_app.ren, ps->img_path, &ps->poster_bmp );
+        GetFileAttributesExW ( wide, GetFileExInfoStandard, &attr );
+        free ( wide );
     }
+    return attr.ftLastWriteTime;
+}
+
+static void populate_poster_slot ( PosterSlot* ps, const SvGameEntry* e )
+{
+    char path[ SV_MAX_PATH ];
+    bool local = sv_poster_find_local ( e, &g_app.launcher, &g_app.cfg, path, sizeof ( path ) );
+    FILETIME modified = local ? poster_modified ( path ) : (FILETIME) { 0 };
+    if ( !local || !ps->has_poster || strcmp ( path, ps->img_path )
+         || !( modified.dwHighDateTime || modified.dwLowDateTime ) || CompareFileTime ( &modified, &ps->modified ) )
+    {
+        ui_bitmap_free ( &ps->poster_bmp );
+        ps->has_poster = local && ui_load_bitmap_file ( &g_app.ren, path, &ps->poster_bmp );
+        sv_strlcpy ( ps->img_path, local ? path : "", sizeof ( ps->img_path ) );
+        ps->modified = modified;
+    }
+    ui_bitmap_free ( &ps->icon_bmp );
+    ps->has_icon = false;
     const char* eff_steam_id = e->steam_id;
     if ( !eff_steam_id[ 0 ] && sv_strncasecmp ( e->id, "steam_", 6 ) == 0 && e->id[ 6 ] >= '0' && e->id[ 6 ] <= '9' )
     {
@@ -2359,12 +2428,12 @@ static void populate_poster_slot ( PosterSlot* ps, const SvGameEntry* e, PosterF
     }
     bool landscape_upgrade = ps->has_poster && !e->is_custom && ( eff_steam_id[ 0 ] || e->title[ 0 ] )
                           && ps->poster_bmp.w > ps->poster_bmp.h * 1.15f;
-    if ( ( !ps->has_poster || landscape_upgrade ) && jobs && job_cnt && ( eff_steam_id[ 0 ] || e->title[ 0 ] ) )
+    if ( ( !ps->has_poster || landscape_upgrade ) && g_app.poster_jobs && ( eff_steam_id[ 0 ] || e->title[ 0 ] ) )
     {
-        sv_strlcpy ( jobs[ *job_cnt ].game_id, e->id, sizeof ( jobs[ *job_cnt ].game_id ) );
-        sv_strlcpy ( jobs[ *job_cnt ].steam_id, eff_steam_id, sizeof ( jobs[ *job_cnt ].steam_id ) );
-        sv_strlcpy ( jobs[ *job_cnt ].title, e->title, sizeof ( jobs[ *job_cnt ].title ) );
-        ++( *job_cnt );
+        PosterFetchJob* job = &g_app.poster_jobs[ g_app.poster_job_count++ ];
+        sv_strlcpy ( job->game_id, e->id, sizeof ( job->game_id ) );
+        sv_strlcpy ( job->steam_id, eff_steam_id, sizeof ( job->steam_id ) );
+        sv_strlcpy ( job->title, e->title, sizeof ( job->title ) );
     }
 
     if ( !ps->has_poster )
@@ -2400,78 +2469,99 @@ static void start_poster_fetch_batch ( PosterFetchJob* jobs, size_t job_cnt )
     free ( jobs );
 }
 
-static void rebuild_poster_cache ( void )
+// WIC uploads use the UI render target. Yield between short batches so that
+// input and paint messages get priority even with a large on-disk cover cache.
+static void load_pending_posters ( void )
 {
-    if ( g_app.modal.has_restore_ver )
+    double deadline = anim_now_s () + 0.004;
+    bool repaint = false;
+    for ( int pass = 0; pass < 2; ++pass )
     {
-        free ( g_app.modal.restore_ver.paths );
-        g_app.modal.restore_ver.paths = nullptr;
-        g_app.modal.has_restore_ver   = false;
+        for ( size_t i = 0; i < g_app.poster_count; ++i )
+        {
+            PosterSlot* ps = &g_app.posters[ i ];
+            if ( !ps->pending || ( pass == 0 && !ps->visible ) )
+                continue;
+            ps->pending = false;
+            int di = find_detected_idx_by_id ( ps->game_id );
+            if ( di >= 0 )
+                populate_poster_slot ( ps, &g_app.detected[ di ].entry );
+            else
+            {
+                int gi = history_group_for_id ( ps->game_id );
+                if ( gi >= 0 )
+                {
+                    SvGameEntry tmp;
+                    build_entry_for_backup_group ( &g_app.backups[ gi ], &tmp );
+                    populate_poster_slot ( ps, &tmp );
+                    sv_game_entry_free ( &tmp );
+                }
+            }
+            repaint |= ps->visible;
+            if ( anim_now_s () >= deadline )
+            {
+                if ( repaint )
+                    InvalidateRect ( g_app.hwnd, nullptr, FALSE );
+                return;
+            }
+        }
     }
-    free_poster_cache ();
-    size_t max_slots = g_app.detected_count + g_app.backup_group_count;
-    if ( max_slots == 0 )
-        return;
-
-    g_app.posters = (PosterSlot*) calloc ( max_slots, sizeof ( PosterSlot ) );
-    if ( !g_app.posters )
-        return;
-
-    PosterFetchJob* jobs    = (PosterFetchJob*) calloc ( max_slots, sizeof ( PosterFetchJob ) );
-    size_t          job_cnt = 0;
-
-    for ( size_t i = 0; i < g_app.detected_count; ++i )
-    {
-        if ( find_poster_slot_by_id ( g_app.detected[ i ].entry.id ) )
-            continue;
-        populate_poster_slot ( &g_app.posters[ g_app.poster_count++ ], &g_app.detected[ i ].entry, jobs, &job_cnt );
-    }
-
-    for ( size_t i = 0; i < g_app.backup_group_count; ++i )
-    {
-        if ( find_poster_slot_by_id ( g_app.backups[ i ].game_id ) )
-            continue;
-        SvGameEntry tmp;
-        build_entry_for_backup_group ( &g_app.backups[ i ], &tmp );
-        populate_poster_slot ( &g_app.posters[ g_app.poster_count++ ], &tmp, jobs, &job_cnt );
-        sv_game_entry_free ( &tmp );
-    }
-
-    start_poster_fetch_batch ( jobs, job_cnt );
+    KillTimer ( g_app.hwnd, TIMER_POSTERS );
+    start_poster_fetch_batch ( g_app.poster_jobs, g_app.poster_job_count );
+    g_app.poster_jobs = nullptr;
+    g_app.poster_job_count = 0;
+    if ( repaint )
+        InvalidateRect ( g_app.hwnd, nullptr, FALSE );
 }
 
-static void ensure_backup_posters ( bool allow_network )
+static void rebuild_poster_cache ( void )
 {
-    if ( g_app.backup_group_count == 0 )
-        return;
-    size_t missing = 0;
-    for ( size_t i = 0; i < g_app.backup_group_count; ++i )
+    size_t total = g_app.detected_count + g_app.backup_group_count;
+    if ( !total )
     {
-        if ( !find_poster_slot_by_id ( g_app.backups[ i ].game_id ) )
-            ++missing;
-    }
-    if ( missing == 0 )
+        free_poster_cache ();
         return;
-
-    size_t      old_cnt = g_app.poster_count;
-    PosterSlot* next    = (PosterSlot*) realloc ( g_app.posters, ( old_cnt + missing ) * sizeof ( PosterSlot ) );
+    }
+    PosterSlot* next = (PosterSlot*) calloc ( total, sizeof ( PosterSlot ) );
     if ( !next )
         return;
+    size_t count = 0;
+    for ( size_t i = 0; i < total; ++i )
+    {
+        const char* id = i < g_app.detected_count ? g_app.detected[ i ].entry.id
+                                                   : g_app.backups[ i - g_app.detected_count ].game_id;
+        if ( poster_slot ( next, count, id ) )
+            continue;
+        PosterSlot* ps  = &next[ count++ ];
+        PosterSlot* old = find_poster_slot_mut_by_id ( id );
+        if ( old )
+        {
+            // Transfer bitmap ownership before releasing only the obsolete entries.
+            *ps = *old;
+            memset ( old, 0, sizeof ( *old ) );
+        }
+        normalize_poster_id ( id, ps->game_id, sizeof ( ps->game_id ) );
+        ps->hash_color = hash_str_u32 ( id );
+        ps->pending = true;
+        ps->visible = false;
+    }
+    free_poster_cache ();
     g_app.posters = next;
-    memset ( g_app.posters + old_cnt, 0, missing * sizeof ( PosterSlot ) );
+    g_app.poster_count = count;
+    g_app.poster_jobs = (PosterFetchJob*) calloc ( count, sizeof ( PosterFetchJob ) );
+    SetTimer ( g_app.hwnd, TIMER_POSTERS, USER_TIMER_MINIMUM, nullptr );
+}
 
-    PosterFetchJob* jobs    = allow_network ? (PosterFetchJob*) calloc ( missing, sizeof ( PosterFetchJob ) ) : nullptr;
-    size_t          job_cnt = 0;
+static void ensure_backup_posters ( void )
+{
     for ( size_t i = 0; i < g_app.backup_group_count; ++i )
     {
-        if ( find_poster_slot_by_id ( g_app.backups[ i ].game_id ) )
-            continue;
-        SvGameEntry tmp;
-        build_entry_for_backup_group ( &g_app.backups[ i ], &tmp );
-        populate_poster_slot ( &g_app.posters[ g_app.poster_count++ ], &tmp, jobs, jobs ? &job_cnt : nullptr );
-        sv_game_entry_free ( &tmp );
+        if ( !find_poster_slot_mut_by_id ( g_app.backups[ i ].game_id ) )
+        {
+            rebuild_poster_cache ();
+            break;
+        }
     }
-    start_poster_fetch_batch ( jobs, job_cnt );
 }
 
 static const char* backup_group_display_name ( const SvBackupGameGroup* g, char* buf, size_t cap )
@@ -2494,24 +2584,16 @@ static const char* backup_group_display_name ( const SvBackupGameGroup* g, char*
             }
         }
     }
-    AcquireSRWLockShared ( &g_app.db_lock );
-    for ( size_t i = 0; i < g_app.db.count; ++i )
+    const SvGameEntry* entry = library_entry ( target_norm );
+    if ( entry )
     {
-        char norm[ SV_MAX_ID ];
-        normalize_poster_id ( g_app.db.entries[ i ].id, norm, sizeof ( norm ) );
-        if ( sv_strcasecmp ( norm, target_norm ) == 0 )
+        const char* dn = sv_game_display_name ( entry );
+        if ( dn && dn[ 0 ] )
         {
-            const char* dn = sv_game_display_name ( &g_app.db.entries[ i ] );
-            if ( dn && dn[ 0 ] )
-            {
-                sv_strlcpy ( buf, dn, cap );
-                ReleaseSRWLockShared ( &g_app.db_lock );
-                return buf;
-            }
-            break;
+            sv_strlcpy ( buf, dn, cap );
+            return buf;
         }
     }
-    ReleaseSRWLockShared ( &g_app.db_lock );
     sv_names_resolve_id ( g->game_id, g->game_title, buf, cap );
     if ( !buf[ 0 ] )
         sv_strlcpy ( buf, g->game_title[ 0 ] ? g->game_title : g->game_id, cap );
@@ -2636,6 +2718,7 @@ void ui_app_on_poster_ready ( WPARAM wParam, LPARAM lParam )
                 ps->poster_bmp = next_bmp;
                 sv_strlcpy ( ps->img_path, msg->img_path, sizeof ( ps->img_path ) );
                 ps->has_poster = true;
+                ps->modified = poster_modified ( msg->img_path );
                 InvalidateRect ( g_app.hwnd, nullptr, FALSE );
             }
         }
@@ -2786,21 +2869,8 @@ static bool restore_group_matches_search ( const SvBackupGameGroup* g, const cha
             break;
         }
     }
-    bool db_matched = false;
-    AcquireSRWLockShared ( &g_app.db_lock );
-    for ( size_t i = 0; i < g_app.db.count; ++i )
-    {
-        char norm[ SV_MAX_ID ];
-        normalize_poster_id ( g_app.db.entries[ i ].id, norm, sizeof ( norm ) );
-        if ( sv_strcasecmp ( norm, target_norm ) == 0 )
-        {
-            db_matched = ( g_app.db.entries[ i ].title[ 0 ] && sv_strcasestr ( g_app.db.entries[ i ].title, q ) )
-                      || ( g_app.db.entries[ i ].zh_cn[ 0 ] && sv_strcasestr ( g_app.db.entries[ i ].zh_cn, q ) );
-            break;
-        }
-    }
-    ReleaseSRWLockShared ( &g_app.db_lock );
-    return db_matched;
+    const SvGameEntry* entry = library_entry ( target_norm );
+    return entry && ( sv_strcasestr ( entry->title, q ) || sv_strcasestr ( entry->zh_cn, q ) );
 }
 
 typedef struct RestoreLeftMetrics
@@ -3016,23 +3086,22 @@ static void scroll_restore_group_into_view ( int group_idx )
         g_app.scroll_restore_left = max_l;
 }
 
-static size_t count_game_backups_in_state ( const char* game_id )
+static int history_group_for_id ( const char* game_id )
 {
     if ( !game_id || !game_id[ 0 ] )
-        return 0;
-    char clean_id[ SV_MAX_ID ];
-    sv_strlcpy ( clean_id, game_id, sizeof ( clean_id ) );
-    for ( char* p = clean_id; *p; ++p )
-    {
-        if ( *p == ':' )
-            *p = '_';
-    }
-    for ( size_t g = 0; g < g_app.backup_group_count; ++g )
-    {
-        if ( sv_strcasecmp ( g_app.backups[ g ].game_id, clean_id ) == 0 )
-            return g_app.backups[ g ].version_count;
-    }
-    return 0;
+        return -1;
+    char key[ SV_MAX_ID ];
+    normalize_poster_id ( game_id, key, sizeof ( key ) );
+    for ( size_t i = 0; i < g_app.backup_group_count; ++i )
+        if ( sv_strcasecmp ( g_app.backups[ i ].game_id, key ) == 0 )
+            return (int) i;
+    return -1;
+}
+
+static size_t count_game_backups_in_state ( const char* game_id )
+{
+    int i = history_group_for_id ( game_id );
+    return i >= 0 ? g_app.backups[ i ].version_count : 0;
 }
 
 static int find_version_idx_by_id ( const SvBackupGameGroup* g, const char* ver_id, int fallback_idx )
@@ -3053,113 +3122,142 @@ static int find_version_idx_by_id ( const SvBackupGameGroup* g, const char* ver_
     return -1;
 }
 
-static void reload_backups_and_sync_state_ex ( bool allow_network_posters )
+static void update_library_backup_dates ( void )
 {
-    char prev_gid[ SV_MAX_ID ] = "";
-    if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
-    {
-        sv_strlcpy ( prev_gid, g_app.backups[ g_app.selected_restore_group ].game_id, sizeof ( prev_gid ) );
-    }
-    sv_backup_groups_free ( g_app.backups, g_app.backup_group_count );
-    g_app.backups            = nullptr;
-    g_app.backup_group_count = 0;
-    sv_list_backups ( &g_app.cfg, &g_app.backups, &g_app.backup_group_count );
-    rebuild_restore_order ();
-
-    int next_sel = -1;
-    if ( prev_gid[ 0 ] )
-    {
-        for ( size_t g = 0; g < g_app.backup_group_count; ++g )
-        {
-            if ( sv_strcasecmp ( g_app.backups[ g ].game_id, prev_gid ) == 0 )
-            {
-                next_sel = (int) g;
-                break;
-            }
-        }
-    }
-    if ( next_sel < 0 && g_app.restore_order_count > 0 )
-    {
-        next_sel = (int) g_app.restore_order[ 0 ];
-    }
-    g_app.selected_restore_group = next_sel;
-    if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
-    {
-        const SvBackupGameGroup* grp      = &g_app.backups[ g_app.selected_restore_group ];
-        int                      vc       = (int) grp->version_count;
-        bool                     same_gid = prev_gid[ 0 ] && sv_strcasecmp ( grp->game_id, prev_gid ) == 0;
-        if ( same_gid && g_app.selected_restore_ver_id[ 0 ] )
-        {
-            int found_vi = find_version_idx_by_id ( grp, g_app.selected_restore_ver_id, -1 );
-            if ( found_vi >= 0 )
-            {
-                g_app.selected_restore_version = found_vi;
-            }
-            else
-            {
-                g_app.selected_restore_version = vc > 0 ? 0 : -1;
-            }
-        }
-        else if ( !same_gid )
-        {
-            g_app.selected_restore_version = vc > 0 ? 0 : -1;
-        }
-        else
-        {
-            if ( g_app.selected_restore_version >= vc )
-                g_app.selected_restore_version = vc > 0 ? 0 : -1;
-            if ( g_app.selected_restore_version < 0 && vc > 0 )
-                g_app.selected_restore_version = 0;
-        }
-
-        if ( g_app.selected_restore_version >= 0 && g_app.selected_restore_version < vc )
-        {
-            sv_strlcpy (
-                g_app.selected_restore_ver_id,
-                grp->versions[ g_app.selected_restore_version ].version_id,
-                sizeof ( g_app.selected_restore_ver_id )
-            );
-        }
-        else
-        {
-            g_app.selected_restore_ver_id[ 0 ] = '\0';
-        }
-    }
-    else
-    {
-        g_app.selected_restore_version     = -1;
-        g_app.selected_restore_ver_id[ 0 ] = '\0';
-    }
-
-    // Refresh latest_backup_str on currently detected games in memory (fast, no re-scan needed)
     for ( size_t i = 0; i < g_app.detected_count; ++i )
     {
-        g_app.detected[ i ].latest_backup_str[ 0 ] = '\0';
-        char clean_id[ SV_MAX_ID ];
-        sv_strlcpy ( clean_id, g_app.detected[ i ].entry.id, sizeof ( clean_id ) );
-        for ( char* p = clean_id; *p; ++p )
-            if ( *p == ':' )
-                *p = '_';
-        for ( size_t g = 0; g < g_app.backup_group_count; ++g )
+        SvDetectedGame* dg = &g_app.detected[ i ];
+        int gi = history_group_for_id ( dg->entry.id );
+        const SvBackupGameGroup* group = gi >= 0 ? &g_app.backups[ gi ] : nullptr;
+        const char* latest = group && group->version_count ? group->versions[ 0 ].version_id : "";
+        sv_strlcpy ( dg->latest_backup_str, latest, sizeof ( dg->latest_backup_str ) );
+    }
+    rebuild_display_order ();
+}
+
+static void select_history_group ( int gi, const char* version_id )
+{
+    const SvBackupGameGroup* group = gi >= 0 && gi < (int) g_app.backup_group_count ? &g_app.backups[ gi ] : nullptr;
+    int vi = find_version_idx_by_id ( group, version_id, 0 );
+    if ( vi < 0 && group && group->version_count )
+        vi = 0;
+    g_app.selected_restore_group   = group ? gi : -1;
+    g_app.selected_restore_version = vi;
+    sv_strlcpy ( g_app.selected_restore_ver_id, vi >= 0 ? group->versions[ vi ].version_id : "",
+                 sizeof ( g_app.selected_restore_ver_id ) );
+    if ( group )
+        g_app.history_target[ 0 ] = '\0';
+    g_app.hit_count = 0;
+}
+
+static void apply_history ( SvBackupGameGroup* groups, size_t count )
+{
+    // Reconcile the selection that is current *now*, not the one that started the read.
+    char gid[ SV_MAX_ID ], version[ 64 ];
+    bool pending = g_app.history_target[ 0 ] != '\0';
+    int selected = g_app.selected_restore_group;
+    const char* current = selected >= 0 && selected < (int) g_app.backup_group_count
+                            ? g_app.backups[ selected ].game_id : g_app.history_target;
+    sv_strlcpy ( gid, current, sizeof ( gid ) );
+    // Follow the latest backup at the top, but keep a manually selected older version.
+    sv_strlcpy ( version, g_app.selected_restore_version > 0 ? g_app.selected_restore_ver_id : "", sizeof ( version ) );
+    sv_backup_groups_free ( g_app.backups, g_app.backup_group_count );
+    g_app.backups            = groups;
+    g_app.backup_group_count = count;
+    rebuild_restore_order ();
+
+    int gi = history_group_for_id ( gid );
+    if ( gi < 0 && gid[ 0 ] && find_detected_idx_by_id ( gid ) >= 0 )
+        sv_strlcpy ( g_app.history_target, gid, sizeof ( g_app.history_target ) );
+    if ( gi < 0 && !g_app.history_target[ 0 ] )
+    {
+        for ( size_t k = 0; k < g_app.restore_order_count; ++k )
         {
-            if ( sv_strcasecmp ( g_app.backups[ g ].game_id, clean_id ) == 0 && g_app.backups[ g ].version_count > 0 )
+            int candidate = (int) g_app.restore_order[ k ];
+            char name[ SV_MAX_NAME ];
+            const SvBackupGameGroup* g = &groups[ candidate ];
+            if ( !g_app.restore_search_query[ 0 ]
+                 || restore_group_matches_search ( g, backup_group_display_name ( g, name, sizeof ( name ) ) ) )
             {
-                sv_strlcpy (
-                    g_app.detected[ i ].latest_backup_str,
-                    g_app.backups[ g ].versions[ 0 ].version_id,
-                    sizeof ( g_app.detected[ i ].latest_backup_str )
-                );
+                gi = candidate;
+                version[ 0 ] = '\0';
                 break;
             }
         }
     }
-    rebuild_display_order ();
-    ensure_backup_posters ( allow_network_posters );
+    select_history_group ( gi, version );
+    if ( gi >= 0 && g_app.tab == TAB_RESTORE && ( pending || selected != gi ) )
+    {
+        scroll_restore_group_into_view ( gi );
+        if ( pending )
+            anim_start_restore_ver_entrance ();
+    }
+    update_library_backup_dates ();
+    ensure_backup_posters ();
 }
 
+typedef struct HistoryRead
+{
+    HWND               hwnd;
+    unsigned           serial;
+    SvConfig           cfg;
+    SvBackupGameGroup* groups;
+    size_t             count;
+    bool               ok;
+} HistoryRead;
+
+static DWORD WINAPI history_read_thread ( LPVOID param )
+{
+    HistoryRead* read = (HistoryRead*) param;
+    read->ok = sv_list_backups ( &read->cfg, &read->groups, &read->count );
+    if ( !PostMessageW ( read->hwnd, WM_APP_HISTORY_READY, 0, (LPARAM) read ) )
+    {
+        sv_backup_groups_free ( read->groups, read->count );
+        free ( read );
+    }
+    return 0;
+}
+
+// At most one directory walk at a time. A newer request invalidates the
+// pending result and schedules a single follow-up for the current directory.
 static void reload_backups_and_sync_state ( void )
 {
-    reload_backups_and_sync_state_ex ( true );
+    ++g_app.history_serial;
+    if ( g_app.history_loading )
+        return;
+    HistoryRead* read = (HistoryRead*) calloc ( 1, sizeof ( HistoryRead ) );
+    if ( !read )
+        return;
+    read->hwnd = g_app.hwnd;
+    read->serial = g_app.history_serial;
+    sv_strlcpy ( read->cfg.backup_dir, g_app.cfg.backup_dir, sizeof ( read->cfg.backup_dir ) );
+    HANDLE thread = CreateThread ( nullptr, 0, history_read_thread, read, 0, nullptr );
+    if ( !thread )
+    {
+        free ( read );
+        return;
+    }
+    g_app.history_loading = true;
+    CloseHandle ( thread );
+}
+
+void ui_app_on_history_ready ( LPARAM data )
+{
+    HistoryRead* read = (HistoryRead*) data;
+    if ( !read )
+        return;
+    g_app.history_loading = false;
+    if ( read->serial != g_app.history_serial || strcmp ( read->cfg.backup_dir, g_app.cfg.backup_dir ) )
+    {
+        sv_backup_groups_free ( read->groups, read->count );
+        reload_backups_and_sync_state ();
+    }
+    else if ( read->ok )
+        apply_history ( read->groups, read->count );
+    else
+        sv_backup_groups_free ( read->groups, read->count );
+    free ( read );
+    InvalidateRect ( g_app.hwnd, nullptr, FALSE );
 }
 
 static bool pick_folder_dialog ( HWND owner, const wchar_t* title, char* out_path, size_t cap )
@@ -3231,6 +3329,7 @@ typedef struct WorkerResult
     uint64_t           updated_last_sched_unix;
     bool               reload_custom_games;
     bool               reload_backups;
+    bool               skip_delete_prompt;
     bool               rescan_live;
     bool               refresh_sort;
 } WorkerResult;
@@ -3348,6 +3447,8 @@ static void commit_backup_directory ( char* path )
     g_app.selected_restore_group       = -1;
     g_app.selected_restore_version     = -1;
     g_app.selected_restore_ver_id[ 0 ] = '\0';
+    g_app.history_target[ 0 ]          = '\0';
+    apply_history ( nullptr, 0 );
     reload_backups_and_sync_state ();
     notify_agent_reload_async ();
     show_toast ( 1, "已更改本机备份位置" );
@@ -3500,6 +3601,9 @@ static DWORD WINAPI parallel_backup_worker ( LPVOID param )
     return 0;
 }
 
+static bool recycle_backup_version ( const char* path );
+static bool set_delete_confirmation ( bool enabled );
+
 static DWORD WINAPI async_worker_thread ( LPVOID param )
 {
     WorkerJob*    job = (WorkerJob*) param;
@@ -3518,15 +3622,28 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
             sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
         if ( job->task == WTASK_PAIR_WD || job->task == WTASK_TEST_WD )
             SecureZeroMemory ( job, sizeof ( *job ) );
+        WorkerTask task = job->task;
         free ( job );
-        InterlockedDecrement ( &g_app.active_workers );
+        if ( task != WTASK_RECYCLE_VERSION || !PostMessageW ( g_app.hwnd, WM_APP_WORKER_DONE, task, 0 ) )
+            InterlockedDecrement ( &g_app.active_workers );
         return 0;
     }
 
     res->task   = job->task;
     res->silent = job->silent;
 
-    if ( job->task == WTASK_SCAN_FAST || job->task == WTASK_SCAN_DEEP )
+    if ( job->task == WTASK_RECYCLE_VERSION )
+    {
+        HRESULT hr = CoInitializeEx ( nullptr, COINIT_APARTMENTTHREADED );
+        if ( SUCCEEDED ( hr ) )
+        {
+            res->ok = sv_dir_exists ( job->str_arg ) && recycle_backup_version ( job->str_arg );
+            CoUninitialize ();
+        }
+        res->skip_delete_prompt = job->bool_arg1;
+        res->reload_backups     = true;
+    }
+    else if ( job->task == WTASK_SCAN_FAST || job->task == WTASK_SCAN_DEEP )
     {
         bool deep = ( job->task == WTASK_SCAN_DEEP );
         sv_launcher_init ( &res->new_launcher );
@@ -4453,9 +4570,16 @@ static void set_cloud_provider_enabled ( SvCloudProvider p, bool on )
 
 void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
 {
-    (void) wParam;
     WorkerResult* res = (WorkerResult*) lParam;
     InterlockedDecrement ( &g_app.active_workers );
+    if ( ( res ? res->task : (WorkerTask) wParam ) == WTASK_RECYCLE_VERSION )
+    {
+        g_app.deleting_version = false;
+        if ( !res || !res->ok )
+            show_toast ( 2, sv_tr ( STR_DELETE_VERSION_FAILED ) );
+        else if ( !res->skip_delete_prompt || set_delete_confirmation ( false ) )
+            show_toast ( 0, sv_tr ( STR_DELETE_VERSION_OK ) );
+    }
     if ( !res )
         return;
 
@@ -4465,6 +4589,7 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         {
             sv_launcher_free ( &res->new_launcher );
             sv_detected_games_free ( res->new_det, res->new_det_cnt );
+            res->reload_backups = false;
             res->silent = true;
         }
         else
@@ -4475,10 +4600,10 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
             sv_detected_games_free ( g_app.detected, g_app.detected_count );
             g_app.detected       = res->new_det;
             g_app.detected_count = res->new_det_cnt;
-            reload_backups_and_sync_state_ex ( false );
+            update_library_backup_dates ();
+            rebuild_restore_order ();
             rebuild_poster_cache ();
             start_async_names_fetch ();
-            res->reload_backups = false;
         }
     }
     else if ( res->task == WTASK_UPDATE_DB && res->has_new_db )
@@ -4487,6 +4612,7 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         sv_gamedb_free ( &g_app.db );
         g_app.db = res->new_db;
         ReleaseSRWLockExclusive ( &g_app.db_lock );
+        index_library_ids ();
         start_async_scan ( false, false, nullptr );
     }
     else if ( res->task == WTASK_TEST_WD )
@@ -5749,9 +5875,9 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 hov ? pal->accent : pal->card_border,
                 hov ? 1.2f : 1.0f
             );
-            add_hit ( cx, y, row_w, row_h, ACT_POSTER_CLICK, (int) i, dg->entry.id );
+            add_hit ( cx, y, row_w, row_h, ACT_JUMP_RESTORE_GAME, (int) i, dg->entry.id );
 
-            const PosterSlot* ps = find_poster_slot_by_id ( dg->entry.id );
+            const PosterSlot* ps = visible_poster ( dg->entry.id );
             draw_poster_artwork ( ps, disp_name, cx + 10, ry + 7, 38, 52, 5.0f );
 
             const char* bak_lbl      = sv_tr ( STR_LIB_BACKUP_NOW );
@@ -5830,7 +5956,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
             ui_fill_round_rect ( &g_app.ren, act_x, ry + 18, 30, 30, 5.0f, fhov ? pal->ctrl_hover : pal->ctrl_bg );
             ui_draw_round_rect ( &g_app.ren, act_x, ry + 18, 30, 30, 5.0f, pal->ctrl_border, 1.0f );
             ui_draw_icon ( &g_app.ren, 0xE8B7, act_x, ry + 18, 30, 30, pal->text_primary );
-            add_hit ( act_x, ry + 18, 30, 30, ACT_OPEN_SAVE_DIR, (int) i, nullptr );
+            add_hit ( act_x, ry + 18, 30, 30, ACT_OPEN_SAVE_DIR, (int) i, dg->entry.id );
 
             draw_button (
                 pal,
@@ -5843,7 +5969,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 false,
                 ACT_BACKUP_ONE,
                 (int) i,
-                nullptr
+                dg->entry.id
             );
             draw_button (
                 pal,
@@ -5925,11 +6051,11 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 hov ? pal->accent : pal->card_border,
                 hov ? 1.4f : 1.0f
             );
-            add_hit ( x, y, card_w, card_h, ACT_POSTER_CLICK, (int) i, dg->entry.id );
+            add_hit ( x, y, card_w, card_h, ACT_JUMP_RESTORE_GAME, (int) i, dg->entry.id );
 
             float             px    = x + ( card_w - inner_w ) * 0.5f;
             float             py    = cy_card + poster_pad;
-            const PosterSlot* ps    = find_poster_slot_by_id ( dg->entry.id );
+            const PosterSlot* ps    = visible_poster ( dg->entry.id );
             float             art_w = inner_w, art_h = poster_h;
             if ( ps && ps->has_poster && ps->poster_bmp.w > 0 && ps->poster_bmp.h > 0 )
             {
@@ -6008,7 +6134,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 fhov ? (D2D1_COLOR_F) { 0.12f, 0.14f, 0.18f, 0.90f } : (D2D1_COLOR_F) { 0.08f, 0.09f, 0.12f, 0.65f }
             );
             ui_draw_icon ( &g_app.ren, 0xE8B7, fbx, fby, 24, 24, (D2D1_COLOR_F) { 1.0f, 1.0f, 1.0f, 0.92f } );
-            add_hit ( fbx, fby, 24, 24, ACT_OPEN_SAVE_DIR, (int) i, nullptr );
+            add_hit ( fbx, fby, 24, 24, ACT_OPEN_SAVE_DIR, (int) i, dg->entry.id );
 
             // Text Below Poster
             float tx  = x + 8.0f;
@@ -6081,7 +6207,7 @@ static void draw_tab_backup ( const UiPalette* pal, float cx, float cy, float cw
                 false,
                 ACT_BACKUP_ONE,
                 (int) i,
-                nullptr
+                dg->entry.id
             );
             draw_button (
                 pal,
@@ -6487,7 +6613,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                 {
                     ui_draw_round_rect ( &g_app.ren, gx, gy, m.cell_w, m.cell_h, 7.0f, pal->accent, 1.8f );
                 }
-                const PosterSlot* ps = find_poster_slot_by_id ( g->game_id );
+                const PosterSlot* ps = visible_poster ( g->game_id );
                 draw_poster_artwork ( ps, gdisp, gx + pad_p, gy + pad_p, m.poster_w, m.poster_h, 5.0f );
                 ui_draw_round_rect (
                     &g_app.ren,
@@ -6552,7 +6678,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                 {
                     ui_fill_round_rect ( &g_app.ren, gx, gy, m.cell_w, m.cell_h, 6.0f, pal->nav_hover );
                 }
-                const PosterSlot* ps = find_poster_slot_by_id ( g->game_id );
+                const PosterSlot* ps = visible_poster ( g->game_id );
                 draw_poster_artwork ( ps, gdisp, cx + 14.0f, gy + 4.0f, 44.0f, 64.0f, 5.0f );
                 ui_draw_round_rect (
                     &g_app.ren,
@@ -6592,7 +6718,7 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER
                 );
             }
-            add_hit ( gx, gy, m.cell_w, m.cell_h, ACT_SELECT_RESTORE_GAME, (int) i, nullptr );
+            add_hit ( gx, gy, m.cell_w, m.cell_h, ACT_SELECT_RESTORE_GAME, (int) i, g->game_id );
         }
         ui_pop_clip ( &g_app.ren );
         clip_hits_range ( left_hit_start, cx + 2.0f, list_top, left_w - 4.0f, list_h );
@@ -6601,6 +6727,8 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
     if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
     {
         const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
+        // Delete hits carry the version ID. Bind them to the game that painted this frame.
+        sv_strlcpy ( g_app.restore_hits_game_id, g->game_id, sizeof ( g_app.restore_hits_game_id ) );
         // Game-level actions ONLY (removed redundant "还原选中版本")
         float w_up  = ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_UPLOAD_CLOUD ), 24.0f, 100.0f );
         float w_exp = ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_EXPORT_ALL ), 24.0f, 96.0f );
@@ -6650,7 +6778,12 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
         g_app.tab_viewport_h[ TAB_RESTORE ] = body_h - 38.0f;
         ui_push_clip ( &g_app.ren, right_x, top_y + 38, right_w, body_h - 38 );
 
-        double ver_now     = g_app.anim.restore_ver_enter_active ? anim_now_s () : 0.0;
+        float vt = 1.0f;
+        if ( g_app.anim.restore_ver_enter_active )
+        {
+            double elapsed = anim_now_s () - g_app.anim.restore_ver_enter_t0;
+            vt = 0.68f + 0.32f * anim_ease_out_cubic ( (float) ( elapsed / 0.14 ) );
+        }
         float  actions_w   = fmaxf (
                                  ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_PIN ), 18, 48 ),
                                  ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_UNPIN ), 18, 48 )
@@ -6662,345 +6795,347 @@ static void draw_tab_restore ( const UiPalette* pal, float cx, float cy, float c
         bool   ver_two_row = right_w < fmaxf ( 500.0f, actions_w + 184.0f );
         float  card_h      = ver_two_row ? 88.0f : 70.0f;
         float  row_stride  = ver_two_row ? 96.0f : 78.0f;
-        float  vy          = top_y + 40.0f - g_app.scroll_y[ TAB_RESTORE ];
-        for ( size_t j = 0; j < g->version_count; ++j )
+        float  list_y      = top_y + 40.0f - g_app.scroll_y[ TAB_RESTORE ];
+        const char* dir_lbl = sv_tr ( STR_HIST_OPEN_DIR );
+        const char* zip_lbl = sv_tr ( STR_HIST_EXPORT_ZIP );
+        const char* rst_lbl = sv_tr ( STR_HIST_RESTORE_BTN );
+        const char* del_lbl = sv_tr ( STR_HIST_DELETE );
+        float bpad  = ver_two_row ? 14.0f : 18.0f;
+        float bgap  = ver_two_row ? 5.0f : 6.0f;
+        float w_del = ui_btn_w ( g_app.ren.tf_body, del_lbl, bpad, 46.0f );
+        float w_rst = ui_btn_w ( g_app.ren.tf_body_bold, rst_lbl, bpad + 4.0f, 58.0f );
+        float w_zip = ui_btn_w ( g_app.ren.tf_body, zip_lbl, bpad, 48.0f );
+        float w_dir = ui_btn_w ( g_app.ren.tf_body, dir_lbl, bpad, 56.0f );
+        float w_pin = fmaxf ( ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_PIN ), bpad, 48.0f ),
+                              ui_btn_w ( g_app.ren.tf_body, sv_tr ( STR_HIST_UNPIN ), bpad, 48.0f ) );
+        float all_bw = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
+        float max_bw = fmaxf ( 120.0f, right_w - 32.0f );
+        if ( all_bw > max_bw )
         {
+            float sc = max_bw / all_bw;
+            w_pin    = floorf ( w_pin * sc );
+            w_dir    = floorf ( w_dir * sc );
+            w_zip    = floorf ( w_zip * sc );
+            w_rst    = floorf ( w_rst * sc );
+            w_del    = floorf ( w_del * sc );
+            all_bw   = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
+        }
+        size_t first = (size_t) fmaxf ( 0, floorf ( g_app.scroll_y[ TAB_RESTORE ] / row_stride ) );
+        for ( size_t j = first; j < g->version_count; ++j )
+        {
+            float rvy = list_y + (float) j * row_stride;
+            if ( rvy > top_y + body_h )
+                break;
             const SvBackupVersion* v = &g->versions[ j ];
-            if ( vy + row_stride >= top_y + 38 && vy <= top_y + body_h )
+            bool         vsel = ( (int) j == g_app.selected_restore_version );
+            bool         vhov = !g_app.restore_popover_open && is_hovered ( right_x, rvy, right_w - 8, card_h );
+            D2D1_COLOR_F vbg  = vsel ? pal->nav_active : ( vhov ? pal->card_hover : pal->card_bg );
+            D2D1_COLOR_F vbrd = vsel ? pal->accent : pal->card_border;
+            D2D1_COLOR_F vfg1 = pal->text_primary;
+            D2D1_COLOR_F vfg2 = pal->text_secondary;
+            vbg.a *= vt;
+            vbrd.a *= vt;
+            vfg1.a *= vt;
+            vfg2.a *= vt;
+            ui_fill_round_rect ( &g_app.ren, right_x, rvy, right_w - 8, card_h, 7.0f, vbg );
+            ui_draw_round_rect (
+                &g_app.ren,
+                right_x,
+                rvy,
+                right_w - 8,
+                card_h,
+                7.0f,
+                vbrd,
+                vsel ? 1.5f : 1.0f
+            );
+
+            const char* pin_lbl = v->is_permanent ? sv_tr ( STR_HIST_UNPIN ) : sv_tr ( STR_HIST_PIN );
+            char disp_time[ 32 ], sz[ 96 ];
+            sv_format_version_display ( v->version_id, disp_time, sizeof ( disp_time ) );
+            sv_format_size ( v->size_bytes, sz, sizeof ( sz ) );
+            if ( v->mixed_progress )
             {
-                float vt = 1.0f;
-                if ( g_app.anim.restore_ver_enter_active )
+                char size[ 32 ];
+                sv_format_size ( v->size_bytes, size, sizeof ( size ) );
+                snprintf ( sz, sizeof ( sz ), "%s · %s", sv_tr ( STR_MIXED_SAVE ), size );
+            }
+
+            if ( ver_two_row )
+            {
+                add_hit ( right_x, rvy, right_w - 8, 42.0f, ACT_SELECT_RESTORE_VER, (int) j, v->version_id );
+                float sz_w =
+                    fmaxf ( 68.0f, ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, sz ) + 10.0f );
+                float time_w = fmaxf ( 80.0f, right_w - 36.0f - sz_w );
+                ui_draw_text (
+                    &g_app.ren,
+                    g_app.ren.tf_body_bold,
+                    disp_time,
+                    right_x + 12.0f,
+                    rvy + 10.0f,
+                    time_w,
+                    22.0f,
+                    vfg1,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                if ( v->is_permanent )
                 {
-                    size_t s_idx = j < 8 ? j : 7;
-                    double el    = ver_now - g_app.anim.restore_ver_enter_t0 - (double) s_idx * 0.04;
-                    if ( el <= 0.0 )
-                        vt = 0.0f;
-                    else if ( el >= 0.22 )
-                        vt = 1.0f;
-                    else
-                        vt = anim_ease_out_cubic ( (float) ( el / 0.22 ) );
-                }
-                float rvy = vy + ( 1.0f - vt ) * 8.0f;
-                if ( vt > 0.02f )
-                {
-                    bool         vsel = ( (int) j == g_app.selected_restore_version );
-                    bool         vhov = !g_app.restore_popover_open && is_hovered ( right_x, rvy, right_w - 8, card_h );
-                    D2D1_COLOR_F vbg  = vsel ? pal->nav_active : ( vhov ? pal->card_hover : pal->card_bg );
-                    D2D1_COLOR_F vbrd = vsel ? pal->accent : pal->card_border;
-                    D2D1_COLOR_F vfg1 = pal->text_primary;
-                    D2D1_COLOR_F vfg2 = pal->text_secondary;
-                    vbg.a *= vt;
-                    vbrd.a *= vt;
-                    vfg1.a *= vt;
-                    vfg2.a *= vt;
-                    ui_fill_round_rect ( &g_app.ren, right_x, rvy, right_w - 8, card_h, 7.0f, vbg );
-                    ui_draw_round_rect (
-                        &g_app.ren,
-                        right_x,
-                        rvy,
-                        right_w - 8,
-                        card_h,
-                        7.0f,
-                        vbrd,
-                        vsel ? 1.5f : 1.0f
+                    float pw = ui_btn_w ( g_app.ren.tf_caption_bold, sv_tr ( STR_HIST_PIN ), 14.0f, 42.0f );
+                    D2D1_COLOR_F pfg = pal->warning;
+                    D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
+                    pfg.a *= vt;
+                    draw_badge (
+                        pal,
+                        right_x + right_w - 20.0f - sz_w - pw - 6.0f,
+                        rvy + 11.0f,
+                        pw,
+                        20.0f,
+                        sv_tr ( STR_HIST_PIN ),
+                        pfg,
+                        pbg
                     );
-
-                    const char* pin_lbl = v->is_permanent ? sv_tr ( STR_HIST_UNPIN ) : sv_tr ( STR_HIST_PIN );
-                    const char* dir_lbl = sv_tr ( STR_HIST_OPEN_DIR );
-                    const char* zip_lbl = sv_tr ( STR_HIST_EXPORT_ZIP );
-                    const char* rst_lbl = sv_tr ( STR_HIST_RESTORE_BTN );
-                    const char* del_lbl = sv_tr ( STR_HIST_DELETE );
-
-                    float bpad   = ver_two_row ? 14.0f : 18.0f;
-                    float bgap   = ver_two_row ? 5.0f : 6.0f;
-                    float w_del  = ui_btn_w ( g_app.ren.tf_body, del_lbl, bpad, 46.0f );
-                    float w_rst  = ui_btn_w ( g_app.ren.tf_body_bold, rst_lbl, bpad + 4.0f, 58.0f );
-                    float w_zip  = ui_btn_w ( g_app.ren.tf_body, zip_lbl, bpad, 48.0f );
-                    float w_dir  = ui_btn_w ( g_app.ren.tf_body, dir_lbl, bpad, 56.0f );
-                    float w_pin  = ui_btn_w ( g_app.ren.tf_body, pin_lbl, bpad, 48.0f );
-                    float all_bw = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
-                    float max_bw = fmaxf ( 120.0f, right_w - 32.0f );
-                    if ( all_bw > max_bw )
-                    {
-                        float sc = max_bw / all_bw;
-                        w_pin    = floorf ( w_pin * sc );
-                        w_dir    = floorf ( w_dir * sc );
-                        w_zip    = floorf ( w_zip * sc );
-                        w_rst    = floorf ( w_rst * sc );
-                        w_del    = floorf ( w_del * sc );
-                        all_bw   = w_pin + w_dir + w_zip + w_rst + w_del + bgap * 4.0f;
-                    }
-
-                    char disp_time[ 32 ], sz[ 96 ];
-                    sv_format_version_display ( v->version_id, disp_time, sizeof ( disp_time ) );
-                    sv_format_size ( v->size_bytes, sz, sizeof ( sz ) );
-                    if ( v->mixed_progress )
-                    {
-                        char size[ 32 ];
-                        sv_format_size ( v->size_bytes, size, sizeof ( size ) );
-                        snprintf ( sz, sizeof ( sz ), "%s · %s", sv_tr ( STR_MIXED_SAVE ), size );
-                    }
-
-                    if ( ver_two_row )
-                    {
-                        add_hit ( right_x, rvy, right_w - 8, 42.0f, ACT_SELECT_RESTORE_VER, (int) j, v->version_id );
-                        float sz_w =
-                            fmaxf ( 68.0f, ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, sz ) + 10.0f );
-                        float time_w = fmaxf ( 80.0f, right_w - 36.0f - sz_w );
-                        ui_draw_text (
-                            &g_app.ren,
-                            g_app.ren.tf_body_bold,
-                            disp_time,
-                            right_x + 12.0f,
-                            rvy + 10.0f,
-                            time_w,
-                            22.0f,
-                            vfg1,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                        );
-                        if ( v->is_permanent )
-                        {
-                            float pw = ui_btn_w ( g_app.ren.tf_caption_bold, sv_tr ( STR_HIST_PIN ), 14.0f, 42.0f );
-                            D2D1_COLOR_F pfg = pal->warning;
-                            D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
-                            pfg.a *= vt;
-                            draw_badge (
-                                pal,
-                                right_x + right_w - 20.0f - sz_w - pw - 6.0f,
-                                rvy + 11.0f,
-                                pw,
-                                20.0f,
-                                sv_tr ( STR_HIST_PIN ),
-                                pfg,
-                                pbg
-                            );
-                        }
-                        ui_draw_text (
-                            &g_app.ren,
-                            g_app.ren.tf_caption,
-                            sz,
-                            right_x + right_w - 20.0f - sz_w,
-                            rvy + 10.0f,
-                            sz_w,
-                            22.0f,
-                            vfg2,
-                            DWRITE_TEXT_ALIGNMENT_TRAILING,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                        );
-                        if ( vt > 0.25f )
-                        {
-                            float cur_bx = right_x + right_w - 18.0f - all_bw;
-                            float by     = rvy + 46.0f;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                by,
-                                w_pin,
-                                28.0f,
-                                pin_lbl,
-                                false,
-                                false,
-                                ACT_PIN_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_pin + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                by,
-                                w_dir,
-                                28.0f,
-                                dir_lbl,
-                                false,
-                                false,
-                                ACT_OPEN_BACKUP_DIR,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_dir + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                by,
-                                w_zip,
-                                28.0f,
-                                zip_lbl,
-                                false,
-                                false,
-                                ACT_EXPORT_VERSION_ZIP,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_zip + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                by,
-                                w_rst,
-                                28.0f,
-                                rst_lbl,
-                                true,
-                                false,
-                                ACT_RESTORE_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_rst + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                by,
-                                w_del,
-                                28.0f,
-                                del_lbl,
-                                false,
-                                true,
-                                ACT_DEL_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                        }
-                    }
-                    else
-                    {
-                        float bx = right_x + right_w - 14.0f - all_bw;
-                        add_hit (
-                            right_x,
-                            rvy,
-                            fmaxf ( 120.0f, bx - right_x - 8.0f ),
-                            card_h,
-                            ACT_SELECT_RESTORE_VER,
-                            (int) j,
-                            v->version_id
-                        );
-                        ui_draw_text (
-                            &g_app.ren,
-                            g_app.ren.tf_body_bold,
-                            disp_time,
-                            right_x + 14,
-                            rvy + 10,
-                            186,
-                            22,
-                            vfg1,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                        );
-                        if ( v->is_permanent )
-                        {
-                            float pw = ui_btn_w ( g_app.ren.tf_caption_bold, sv_tr ( STR_HIST_PIN ), 16.0f, 46.0f );
-                            D2D1_COLOR_F pfg = pal->warning;
-                            D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
-                            pfg.a *= vt;
-                            float size_w = ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, sz );
-                            draw_badge (
-                                pal,
-                                right_x + 22 + size_w,
-                                rvy + 36,
-                                pw,
-                                20,
-                                sv_tr ( STR_HIST_PIN ),
-                                pfg,
-                                pbg
-                            );
-                        }
-                        ui_draw_text (
-                            &g_app.ren,
-                            g_app.ren.tf_caption,
-                            sz,
-                            right_x + 14,
-                            rvy + 36,
-                            fmaxf ( 120.0f, bx - right_x - 24.0f ),
-                            20,
-                            vfg2,
-                            DWRITE_TEXT_ALIGNMENT_LEADING,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                        );
-                        if ( vt > 0.25f )
-                        {
-                            float cur_bx = bx;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                rvy + 20,
-                                w_pin,
-                                30,
-                                pin_lbl,
-                                false,
-                                false,
-                                ACT_PIN_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_pin + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                rvy + 20,
-                                w_dir,
-                                30,
-                                dir_lbl,
-                                false,
-                                false,
-                                ACT_OPEN_BACKUP_DIR,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_dir + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                rvy + 20,
-                                w_zip,
-                                30,
-                                zip_lbl,
-                                false,
-                                false,
-                                ACT_EXPORT_VERSION_ZIP,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_zip + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                rvy + 20,
-                                w_rst,
-                                30,
-                                rst_lbl,
-                                true,
-                                false,
-                                ACT_RESTORE_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                            cur_bx += w_rst + bgap;
-                            draw_button (
-                                pal,
-                                cur_bx,
-                                rvy + 20,
-                                w_del,
-                                30,
-                                del_lbl,
-                                false,
-                                true,
-                                ACT_DEL_VERSION,
-                                (int) j,
-                                v->version_id
-                            );
-                        }
-                    }
+                }
+                ui_draw_text (
+                    &g_app.ren,
+                    g_app.ren.tf_caption,
+                    sz,
+                    right_x + right_w - 20.0f - sz_w,
+                    rvy + 10.0f,
+                    sz_w,
+                    22.0f,
+                    vfg2,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                {
+                    float cur_bx = right_x + right_w - 18.0f - all_bw;
+                    float by     = rvy + 46.0f;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        by,
+                        w_pin,
+                        28.0f,
+                        pin_lbl,
+                        false,
+                        false,
+                        ACT_PIN_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_pin + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        by,
+                        w_dir,
+                        28.0f,
+                        dir_lbl,
+                        false,
+                        false,
+                        ACT_OPEN_BACKUP_DIR,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_dir + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        by,
+                        w_zip,
+                        28.0f,
+                        zip_lbl,
+                        false,
+                        false,
+                        ACT_EXPORT_VERSION_ZIP,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_zip + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        by,
+                        w_rst,
+                        28.0f,
+                        rst_lbl,
+                        true,
+                        false,
+                        ACT_RESTORE_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_rst + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        by,
+                        w_del,
+                        28.0f,
+                        del_lbl,
+                        false,
+                        true,
+                        ACT_DEL_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
                 }
             }
-            vy += row_stride;
+            else
+            {
+                float bx = right_x + right_w - 14.0f - all_bw;
+                add_hit (
+                    right_x,
+                    rvy,
+                    fmaxf ( 120.0f, bx - right_x - 8.0f ),
+                    card_h,
+                    ACT_SELECT_RESTORE_VER,
+                    (int) j,
+                    v->version_id
+                );
+                ui_draw_text (
+                    &g_app.ren,
+                    g_app.ren.tf_body_bold,
+                    disp_time,
+                    right_x + 14,
+                    rvy + 10,
+                    186,
+                    22,
+                    vfg1,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                if ( v->is_permanent )
+                {
+                    float pw = ui_btn_w ( g_app.ren.tf_caption_bold, sv_tr ( STR_HIST_PIN ), 16.0f, 46.0f );
+                    D2D1_COLOR_F pfg = pal->warning;
+                    D2D1_COLOR_F pbg = { pal->warning.r, pal->warning.g, pal->warning.b, 0.16f * vt };
+                    pfg.a *= vt;
+                    float size_w = ui_measure_text_width ( &g_app.ren, g_app.ren.tf_caption, sz );
+                    draw_badge (
+                        pal,
+                        right_x + 22 + size_w,
+                        rvy + 36,
+                        pw,
+                        20,
+                        sv_tr ( STR_HIST_PIN ),
+                        pfg,
+                        pbg
+                    );
+                }
+                ui_draw_text (
+                    &g_app.ren,
+                    g_app.ren.tf_caption,
+                    sz,
+                    right_x + 14,
+                    rvy + 36,
+                    fmaxf ( 120.0f, bx - right_x - 24.0f ),
+                    20,
+                    vfg2,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                {
+                    float cur_bx = bx;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        rvy + 20,
+                        w_pin,
+                        30,
+                        pin_lbl,
+                        false,
+                        false,
+                        ACT_PIN_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_pin + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        rvy + 20,
+                        w_dir,
+                        30,
+                        dir_lbl,
+                        false,
+                        false,
+                        ACT_OPEN_BACKUP_DIR,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_dir + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        rvy + 20,
+                        w_zip,
+                        30,
+                        zip_lbl,
+                        false,
+                        false,
+                        ACT_EXPORT_VERSION_ZIP,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_zip + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        rvy + 20,
+                        w_rst,
+                        30,
+                        rst_lbl,
+                        true,
+                        false,
+                        ACT_RESTORE_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
+                    cur_bx += w_rst + bgap;
+                    draw_button (
+                        pal,
+                        cur_bx,
+                        rvy + 20,
+                        w_del,
+                        30,
+                        del_lbl,
+                        false,
+                        true,
+                        ACT_DEL_VERSION,
+                        (int) j,
+                        v->version_id
+                    );
+                }
+            }
         }
         ui_pop_clip ( &g_app.ren );
         clip_hits_range ( ver_hit_start, right_x, top_y + 38, right_w, body_h - 38 );
         g_app.content_h[ TAB_RESTORE ] = g->version_count * row_stride + 20.0f;
     }
+    else if ( g_app.history_target[ 0 ] )
+    {
+        g_app.content_h[ TAB_RESTORE ] = 0;
+        int i = find_detected_idx_by_id ( g_app.history_target );
+        const char* title = i >= 0 ? sv_game_display_name ( &g_app.detected[ i ].entry ) : g_app.history_target;
+        ui_draw_text ( &g_app.ren, g_app.ren.tf_heading, title, right_x, top_y, right_w, 28.0f, pal->text_primary,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        float mid = top_y + body_h * 0.48f;
+        ui_draw_text ( &g_app.ren, g_app.ren.tf_body,
+                       g_app.history_loading ? sv_tr ( STR_LIB_SCANNING ) : sv_tr ( STR_HIST_NO_GAME_BACKUP ),
+                       right_x, mid - 36.0f, right_w, 36.0f, pal->text_secondary,
+                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        if ( !g_app.history_loading && i >= 0 )
+        {
+            const char* label = sv_tr ( STR_LIB_BACKUP_NOW );
+            float width = ui_btn_w ( g_app.ren.tf_body_bold, label, 30.0f, 108.0f );
+            draw_button ( pal, right_x + ( right_w - width ) * 0.5f, mid + 10.0f, width, 32.0f, label, true, false,
+                          ACT_BACKUP_ONE, i, g_app.history_target );
+        }
+    }
     else
     {
+        g_app.content_h[ TAB_RESTORE ] = 0;
         ui_draw_text (
             &g_app.ren,
             g_app.ren.tf_body,
@@ -10619,7 +10754,7 @@ static void draw_tab_settings ( const UiPalette* pal, float cx, float cy, float 
     // Card 2: General & Backup Strategy (常规与备份策略)
     // ------------------------------------------------------------------
     {
-        float card_h = 374.0f;
+        float card_h = 412.0f;
         ui_fill_round_rect ( &g_app.ren, sx, y, sw, card_h, 10.0f, pal->card_bg );
         ui_draw_round_rect ( &g_app.ren, sx, y, sw, card_h, 10.0f, pal->card_border, 1.0f );
 
@@ -10827,6 +10962,12 @@ static void draw_tab_settings ( const UiPalette* pal, float cx, float cy, float 
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
         draw_numeric_stepper ( pal, EDIT_MAX_BACKUPS, sx + sw - 20.0f - 116.0f, max_y, 116.0f, 30.0f, 1, 999, max_vis );
+
+        ui_draw_text ( &g_app.ren, g_app.ren.tf_body, sv_tr ( STR_SET_CONFIRM_DELETE_VERSION ),
+                       sx + 20.0f, y + 370.0f, sw - 96.0f, 30.0f, pal->text_primary,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+        draw_toggle ( pal, sx + sw - 60.0f, y + 375.0f, g_app.cfg.confirm_delete_version,
+                      ACT_TOGGLE_CONFIRM_DELETE_VERSION, 0, nullptr );
         y += card_h + 14.0f;
     }
 
@@ -11712,36 +11853,70 @@ static void strlist_remove_ci ( SvStrList* list, const char* s )
     }
 }
 
-static bool move_path_to_recycle_bin_or_delete ( const char* path )
+// The action promises the Recycle Bin. Never fall back to permanent removal.
+static bool recycle_backup_version ( const char* path )
 {
-    if ( !path || !path[ 0 ] )
+    wchar_t* wide = sv_utf8_to_wide ( path );
+    if ( !wide )
         return false;
-    char norm[ SV_MAX_PATH ];
-    sv_strlcpy ( norm, path, sizeof ( norm ) );
-    sv_path_normalize_win ( norm );
-    size_t len = strlen ( norm );
-    while ( len > 3 && norm[ len - 1 ] == '\\' )
-        norm[ --len ] = '\0';
+    IShellItem* item = nullptr;
+    HRESULT hr = SHCreateItemFromParsingName ( wide, nullptr, &IID_IShellItem, (void**) &item );
+    free ( wide );
+    if ( FAILED ( hr ) || !item )
+        return false;
 
-    wchar_t wbuf[ SV_MAX_PATH + 4 ] = { 0 };
-    sv_utf8_to_wide_buf ( norm, wbuf, SV_MAX_PATH );
-    size_t wlen = wcslen ( wbuf );
-    if ( wlen > 0 && wlen + 2 < SV_MAX_PATH + 4 )
+    IFileOperation* op = nullptr;
+    hr = CoCreateInstance ( &CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER, &IID_IFileOperation, (void**) &op );
+    BOOL aborted = TRUE;
+    if ( SUCCEEDED ( hr ) && op )
     {
-        wbuf[ wlen ]       = L'\0';
-        wbuf[ wlen + 1 ]   = L'\0';
-        SHFILEOPSTRUCTW op = {
-            .hwnd   = g_app.hwnd,
-            .wFunc  = FO_DELETE,
-            .pFrom  = wbuf,
-            .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
-        };
-        if ( SHFileOperationW ( &op ) == 0 && !op.fAnyOperationsAborted && !sv_path_exists ( norm ) )
-        {
-            return true;
-        }
+        hr = op->lpVtbl->SetOperationFlags ( op, FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE | FOF_NO_UI );
+        if ( SUCCEEDED ( hr ) )
+            hr = op->lpVtbl->DeleteItem ( op, item, nullptr );
+        if ( SUCCEEDED ( hr ) )
+            hr = op->lpVtbl->PerformOperations ( op );
+        if ( SUCCEEDED ( hr ) )
+            hr = op->lpVtbl->GetAnyOperationsAborted ( op, &aborted );
+        op->lpVtbl->Release ( op );
     }
-    return sv_remove_tree ( norm );
+    item->lpVtbl->Release ( item );
+    return SUCCEEDED ( hr ) && !aborted && !sv_path_exists ( path );
+}
+
+static bool set_delete_confirmation ( bool enabled )
+{
+    bool previous = g_app.cfg.confirm_delete_version;
+    g_app.cfg.confirm_delete_version = enabled;
+    if ( sv_config_save ( &g_app.cfg, nullptr ) )
+        return true;
+    g_app.cfg.confirm_delete_version = previous;
+    show_toast ( 2, sv_tr ( STR_DELETE_PREF_FAILED ) );
+    return false;
+}
+
+static void delete_backup_version ( const char* game_id, const char* version_id, bool skip_prompt )
+{
+    if ( g_app.deleting_version )
+        return;
+    // The selection can change during a refresh. Only queue the exact version confirmed.
+    int gi = history_group_for_id ( game_id );
+    int vi = gi >= 0 ? find_version_idx_by_id ( &g_app.backups[ gi ], version_id, -1 ) : -1;
+    if ( vi < 0 )
+    {
+        show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+        reload_backups_and_sync_state ();
+        return;
+    }
+    WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
+    if ( job )
+    {
+        job->task      = WTASK_RECYCLE_VERSION;
+        job->bool_arg1 = skip_prompt;
+        sv_strlcpy ( job->str_arg, g_app.backups[ gi ].versions[ vi ].full_path, sizeof ( job->str_arg ) );
+        g_app.deleting_version = spawn_worker_job ( job, nullptr );
+    }
+    if ( !g_app.deleting_version )
+        show_toast ( 2, sv_tr ( STR_DELETE_VERSION_FAILED ) );
 }
 
 static void open_modal_dialog ( ModalKind kind )
@@ -12123,7 +12298,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
     else
     {
         mw = fminf ( 448.0f, w - 40.0f );
-        mh = 204.0f;
+        mh = g_app.modal.kind == MODAL_CONFIRM_DELETE_VER ? 232.0f : 204.0f;
     }
 
     float mx = floorf ( ( w - mw ) * 0.5f );
@@ -12207,7 +12382,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
         bool                  is_inst = dg ? dg->entry.is_installed : false;
 
         // Header: 48x68 rounded poster + title + platform badge + installed badge
-        const PosterSlot* ps = find_poster_slot_by_id ( g_app.modal.game_id );
+        const PosterSlot* ps = visible_poster ( g_app.modal.game_id );
         draw_poster_artwork ( ps, gtitle, mx + 22.0f, my + 18.0f, 48.0f, 68.0f, 6.0f );
         ui_draw_round_rect (
             &g_app.ren,
@@ -12315,7 +12490,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
                     false,
                     ACT_OPEN_SAVE_DIR,
                     det_idx,
-                    nullptr
+                    dg->entry.id
                 );
                 draw_button (
                     pal,
@@ -12547,7 +12722,7 @@ static void draw_modal_overlay ( const UiPalette* pal )
             const char* b_bak = sv_tr ( STR_LIB_BACKUP_NOW );
             float       w_bak = ui_btn_w ( g_app.ren.tf_body_bold, b_bak, 22.0f, 88.0f );
             rx_b -= w_bak;
-            draw_button ( pal, rx_b, by, w_bak, 30.0f, b_bak, true, false, ACT_BACKUP_ONE, det_idx, nullptr );
+            draw_button ( pal, rx_b, by, w_bak, 30.0f, b_bak, true, false, ACT_BACKUP_ONE, det_idx, dg->entry.id );
             rx_b -= 8.0f;
         }
         const char* b_cls = sv_tr ( STR_MODAL_CLOSE );
@@ -12868,6 +13043,26 @@ static void draw_modal_overlay ( const UiPalette* pal )
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
 
+        if ( g_app.modal.kind == MODAL_CONFIRM_DELETE_VER )
+        {
+            const char* label = sv_tr ( STR_MODAL_DELETE_SKIP );
+            float x = mx + 24.0f, y = my + 126.0f;
+            float width = fminf ( mw - 48.0f, ui_btn_w ( g_app.ren.tf_body, label, 32.0f, 84.0f ) );
+            bool hovered = interactive && is_hovered_raw ( x, y, width, 28.0f );
+            bool checked = g_app.modal.skip_delete_prompt;
+            D2D1_COLOR_F box = hovered ? pal->accent_hover : pal->accent;
+            ui_fill_round_rect ( &g_app.ren, x, y + 5.0f, 18.0f, 18.0f, 4.0f,
+                                 checked ? box : ( hovered ? pal->ctrl_hover : pal->ctrl_bg ) );
+            if ( checked )
+                ui_draw_icon ( &g_app.ren, 0xE73E, x, y + 5.0f, 18.0f, 18.0f, pal->accent_text );
+            else
+                ui_draw_round_rect ( &g_app.ren, x, y + 5.0f, 18.0f, 18.0f, 4.0f, pal->text_secondary, 1.0f );
+            ui_draw_text ( &g_app.ren, g_app.ren.tf_body, label, x + 26.0f, y, width - 26.0f, 28.0f,
+                           pal->text_primary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER );
+            if ( interactive )
+                add_hit ( x, y, width, 28.0f, ACT_MODAL_TOGGLE_DELETE_SKIP, 0, nullptr );
+        }
+
         float       by    = my + mh - 46.0f;
         const char* b_can = sv_tr ( STR_MODAL_CANCEL );
         float       w_ok  = ui_btn_w ( g_app.ren.tf_body_bold, confirm_lbl, 28.0f, 96.0f );
@@ -13187,27 +13382,10 @@ static void execute_modal_confirm ( void )
     }
     else if ( kind == MODAL_CONFIRM_DELETE_VER )
     {
-        int gi = g_app.modal.group_idx;
-        if ( gi >= 0 && gi < (int) g_app.backup_group_count )
-        {
-            const SvBackupGameGroup* g  = &g_app.backups[ gi ];
-            int                      vi = find_version_idx_by_id ( g, g_app.modal.version_id, g_app.modal.ver_idx );
-            if ( vi >= 0 )
-            {
-                move_path_to_recycle_bin_or_delete ( g->versions[ vi ].full_path );
-                reload_backups_and_sync_state ();
-                show_toast (
-                    0,
-                    sv_i18n_get_lang () == SV_LANG_EN ? "Moved backup version to Recycle Bin" : "已将备份版本移入回收站"
-                );
-            }
-            else
-            {
-                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
-                reload_backups_and_sync_state ();
-            }
-        }
+        if ( g_app.anim.modal_target < 0.5f )
+            return;
         close_modal_dialog ();
+        delete_backup_version ( g_app.modal.game_id, g_app.modal.version_id, g_app.modal.skip_delete_prompt );
     }
     else if ( kind == MODAL_CONFIRM_DISCONNECT )
     {
@@ -13271,10 +13449,9 @@ static void execute_modal_confirm ( void )
     }
 }
 
-static void open_game_details_for_id ( const char* game_id, int det_hint )
+static void open_game_details_for_id ( const char* game_id )
 {
-    int det_idx =
-        ( det_hint >= 0 && det_hint < (int) g_app.detected_count ) ? det_hint : find_detected_idx_by_id ( game_id );
+    int det_idx = find_detected_idx_by_id ( game_id );
     if ( det_idx >= 0 )
     {
         sv_strlcpy ( g_app.modal.game_id, g_app.detected[ det_idx ].entry.id, sizeof ( g_app.modal.game_id ) );
@@ -13290,6 +13467,7 @@ static void open_game_details_for_id ( const char* game_id, int det_hint )
         sv_strlcpy ( g_app.modal.game_title, game_id ? game_id : "", sizeof ( g_app.modal.game_title ) );
     }
     open_modal_dialog ( MODAL_GAME_DETAILS );
+    reload_backups_and_sync_state ();
 }
 
 static void execute_hit ( const HitBox* hb )
@@ -13312,6 +13490,7 @@ static void execute_hit ( const HitBox* hb )
             g_app.anim.hov_card_t      = 0.0f;
             g_app.anim.hov_card_target = 0.0f;
             g_app.tab                  = (UiTab) hb->idx;
+            g_app.hit_count            = 0;
             anim_start_nav_transition ( hb->idx );
         }
         if ( g_app.tab == TAB_RESTORE )
@@ -13417,6 +13596,13 @@ static void execute_hit ( const HitBox* hb )
         sv_config_save ( &g_app.cfg, nullptr );
         PostMessageW ( g_app.hwnd, WM_APP_SYNC_TRAY, 0, 0 );
         break;
+    case ACT_TOGGLE_CONFIRM_DELETE_VERSION:
+        set_delete_confirmation ( !g_app.cfg.confirm_delete_version );
+        break;
+    case ACT_MODAL_TOGGLE_DELETE_SKIP:
+        if ( g_app.modal.kind == MODAL_CONFIRM_DELETE_VER && g_app.anim.modal_target > 0.5f )
+            g_app.modal.skip_delete_prompt = !g_app.modal.skip_delete_prompt;
+        break;
     case ACT_TOGGLE_HIDE_TRAY:
         g_app.cfg.hide_tray_icon = !g_app.cfg.hide_tray_icon;
         sv_config_save ( &g_app.cfg, nullptr );
@@ -13494,27 +13680,32 @@ static void execute_hit ( const HitBox* hb )
         break;
     }
     case ACT_BACKUP_ONE:
-        if ( hb->idx >= 0 && hb->idx < (int) g_app.detected_count )
+    {
+        int index = find_detected_idx_by_id ( hb->str_arg );
+        if ( index >= 0 && index < (int) g_app.detected_count )
         {
             WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
             if ( !job )
                 break;
             job->task            = WTASK_BACKUP_ONE;
             job->cfg             = g_app.cfg;
-            job->single_game     = clone_detected_game ( &g_app.detected[ hb->idx ] );
+            job->single_game     = clone_detected_game ( &g_app.detected[ index ] );
             job->has_single_game = true;
-            const char* nm       = sv_game_display_name ( &g_app.detected[ hb->idx ].entry );
+            const char* nm       = sv_game_display_name ( &g_app.detected[ index ].entry );
             char        msg[ 160 ];
             snprintf ( msg, sizeof ( msg ), "正在后台备份《%.80s》...", nm );
             spawn_worker_job ( job, msg );
         }
         break;
+    }
     case ACT_OPEN_SAVE_DIR:
-        if ( hb->idx >= 0 && hb->idx < (int) g_app.detected_count && g_app.detected[ hb->idx ].path_count > 0 )
+    {
+        int index = find_detected_idx_by_id ( hb->str_arg );
+        if ( index >= 0 && g_app.detected[ index ].path_count > 0 )
         {
-            const char* p = g_app.detected[ hb->idx ].paths[ 0 ].resolved;
+            const char* p = g_app.detected[ index ].paths[ 0 ].resolved;
             char        dir[ SV_MAX_PATH ];
-            if ( g_app.detected[ hb->idx ].paths[ 0 ].type == SV_PATH_FILE )
+            if ( g_app.detected[ index ].paths[ 0 ].type == SV_PATH_FILE )
                 sv_path_dirname ( dir, sizeof ( dir ), p );
             else
                 sv_strlcpy ( dir, p, sizeof ( dir ) );
@@ -13526,20 +13717,9 @@ static void execute_hit ( const HitBox* hb )
             }
         }
         break;
+    }
     case ACT_OPEN_GAME_DETAILS:
-        open_game_details_for_id ( hb->str_arg, hb->idx );
-        break;
-    case ACT_POSTER_CLICK:
-        if ( count_game_backups_in_state ( hb->str_arg ) > 0 )
-        {
-            HitBox jump = *hb;
-            jump.act    = ACT_JUMP_RESTORE_GAME;
-            execute_hit ( &jump );
-        }
-        else
-        {
-            open_game_details_for_id ( hb->str_arg, hb->idx );
-        }
+        open_game_details_for_id ( hb->str_arg );
         break;
     case ACT_GUIDE_OPEN:
         open_modal_dialog ( MODAL_GETTING_STARTED );
@@ -13632,24 +13812,14 @@ static void execute_hit ( const HitBox* hb )
     }
     case ACT_JUMP_RESTORE_GAME:
     {
+        // The agent may have written the first backup since the library was opened.
+        // Show the chosen game immediately, then reconcile the on-disk versions.
+        char id[ SV_MAX_ID ];
+        normalize_poster_id ( hb->str_arg, id, sizeof ( id ) );
         if ( g_app.modal.kind == MODAL_GAME_DETAILS )
             close_modal_dialog ();
-        bool had_sel_init = g_app.anim.restore_sel_init;
-        reload_backups_and_sync_state ();
-        char clean_id[ SV_MAX_ID ];
-        sv_strlcpy ( clean_id, hb->str_arg, sizeof ( clean_id ) );
-        for ( char* p = clean_id; *p; ++p )
-            if ( *p == ':' )
-                *p = '_';
-        int found_gi = -1;
-        for ( size_t gi = 0; gi < g_app.backup_group_count; ++gi )
-        {
-            if ( sv_strcasecmp ( g_app.backups[ gi ].game_id, clean_id ) == 0 )
-            {
-                found_gi = (int) gi;
-                break;
-            }
-        }
+        g_app.open_dd = DD_NONE;
+        g_app.restore_popover_open = false;
         g_app.anim.hov_card_idx    = -1;
         g_app.anim.hov_card_t      = 0.0f;
         g_app.anim.hov_card_target = 0.0f;
@@ -13658,70 +13828,39 @@ static void execute_hit ( const HitBox* hb )
             g_app.tab = TAB_RESTORE;
             anim_start_nav_transition ( TAB_RESTORE );
         }
-        g_app.scroll_y[ TAB_RESTORE ] = 0;
-        if ( found_gi >= 0 )
+        int gi = history_group_for_id ( id );
+        if ( g_app.restore_search_query[ 0 ] )
         {
-            char gdisp[ SV_MAX_NAME ];
-            backup_group_display_name ( &g_app.backups[ found_gi ], gdisp, sizeof ( gdisp ) );
-            bool cleared_search = false;
-            if ( !restore_group_matches_search ( &g_app.backups[ found_gi ], gdisp ) )
+            char name[ SV_MAX_NAME ];
+            if ( gi < 0 || !restore_group_matches_search (
+                    &g_app.backups[ gi ], backup_group_display_name ( &g_app.backups[ gi ], name, sizeof ( name ) ) ) )
             {
                 g_app.restore_search_query[ 0 ] = '\0';
                 set_edit_text_utf8 ( EDIT_RESTORE_SEARCH, "" );
-                cleared_search = true;
             }
-            g_app.anim.restore_sel_snap    = ( !had_sel_init || cleared_search );
-            g_app.selected_restore_group   = found_gi;
-            g_app.selected_restore_version = ( g_app.backups[ found_gi ].version_count > 0 ) ? 0 : -1;
-            if ( g_app.selected_restore_version >= 0 )
-            {
-                sv_strlcpy (
-                    g_app.selected_restore_ver_id,
-                    g_app.backups[ found_gi ].versions[ 0 ].version_id,
-                    sizeof ( g_app.selected_restore_ver_id )
-                );
-            }
-            else
-            {
-                g_app.selected_restore_ver_id[ 0 ] = '\0';
-            }
-            scroll_restore_group_into_view ( found_gi );
+        }
+        sv_strlcpy ( g_app.history_target, id, sizeof ( g_app.history_target ) );
+        select_history_group ( gi, nullptr );
+        g_app.scroll_y[ TAB_RESTORE ] = 0.0f;
+        g_app.anim.restore_sel_snap = true;
+        scroll_restore_group_into_view ( gi );
+        if ( gi >= 0 )
             anim_start_restore_ver_entrance ();
-        }
-        else
-        {
-            g_app.selected_restore_group       = -1;
-            g_app.selected_restore_version     = -1;
-            g_app.selected_restore_ver_id[ 0 ] = '\0';
-            show_toast ( 0, sv_tr ( STR_HIST_NO_GAME_BACKUP ) );
-        }
+        reload_backups_and_sync_state ();
         break;
     }
     case ACT_SELECT_RESTORE_GAME:
-        if ( hb->idx != g_app.selected_restore_group )
+    {
+        int gi = history_group_for_id ( hb->str_arg );
+        if ( gi >= 0 && gi != g_app.selected_restore_group )
         {
-            g_app.anim.restore_sel_snap    = false;
-            g_app.selected_restore_group   = hb->idx;
-            g_app.selected_restore_version = ( hb->idx >= 0 && hb->idx < (int) g_app.backup_group_count
-                                                 && g_app.backups[ hb->idx ].version_count > 0 )
-                                               ? 0
-                                               : -1;
-            if ( g_app.selected_restore_version >= 0 )
-            {
-                sv_strlcpy (
-                    g_app.selected_restore_ver_id,
-                    g_app.backups[ hb->idx ].versions[ 0 ].version_id,
-                    sizeof ( g_app.selected_restore_ver_id )
-                );
-            }
-            else
-            {
-                g_app.selected_restore_ver_id[ 0 ] = '\0';
-            }
-            g_app.scroll_y[ TAB_RESTORE ] = 0;
+            g_app.anim.restore_sel_snap = false;
+            select_history_group ( gi, nullptr );
+            g_app.scroll_y[ TAB_RESTORE ] = 0.0f;
             anim_start_restore_ver_entrance ();
         }
         break;
+    }
     case ACT_SELECT_RESTORE_VER:
         if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
         {
@@ -13752,7 +13891,8 @@ static void execute_hit ( const HitBox* hb )
                 reload_backups_and_sync_state ();
                 break;
             }
-            sv_set_backup_pin ( &g->versions[ vi ], !g->versions[ vi ].is_permanent );
+            if ( sv_set_backup_pin ( &g->versions[ vi ], !g->versions[ vi ].is_permanent ) && g_app.history_loading )
+                ++g_app.history_serial;
         }
         break;
     case ACT_OPEN_BACKUP_DIR:
@@ -13820,27 +13960,30 @@ static void execute_hit ( const HitBox* hb )
         }
         break;
     case ACT_DEL_VERSION:
-        if ( g_app.selected_restore_group >= 0 && g_app.selected_restore_group < (int) g_app.backup_group_count )
+    {
+        if ( g_app.deleting_version || g_app.modal.kind != MODAL_NONE )
+            break;
+        int gi = g_app.selected_restore_group;
+        if ( gi < 0 || gi >= (int) g_app.backup_group_count
+             || strcmp ( g_app.backups[ gi ].game_id, g_app.restore_hits_game_id )
+             || find_version_idx_by_id ( &g_app.backups[ gi ], hb->str_arg, -1 ) < 0 )
         {
-            const SvBackupGameGroup* g  = &g_app.backups[ g_app.selected_restore_group ];
-            int                      vi = find_version_idx_by_id ( g, hb->str_arg, hb->idx );
-            if ( vi < 0 )
-            {
-                show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
-                reload_backups_and_sync_state ();
-                break;
-            }
-            g_app.modal.group_idx = g_app.selected_restore_group;
-            g_app.modal.ver_idx   = vi;
-            sv_strlcpy ( g_app.modal.version_id, g->versions[ vi ].version_id, sizeof ( g_app.modal.version_id ) );
-            sv_format_version_display (
-                g->versions[ vi ].version_id,
-                g_app.modal.version_disp,
-                sizeof ( g_app.modal.version_disp )
-            );
-            open_modal_dialog ( MODAL_CONFIRM_DELETE_VER );
+            show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+            reload_backups_and_sync_state ();
+            break;
         }
+        if ( !g_app.cfg.confirm_delete_version )
+        {
+            delete_backup_version ( g_app.restore_hits_game_id, hb->str_arg, false );
+            break;
+        }
+        g_app.modal.skip_delete_prompt = false;
+        sv_strlcpy ( g_app.modal.game_id, g_app.restore_hits_game_id, sizeof ( g_app.modal.game_id ) );
+        sv_strlcpy ( g_app.modal.version_id, hb->str_arg, sizeof ( g_app.modal.version_id ) );
+        sv_format_version_display ( hb->str_arg, g_app.modal.version_disp, sizeof ( g_app.modal.version_disp ) );
+        open_modal_dialog ( MODAL_CONFIRM_DELETE_VER );
         break;
+    }
     case ACT_SYNC_ONE_GAME:
     {
         WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
@@ -14007,6 +14150,8 @@ static void execute_hit ( const HitBox* hb )
         {
             const SvBackupGameGroup* g = &g_app.backups[ g_app.selected_restore_group ];
             char                     clean_nm[ 128 ], ver[ 32 ], init_nm[ 192 ], out_zip[ SV_MAX_PATH ];
+            char                     gid[ SV_MAX_ID ];
+            sv_strlcpy ( gid, g->game_id, sizeof ( gid ) );
             backup_group_display_name ( g, clean_nm, sizeof ( clean_nm ) );
             for ( char* p = clean_nm; *p; ++p )
             {
@@ -14031,7 +14176,7 @@ static void execute_hit ( const HitBox* hb )
                     break;
                 job->task = WTASK_EXPORT_GAME_ZIP;
                 job->cfg  = g_app.cfg;
-                sv_strlcpy ( job->game_id_arg, g->game_id, sizeof ( job->game_id_arg ) );
+                sv_strlcpy ( job->game_id_arg, gid, sizeof ( job->game_id_arg ) );
                 sv_strlcpy ( job->str_arg, out_zip, sizeof ( job->str_arg ) );
                 spawn_worker_job ( job, "正在打包导出该游戏全部历史版本..." );
             }
@@ -14051,6 +14196,9 @@ static void execute_hit ( const HitBox* hb )
             {
                 const SvBackupVersion* v = &g->versions[ vi ];
                 char                   clean_nm[ 128 ], init_nm[ 192 ], out_zip[ SV_MAX_PATH ];
+                char                   gid[ SV_MAX_ID ], vid[ sizeof ( v->version_id ) ];
+                sv_strlcpy ( gid, g->game_id, sizeof ( gid ) );
+                sv_strlcpy ( vid, v->version_id, sizeof ( vid ) );
                 backup_group_display_name ( g, clean_nm, sizeof ( clean_nm ) );
                 for ( char* p = clean_nm; *p; ++p )
                 {
@@ -14069,6 +14217,15 @@ static void execute_hit ( const HitBox* hb )
                          sizeof ( out_zip )
                      ) )
                 {
+                    // A native dialog pumps messages and can replace the history array.
+                    int gi = history_group_for_id ( gid );
+                    vi = gi >= 0 ? find_version_idx_by_id ( &g_app.backups[ gi ], vid, -1 ) : -1;
+                    if ( vi < 0 )
+                    {
+                        show_toast ( 0, sv_tr ( STR_HIST_VER_CHANGED ) );
+                        break;
+                    }
+                    v = &g_app.backups[ gi ].versions[ vi ];
                     WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( WorkerJob ) );
                     if ( !job )
                         break;
@@ -15018,6 +15175,7 @@ bool ui_app_create ( HWND hwnd )
     sv_launcher_init ( &g_app.launcher );
     sv_gamedb_init ( &g_app.db );
     sv_gamedb_load ( &g_app.db, g_app.cfg.db_path );
+    index_library_ids ();
     sv_custom_games_load ( nullptr, &g_app.custom_games, &g_app.custom_count );
     refresh_local_cloud_detection ();
 
@@ -15057,7 +15215,7 @@ bool ui_app_create ( HWND hwnd )
         open_modal_dialog ( MODAL_GETTING_STARTED );
 
     // Non-blocking startup: load existing backups right away & scan games asynchronously!
-    reload_backups_and_sync_state_ex ( false );
+    reload_backups_and_sync_state ();
     start_async_scan ( false, true, nullptr );
     if ( g_app.cfg.auto_backup_enabled || g_app.cfg.monitor_enabled || g_app.cfg.scheduled_sync_enabled )
     {
@@ -15095,6 +15253,7 @@ void ui_app_destroy ( void )
     free ( g_app.display_order );
     g_app.display_order = nullptr;
     free ( g_app.restore_order );
+    free ( g_app.library_ids );
     g_app.restore_order       = nullptr;
     g_app.restore_order_count = 0;
     sv_backup_groups_free ( g_app.backups, g_app.backup_group_count );
@@ -15122,22 +15281,27 @@ void ui_app_on_mouse_move ( float x, float y )
     InvalidateRect ( g_app.hwnd, nullptr, FALSE );
 }
 
-void ui_app_on_lbutton_down ( float x, float y )
+void ui_app_on_lbutton_down ( float x, float y, bool double_click )
 {
     g_app.mouse_x    = x;
     g_app.mouse_y    = y;
     g_app.mouse_down = true;
     SetFocus ( g_app.hwnd );
+    HitAction previous = g_app.last_press;
+    g_app.last_press = ACT_NONE;
     for ( int i = g_app.hit_count - 1; i >= 0; --i )
     {
         const HitBox* hb = &g_app.hits[ i ];
         if ( x >= hb->x && x <= hb->x + hb->w && y >= hb->y && y <= hb->y + hb->h )
         {
-            if ( hb->act != ACT_FOCUS_EDIT && g_app.focused_edit >= 0 )
-            {
+            // The first click may have navigated or moved another version under the pointer.
+            if ( double_click && ( previous != hb->act || hb->act == ACT_DEL_VERSION || hb->act == ACT_JUMP_RESTORE_GAME ) )
+                return;
+            g_app.last_press = hb->act;
+            HitBox hit = *hb;
+            if ( hit.act != ACT_FOCUS_EDIT && g_app.focused_edit >= 0 )
                 set_focused_edit ( -1 );
-            }
-            execute_hit ( hb );
+            execute_hit ( &hit );
             return;
         }
     }
@@ -15221,6 +15385,12 @@ void ui_app_on_key_down ( WPARAM vk )
 {
     if ( g_app.modal.kind != MODAL_NONE )
     {
+        if ( g_app.modal.kind == MODAL_CONFIRM_DELETE_VER && vk == VK_SPACE && g_app.anim.modal_target > 0.5f )
+        {
+            g_app.modal.skip_delete_prompt = !g_app.modal.skip_delete_prompt;
+            InvalidateRect ( g_app.hwnd, nullptr, FALSE );
+            return;
+        }
         if ( g_app.modal.kind == MODAL_GETTING_STARTED && vk != VK_ESCAPE )
         {
             int page = g_app.modal.guide_page;
@@ -15492,6 +15662,10 @@ void ui_app_on_timer ( UINT_PTR id )
     {
         anim_tick ();
     }
+    else if ( id == TIMER_POSTERS )
+    {
+        load_pending_posters ();
+    }
     else if ( id == TIMER_AGENT_POLL )
     {
         poll_agent_status_async ();
@@ -15565,6 +15739,9 @@ void ui_app_on_timer ( UINT_PTR id )
 
 void ui_app_on_activate ( bool active )
 {
+    if ( active && !g_app.win_active && g_app.hwnd && !g_app.history_loading && g_app.modal.kind == MODAL_NONE
+         && ( g_app.tab == TAB_BACKUP || g_app.tab == TAB_RESTORE ) && IsWindowVisible ( g_app.hwnd ) )
+        reload_backups_and_sync_state ();
     g_app.win_active = active;
     float target     = active ? 1.0f : 0.0f;
     if ( fabsf ( target - g_app.anim.win_focus_target ) > 0.001f )

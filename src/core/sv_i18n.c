@@ -965,7 +965,7 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "Tu partida local actual es más reciente que esta copia. Restaurar sobrescribirá el progreso.",
             "Текущее локальное сохранение новее выбранной копии. Восстановление перезапишет прогресс." },
     [STR_MODAL_RESTORE_BODY] =
-        { "还原前将自动创建一份 PreRestore 本地保护快照；画面与按键等非存档配置保留不变。",
+        { "还原前会自动备份当前进度，保留独立的画面和按键设置。",
             "A local PreRestore safety snapshot will be created automatically before replacement; graphics and "
             "keybindings are preserved.",
             "復元前に PreRestore 保護スナップショットを自動作成します。画質やキー設定は保持されます。",
@@ -990,6 +990,36 @@ static const char* const k_strings[ STR_COUNT ][ SV_LANG_COUNT ] = {
             "백업 버전 %s 항목을 휴지통으로 이동하시겠습니까?",
             "¿Mover la versión de copia %s a la Papelera de reciclaje?",
             "Переместить версию копии %s в Корзину?" },
+    [STR_MODAL_DELETE_SKIP] =
+        { "不再提醒", "Don’t ask again", "次回から確認しない", "다시 묻지 않기", "No volver a preguntar", "Больше не спрашивать" },
+    [STR_SET_CONFIRM_DELETE_VERSION] =
+        { "删除备份版本前确认",
+            "Ask before deleting a backup version",
+            "バックアップの削除前に確認する",
+            "백업 버전 삭제 전 확인",
+            "Confirmar antes de eliminar una copia",
+            "Подтверждать удаление версии копии" },
+    [STR_DELETE_VERSION_OK] =
+        { "备份版本已移入回收站",
+            "Backup version moved to the Recycle Bin.",
+            "バックアップをごみ箱に移動しました。",
+            "백업 버전을 휴지통으로 이동했습니다.",
+            "Copia movida a la papelera.",
+            "Версия копии перемещена в корзину." },
+    [STR_DELETE_VERSION_FAILED] =
+        { "无法将备份版本移入回收站。",
+            "Could not move this backup to the Recycle Bin.",
+            "バックアップをごみ箱に移動できませんでした。",
+            "백업을 휴지통으로 이동할 수 없습니다.",
+            "No se pudo mover la copia a la papelera.",
+            "Не удалось переместить копию в корзину." },
+    [STR_DELETE_PREF_FAILED] =
+        { "无法保存删除确认设置。",
+            "Could not save the deletion preference.",
+            "削除確認の設定を保存できませんでした。",
+            "삭제 확인 설정을 저장하지 못했습니다.",
+            "No se pudo guardar la preferencia de eliminación.",
+            "Не удалось сохранить настройку подтверждения удаления." },
     [STR_MODAL_DELETE_BTN] =
         { "移入回收站", "Move to Recycle Bin", "ごみ箱へ移動", "휴지통으로 이동", "Mover a la papelera", "В корзину" },
     [STR_MODAL_CLEAR_LOGS_TITLE] =

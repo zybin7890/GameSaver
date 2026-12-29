@@ -10,7 +10,7 @@ cmake -S . -B build/windows -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=R
 cmake --build build/windows
 
 # 每次使用空目录。payload 里只放下列面向用户的文件。
-$stage = Join-Path $PWD 'build/dist-151'
+$stage = Join-Path $PWD 'build/dist-152'
 if (Test-Path -LiteralPath $stage) { throw '请选择新的打包目录' }
 $payload = Join-Path $stage 'payload'
 New-Item -ItemType Directory -Path "$payload\data" -Force | Out-Null
@@ -22,7 +22,7 @@ Copy-Item .\packaging\windows\*.iss,.\build\inputs\ChineseSimplified.isl $stage
 if ((Get-ChildItem $payload -File -Recurse).Count -ne 9) { throw '打包文件不完整' }
 ISCC.exe "$stage\GameSaver.iss"
 if ($LASTEXITCODE) { throw '安装包构建失败' }
-Compress-Archive -Path "$payload\*" -DestinationPath "$stage\GameSaver-v1.5.1-win64-portable.zip"
+Compress-Archive -Path "$payload\*" -DestinationPath "$stage\GameSaver-v1.5.2-win64-portable.zip"
 Get-FileHash -Path "$stage\*.exe","$stage\*.zip" -Algorithm SHA256
 
 # 可选，独立构建并分发。不要放进 payload。

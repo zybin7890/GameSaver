@@ -28,7 +28,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "手动备份", "备份第一份游戏进度", {
                 { "点「立即备份」", "在「游戏库」找到刚玩过的游戏，点「立即备份」。只用本机备份也可以，不需要登录云盘。" },
-                { "检查刚存的版本", "打开「版本与还原」，选中这款游戏，核对最新版本的时间和大小。想长期保留就点「固定」。" },
+                { "检查刚存的版本", "点海报或列表行，进入这款游戏的「版本与还原」。核对时间和大小，想长期保留就点「固定」。" },
                 { "分清存档和设置", "独立的画质、按键设置会跳过。进度和设置写在同一个文件里时，会一起保留。" },
             } },
             { "自动备份", "退出游戏时自动备份", {
@@ -63,7 +63,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "Back up", "Make your first backup", {
                 { "Choose Back up", "Find your game in the Library and select Back up. You can keep backups locally without a cloud account." },
-                { "Check the result", "Open History, select your game and check the time and size of the new version. Pin it to keep it." },
+                { "Check the result", "Click the cover or row to open History. Check the backup time and size. Pin it to keep it." },
                 { "What gets saved?", "Separate preferences are skipped. A file that stores both progress and settings is kept intact." },
             } },
             { "Auto backup", "Back up when a game closes", {
@@ -98,7 +98,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "手動バックアップ", "最初のバックアップを作る", {
                 { "バックアップを実行", "ライブラリでゲームを選び「バックアップ」を押します。ローカル保存にクラウドの登録は不要です。" },
-                { "バージョンを確認", "「履歴と復元」で日時とサイズを確認します。残したいバージョンは「固定」を押します。" },
+                { "バージョンを確認", "表紙か一覧の行をクリックして「履歴と復元」を開き、日時とサイズを確認します。残す場合は「固定」を押します。" },
                 { "保存の対象", "独立した設定ファイルは除外されます。進行状況と設定が同じファイルなら、両方が保存されます。" },
             } },
             { "自動保存", "ゲーム終了時にバックアップ", {
@@ -133,7 +133,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "수동 백업", "첫 번째 백업 만들기", {
                 { "백업 실행", "라이브러리에서 게임을 찾아 백업을 누르세요. 로컬 백업은 클라우드 계정 없이도 가능합니다." },
-                { "결과 확인", "기록 및 복원에서 게임을 고르고 시간과 크기를 확인하세요. 계속 보관할 버전은 고정하세요." },
+                { "결과 확인", "표지나 목록의 행을 눌러 기록 및 복원을 여세요. 시간과 크기를 확인하고 계속 보관할 버전은 고정하세요." },
                 { "백업 대상", "별도 설정 파일은 제외됩니다. 진행 상황과 설정이 같은 파일에 있으면 함께 보관합니다." },
             } },
             { "자동 백업", "게임 종료 시 자동 백업", {
@@ -168,7 +168,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "Crear una copia", "Haz tu primera copia", {
                 { "Pulsa Hacer copia", "Busca el juego en la biblioteca. Para crear una copia local no necesitas una cuenta en la nube." },
-                { "Comprueba la copia", "En Historial, revisa la hora y el tamaño de la nueva versión. Pulsa Fijar para conservarla." },
+                { "Comprueba la copia", "Pulsa la portada o la fila para abrir el Historial. Revisa la hora y el tamaño. Pulsa Fijar para conservar la copia." },
                 { "Qué se guarda", "Se omiten los archivos de ajustes independientes. Si progreso y ajustes comparten un archivo, se conserva entero." },
             } },
             { "Automatizar", "Copia al salir del juego", {
@@ -203,7 +203,7 @@ static const GuideText guide_text[ SV_LANG_COUNT ] = {
             } },
             { "Копирование", "Создайте первую копию", {
                 { "Нажмите «Копия»", "Найдите игру в библиотеке. Для локального копирования учётная запись в облаке не нужна." },
-                { "Проверьте результат", "В разделе «История» сверьте время и размер новой копии. Чтобы сохранить её надолго, нажмите «Закрепить»." },
+                { "Проверьте результат", "Нажмите на обложку или строку игры. В истории проверьте время и размер копии. Чтобы сохранить её, нажмите «Закрепить»." },
                 { "Что попадёт в копию", "Отдельные файлы настроек пропускаются. Если прогресс и настройки в одном файле, он сохраняется целиком." },
             } },
             { "Автокопия", "Копия при выходе из игры", {

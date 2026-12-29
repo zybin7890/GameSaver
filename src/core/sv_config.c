@@ -71,6 +71,7 @@ void sv_config_defaults ( SvConfig* cfg )
     cfg->restore_view_mode      = SV_RVIEW_LIST;
     cfg->close_to_tray          = false;
     cfg->hide_tray_icon         = false;
+    cfg->confirm_delete_version = true;
     cfg->guide_seen             = false;
     sv_strlcpy ( cfg->language, "zh_CN", sizeof ( cfg->language ) );
     cfg->active_cloud               = SV_CLOUD_NONE;
@@ -160,6 +161,8 @@ static bool config_from_cjson ( SvConfig* cfg, const cJSON* root )
     const cJSON* it = nullptr;
     // Profiles created before the guide was introduced are existing users.
     cfg->guide_seen = !cJSON_IsFalse ( cJSON_GetObjectItemCaseSensitive ( root, "guide_seen" ) );
+    // Only an explicit JSON false opts out, including when importing older profiles.
+    cfg->confirm_delete_version = !cJSON_IsFalse ( cJSON_GetObjectItemCaseSensitive ( root, "confirm_delete_version" ) );
     if ( ( it = cJSON_GetObjectItemCaseSensitive ( root, "max_backups" ) ) && cJSON_IsNumber ( it ) )
     {
         cfg->max_backups = it->valueint > 0 ? it->valueint : 5;
@@ -551,6 +554,7 @@ static cJSON* config_to_cjson ( const SvConfig* cfg, bool use_dpapi, bool includ
     cJSON_AddNumberToObject ( root, "restore_view_mode", (int) cfg->restore_view_mode );
     cJSON_AddBoolToObject ( root, "close_to_tray", cfg->close_to_tray );
     cJSON_AddBoolToObject ( root, "hide_tray_icon", cfg->hide_tray_icon );
+    cJSON_AddBoolToObject ( root, "confirm_delete_version", cfg->confirm_delete_version );
     cJSON_AddBoolToObject ( root, "guide_seen", cfg->guide_seen );
     cJSON_AddStringToObject ( root, "language", cfg->language );
     cJSON_AddNumberToObject ( root, "active_cloud", (int) cfg->active_cloud );

@@ -295,11 +295,12 @@ static LRESULT CALLBACK main_wnd_proc ( HWND hwnd, UINT msg, WPARAM wParam, LPAR
         );
         return 0;
 
-    case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONDOWN:
         ui_app_on_lbutton_down (
             (float) GET_X_LPARAM ( lParam ) / g_dpi_scale,
-            (float) GET_Y_LPARAM ( lParam ) / g_dpi_scale
+            (float) GET_Y_LPARAM ( lParam ) / g_dpi_scale,
+            msg == WM_LBUTTONDBLCLK
         );
         return 0;
 
@@ -311,8 +312,13 @@ static LRESULT CALLBACK main_wnd_proc ( HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
 
     case WM_MOUSEWHEEL:
+    {
+        POINT pt = { GET_X_LPARAM ( lParam ), GET_Y_LPARAM ( lParam ) };
+        if ( ScreenToClient ( hwnd, &pt ) )
+            ui_app_on_mouse_move ( (float) pt.x / g_dpi_scale, (float) pt.y / g_dpi_scale );
         ui_app_on_wheel ( (float) GET_WHEEL_DELTA_WPARAM ( wParam ) );
         return 0;
+    }
 
     case WM_TIMER:
         ui_app_on_timer ( wParam );
@@ -329,6 +335,10 @@ static LRESULT CALLBACK main_wnd_proc ( HWND hwnd, UINT msg, WPARAM wParam, LPAR
     case WM_IME_STARTCOMPOSITION:
         ui_app_on_ime_start ( hwnd );
         break;
+
+    case WM_APP_HISTORY_READY:
+        ui_app_on_history_ready ( lParam );
+        return 0;
 
     case WM_APP_WORKER_DONE:
         ui_app_on_worker_done ( wParam, lParam );

@@ -13,6 +13,7 @@
 #define WM_APP_NAMES_READY  ( WM_APP + 15 )
 #define WM_APP_HIDE_TO_TRAY ( WM_APP + 16 )
 #define WM_APP_SYNC_TRAY    ( WM_APP + 17 )
+#define WM_APP_HISTORY_READY ( WM_APP + 18 )
 
 typedef enum UiTab
 {
@@ -29,7 +30,7 @@ void    ui_app_destroy ( void );
 void    ui_app_on_resize ( UINT px_w, UINT px_h, float dpi_scale );
 void    ui_app_on_paint ( void );
 void    ui_app_on_mouse_move ( float x, float y );
-void    ui_app_on_lbutton_down ( float x, float y );
+void    ui_app_on_lbutton_down ( float x, float y, bool double_click );
 void    ui_app_on_lbutton_up ( float x, float y );
 void    ui_app_on_key_down ( WPARAM vk );
 void    ui_app_on_char ( wchar_t ch );
@@ -41,6 +42,7 @@ void    ui_app_on_minimized ( void );
 void    ui_app_on_nc_hover ( int ht );
 LRESULT ui_app_nchittest ( HWND hwnd, LPARAM lParam );
 void    ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam );
+void    ui_app_on_history_ready ( LPARAM data );
 void    ui_app_on_poster_ready ( WPARAM wParam, LPARAM lParam );
 void    ui_app_on_agent_status ( WPARAM wParam, LPARAM lParam );
 void    ui_app_on_progress ( WPARAM wParam, LPARAM lParam );

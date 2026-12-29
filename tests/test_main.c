@@ -155,12 +155,24 @@ static void test_config_roundtrip ( const char* root )
     const char legacy[] = "{\"backup_dir\":\"C:/Games\",\"max_backups\":5}";
     CHECK ( sv_write_entire_file ( guide_path, legacy, sizeof ( legacy ) - 1 )
             && sv_config_load_strict ( &guide, guide_path ) && guide.guide_seen, "Upgrades skip the guide" );
+    CHECK ( guide.confirm_delete_version, "Existing profiles require confirmation before deleting a backup" );
+    guide.confirm_delete_version = false;
+    CHECK ( sv_config_save ( &guide, guide_path ) && sv_config_load ( &guide, guide_path )
+            && !guide.confirm_delete_version, "Delete confirmation opt-out persists" );
+    guide.confirm_delete_version = true;
+    CHECK ( sv_config_save ( &guide, guide_path ) && sv_config_load_strict ( &guide, guide_path )
+            && guide.confirm_delete_version, "Delete confirmation can be re-enabled in Settings" );
+    const char malformed[] = "{\"backup_dir\":\"C:/Games\",\"max_backups\":5,\"confirm_delete_version\":0}";
+    CHECK ( sv_write_entire_file ( guide_path, malformed, sizeof ( malformed ) - 1 )
+            && sv_config_load_strict ( &guide, guide_path ) && guide.confirm_delete_version,
+            "Invalid delete preferences keep confirmation enabled" );
     char cfg_path[ SV_MAX_PATH ], exp_path[ SV_MAX_PATH ];
     sv_path_join ( cfg_path, sizeof ( cfg_path ), root, "cfg.json" );
     sv_path_join ( exp_path, sizeof ( exp_path ), root, "cfg_export.json" );
 
     SvConfig cfg;
     sv_config_defaults ( &cfg );
+    CHECK ( cfg.confirm_delete_version, "Fresh profiles require confirmation before deleting a backup" );
     cfg.max_backups       = 128;
     cfg.sync_mode         = SV_SYNC_INCREMENTAL;
     cfg.view_mode         = SV_VIEW_LIST;
