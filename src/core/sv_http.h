@@ -37,6 +37,17 @@ bool sv_http_request_ex (
     SvHttpResponse*     out_resp
 );
 
+// For pairing only. Reject redirects and limit the response to 32 KiB.
+bool sv_http_fixed_request (
+    const char*         method,
+    const char*         url,
+    const SvHttpHeader* headers,
+    size_t              header_count,
+    const void*         body,
+    size_t              body_len,
+    SvHttpResponse*     out_resp
+);
+
 bool sv_http_request (
     const char*         method,
     const char*         url,

@@ -757,8 +757,14 @@ bool sv_config_save ( const SvConfig* cfg, const char* path_override )
         get_default_config_path ( path, sizeof ( path ) );
 
     cJSON*       root = config_to_cjson ( cfg, true, true );
+    const cJSON* wd   = cJSON_GetObjectItemCaseSensitive ( root, "webdav" );
+    const cJSON* od   = cJSON_GetObjectItemCaseSensitive ( root, "onedrive" );
     const cJSON* gd   = cJSON_GetObjectItemCaseSensitive ( root, "gdrive" );
-    if ( !gd || ( cfg->gdrive.client_secret[ 0 ] && !cJSON_HasObjectItem ( gd, "client_secret_dpapi" ) )
+    if ( !wd || ( cfg->webdav.password[ 0 ] && !cJSON_HasObjectItem ( wd, "password_dpapi" ) ) || !od
+         || ( cfg->onedrive.client_secret[ 0 ] && !cJSON_HasObjectItem ( od, "client_secret_dpapi" ) )
+         || ( cfg->onedrive.refresh_token[ 0 ] && !cJSON_HasObjectItem ( od, "refresh_token_dpapi" ) )
+         || ( cfg->onedrive.access_token[ 0 ] && !cJSON_HasObjectItem ( od, "access_token_dpapi" ) ) || !gd
+         || ( cfg->gdrive.client_secret[ 0 ] && !cJSON_HasObjectItem ( gd, "client_secret_dpapi" ) )
          || ( cfg->gdrive.refresh_token[ 0 ] && !cJSON_HasObjectItem ( gd, "refresh_token_dpapi" ) )
          || ( cfg->gdrive.access_token[ 0 ] && !cJSON_HasObjectItem ( gd, "access_token_dpapi" ) ) )
     {

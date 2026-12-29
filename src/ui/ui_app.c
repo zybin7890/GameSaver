@@ -147,6 +147,8 @@ typedef enum HitAction
     ACT_TOGGLE_INSTALLED_ONLY,
     ACT_SYNC_ALL_NOW,
     ACT_TOGGLE_WD,
+    ACT_PAIR_WD,
+    ACT_WD_SERVER_PACKAGE,
     ACT_TEST_WD,
     ACT_SYNC_WD,
     ACT_TOGGLE_RC,
@@ -224,6 +226,7 @@ typedef enum ModalKind
     MODAL_CONFIRM_RESTORE,
     MODAL_CONFIRM_DELETE_VER,
     MODAL_CONFIRM_DISCONNECT,
+    MODAL_CONFIRM_WD_PAIR,
     MODAL_CONFIRM_CLEAR_LOGS,
     MODAL_GAME_DETAILS,
 } ModalKind;
@@ -242,6 +245,8 @@ typedef struct ModalState
     int             group_idx;
     int             ver_idx;
     SvCloudProvider provider;
+    char            pair_link[ 600 ];
+    char            pair_address[ 512 ];
     char            provider_name[ 64 ];
 } ModalState;
 
@@ -276,6 +281,7 @@ typedef enum WorkerTask
     WTASK_QUICK_GD,
     WTASK_AUTH_GD,
     WTASK_TEST_GD,
+    WTASK_PAIR_WD,
     WTASK_TEST_WD,
     WTASK_TEST_RC,
     WTASK_AGENT_START,
@@ -411,6 +417,7 @@ typedef struct AppState
     char           toast_msg[ 256 ];
     int            toast_level; // 0=info, 1=success, 2=error
     bool           toast_visible;
+    bool           pairing_webdav;
     bool           wd_pass_revealed;
     bool           win_active;
     int            nc_hover_ht;
@@ -3144,6 +3151,9 @@ typedef struct WorkerResult
     SvGameDb           new_db;
     bool               has_new_db;
     SvOAuthCloudConfig updated_oauth;
+    SvWebDavConfig     previous_wd, paired_wd;
+    SvCloudProvider    previous_primary;
+    bool               previous_redundant;
     bool               has_oauth;
     uint64_t           updated_last_sched_unix;
     bool               reload_custom_games;
@@ -3433,6 +3443,8 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
             sv_launcher_free ( &job->launcher_copy );
         if ( job->custom_copy )
             sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
+        if ( job->task == WTASK_PAIR_WD )
+            SecureZeroMemory ( job, sizeof ( *job ) );
         free ( job );
         InterlockedDecrement ( &g_app.active_workers );
         return 0;
@@ -3982,6 +3994,13 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
         else
             sv_strlcpy ( res->msg, err[ 0 ] ? err : "导入失败", sizeof ( res->msg ) );
     }
+    else if ( job->task == WTASK_PAIR_WD )
+    {
+        res->previous_wd        = job->cfg.webdav;
+        res->previous_primary   = job->cfg.active_cloud;
+        res->previous_redundant = job->cfg.redundant_cloud_backup;
+        res->ok = sv_webdav_pair ( job->str_arg, &res->paired_wd, res->msg, sizeof ( res->msg ) ) == SV_OK;
+    }
     else if ( job->task == WTASK_TEST_WD )
     {
         res->ok = ( sv_webdav_test ( &job->cfg.webdav, res->msg, sizeof ( res->msg ) ) == SV_OK );
@@ -4093,6 +4112,8 @@ static DWORD WINAPI async_worker_thread ( LPVOID param )
         sv_launcher_free ( &job->launcher_copy );
     if ( job->custom_copy )
         sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
+    if ( job->task == WTASK_PAIR_WD )
+        SecureZeroMemory ( job, sizeof ( *job ) );
     free ( job );
 
     PostMessageW ( g_app.hwnd, WM_APP_WORKER_DONE, 0, (LPARAM) res );
@@ -4206,6 +4227,8 @@ static bool spawn_worker_job ( WorkerJob* job, const char* toast_msg )
             sv_launcher_free ( &job->launcher_copy );
         if ( job->custom_copy )
             sv_game_entries_free ( job->custom_copy, job->custom_copy_cnt );
+        if ( job->task == WTASK_PAIR_WD )
+            SecureZeroMemory ( job, sizeof ( *job ) );
         free ( job );
         return false;
     }
@@ -4381,6 +4404,43 @@ void ui_app_on_worker_done ( WPARAM wParam, LPARAM lParam )
         g_app.db = res->new_db;
         ReleaseSRWLockExclusive ( &g_app.db_lock );
         start_async_scan ( false, false, nullptr );
+    }
+    else if ( res->task == WTASK_PAIR_WD )
+    {
+        bool en              = sv_i18n_get_lang () == SV_LANG_EN;
+        g_app.pairing_webdav = false;
+        if ( res->ok
+             && ( memcmp ( &g_app.cfg.webdav, &res->previous_wd, sizeof ( res->previous_wd ) )
+                  || res->previous_primary != g_app.cfg.active_cloud
+                  || res->previous_redundant != g_app.cfg.redundant_cloud_backup ) )
+        {
+            res->ok = false;
+            sv_strlcpy (
+                res->msg,
+                en ? "Cloud settings changed. Request a new link and try again."
+                   : "云盘设置已变更，未覆盖。请使用新链接重试。",
+                sizeof ( res->msg )
+            );
+        }
+        if ( res->ok && !sv_webdav_save_pair ( &g_app.cfg, &res->paired_wd, nullptr ) )
+        {
+            res->ok = false;
+            sv_strlcpy (
+                res->msg,
+                en ? "Could not save device credentials. Your previous settings are unchanged."
+                   : "设备凭证保存失败，已保留原有设置。",
+                sizeof ( res->msg )
+            );
+        }
+        if ( res->ok )
+        {
+            g_app.wd_pass_revealed = false;
+            sync_edits_from_state ();
+            anim_sync_cloud_targets ();
+            notify_agent_reload_async ();
+        }
+        SecureZeroMemory ( &res->previous_wd, sizeof ( res->previous_wd ) );
+        SecureZeroMemory ( &res->paired_wd, sizeof ( res->paired_wd ) );
     }
     else if (
         ( res->task == WTASK_QUICK_OD || res->task == WTASK_AUTH_OD || res->task == WTASK_TEST_OD ) && res->has_oauth
@@ -9341,9 +9401,16 @@ static void draw_tab_cloud (
         if ( en_t > 1.0f )
             en_t = 1.0f;
 
-        float base_h = 80.0f;
-        float form_h = 216.0f;
-        float card_h = base_h + en_t * form_h;
+        bool        wd_en      = sv_i18n_get_lang () == SV_LANG_EN;
+        const char* get_server = wd_en ? "Server package" : "服务端安装包";
+        const char* paste_link = g_app.pairing_webdav ? ( wd_en ? "Pairing…" : "正在配对…" )
+                                                      : ( wd_en ? "Paste pairing link" : "粘贴配对链接" );
+        float       pair_w     = ui_btn_w ( g_app.ren.tf_body_bold, paste_link, 44.0f, 124.0f );
+        float       pkg_w      = ui_btn_w ( g_app.ren.tf_body, get_server, 30.0f, 100.0f );
+        bool        pair_wrap  = bw < 396.0f + pair_w + pkg_w;
+        float       base_h     = pair_wrap ? 120.0f : 80.0f;
+        float       form_h     = 216.0f;
+        float       card_h     = base_h + en_t * form_h;
 
         bool hov = is_hovered ( bx, y, bw, card_h );
         if ( ( hov ? 1.0f : 0.0f ) != g_app.anim.card_hov_target[ 2 ] )
@@ -9425,6 +9492,26 @@ static void draw_tab_cloud (
         }
         draw_toggle ( pal, bx + bw - 60.0f, y + 30.0f, g_app.cfg.webdav.enabled, ACT_TOGGLE_WD, 0, nullptr );
 
+        float pair_x = bx + bw - ( pair_wrap ? 20.0f : 76.0f ) - pair_w;
+        float pair_y = y + ( pair_wrap ? 74.0f : 24.0f );
+        float pkg_x  = pair_x - pkg_w - 8.0f;
+        draw_button ( pal, pkg_x, pair_y, pkg_w, 32.0f, get_server, false, false, ACT_WD_SERVER_PACKAGE, 0, nullptr );
+        draw_button_ex (
+            pal,
+            pair_x,
+            pair_y,
+            pair_w,
+            32.0f,
+            paste_link,
+            0xE77F,
+            0.0f,
+            g_app.cfg.webdav.url[ 0 ] ? 0.0f : 1.0f,
+            false,
+            false,
+            ACT_PAIR_WD,
+            0,
+            nullptr
+        );
         char wd_meta[ SV_MAX_PATH + 64 ];
         if ( g_app.cfg.webdav.url[ 0 ] )
         {
@@ -9432,7 +9519,11 @@ static void draw_tab_cloud (
         }
         else
         {
-            sv_strlcpy ( wd_meta, sv_tr ( STR_CLOUD_WEBDAV_DESC ), sizeof ( wd_meta ) );
+            sv_strlcpy (
+                wd_meta,
+                wd_en ? "Pair your server or enter a WebDAV address." : "可配对自建服务，也可手动填写 WebDAV 地址。",
+                sizeof ( wd_meta )
+            );
         }
         ui_draw_icon ( &g_app.ren, 0xE774, col_x - 2.0f, y + 43.0f, 16.0f, 18.0f, pal->text_tertiary );
         ui_draw_text (
@@ -9441,7 +9532,7 @@ static void draw_tab_cloud (
             wd_meta,
             col_x + 18.0f,
             y + 43.0f,
-            col_w - 86.0f,
+            pair_wrap ? col_w - 86.0f : pkg_x - col_x - 30.0f,
             18.0f,
             pal->text_secondary,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -9451,7 +9542,7 @@ static void draw_tab_cloud (
         if ( en_t > 0.02f )
         {
             ui_push_clip ( &g_app.ren, bx, y + base_h - 2.0f, bw, card_h - base_h + 2.0f );
-            float fy = y + 78.0f;
+            float fy = y + base_h - 2.0f;
             ui_draw_line ( &g_app.ren, bx + 20.0f, fy, bx + bw - 20.0f, fy, pal->divider, 1.0f );
 
             // Preset Chips row
@@ -11513,10 +11604,67 @@ static void open_modal_dialog ( ModalKind kind )
     }
 }
 
+static void offer_webdav_pair ( const char* text )
+{
+    bool en = sv_i18n_get_lang () == SV_LANG_EN;
+    if ( g_app.pairing_webdav || g_app.prog_task_active > 0 )
+    {
+        show_toast ( 0, en ? "Wait for the current task to finish." : "请等当前任务完成后再配对。" );
+        return;
+    }
+    if ( !text )
+        text = "";
+    text += strspn ( text, " \n\r\t" );
+    size_t n = strlen ( text );
+    while ( n && strchr ( " \n\r\t", text[ n - 1 ] ) )
+        --n;
+    SecureZeroMemory ( g_app.modal.pair_link, sizeof ( g_app.modal.pair_link ) );
+    if ( n < sizeof ( g_app.modal.pair_link ) )
+        memcpy ( g_app.modal.pair_link, text, n );
+    if ( !sv_webdav_pair_base ( g_app.modal.pair_link, g_app.modal.pair_address, sizeof ( g_app.modal.pair_address ) ) )
+    {
+        SecureZeroMemory ( g_app.modal.pair_link, sizeof ( g_app.modal.pair_link ) );
+        show_toast (
+            2,
+            en ? "Copy the complete link from gamesaver-server pair."
+               : "请先复制服务端生成的完整配对链接，有效期 10 分钟。"
+        );
+        return;
+    }
+    open_modal_dialog ( MODAL_CONFIRM_WD_PAIR );
+}
+
+static void paste_webdav_pair ( void )
+{
+    char link[ 640 ] = "";
+    if ( OpenClipboard ( g_app.hwnd ) )
+    {
+        HANDLE data = GetClipboardData ( CF_UNICODETEXT );
+        if ( data )
+        {
+            const wchar_t* text = (const wchar_t*) GlobalLock ( data );
+            if ( text )
+            {
+                size_t max = GlobalSize ( data ) / sizeof ( wchar_t );
+                size_t n   = 0;
+                while ( n < max && n < sizeof ( link ) && text[ n ] )
+                    ++n;
+                if ( n < max && n < sizeof ( link ) )
+                    sv_wide_to_utf8_buf ( text, link, sizeof ( link ) );
+                GlobalUnlock ( data );
+            }
+        }
+        CloseClipboard ();
+    }
+    offer_webdav_pair ( link );
+    SecureZeroMemory ( link, sizeof ( link ) );
+}
 static void close_modal_dialog ( void )
 {
     if ( g_app.modal.kind == MODAL_NONE )
         return;
+    if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
+        SecureZeroMemory ( g_app.modal.pair_link, sizeof ( g_app.modal.pair_link ) );
     g_app.anim.modal_target = 0.0f;
     if ( !anim_system_enabled () )
     {
@@ -11563,6 +11711,11 @@ static void draw_modal_overlay ( const UiPalette* pal )
     {
         mw = fminf ( 560.0f, w - 40.0f );
         mh = 414.0f;
+    }
+    else if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
+    {
+        mw = fminf ( 516.0f, w - 40.0f );
+        mh = 254.0f;
     }
     else if ( g_app.modal.kind == MODAL_CONFIRM_RESTORE )
     {
@@ -12112,6 +12265,99 @@ static void draw_modal_overlay ( const UiPalette* pal )
         );
         draw_button ( pal, mx + mw - 22.0f - w_ok, by, w_ok, 30.0f, b_ok, true, false, ACT_MODAL_CONFIRM, 0, nullptr );
     }
+    else if ( g_app.modal.kind == MODAL_CONFIRM_WD_PAIR )
+    {
+        bool en         = sv_i18n_get_lang () == SV_LANG_EN;
+        bool replace_wd = g_app.cfg.webdav.url[ 0 ] || g_app.cfg.webdav.username[ 0 ] || g_app.cfg.webdav.password[ 0 ];
+        const char* title  = replace_wd ? ( en ? "Replace WebDAV connection?" : "替换现有 WebDAV 连接？" )
+                                        : ( en ? "Pair Game Saver Server" : "配对 Game Saver 服务端" );
+        const char* policy = g_app.cfg.redundant_cloud_backup && g_app.cfg.active_cloud != SV_CLOUD_NONE
+                                  && g_app.cfg.active_cloud != SV_CLOUD_WEBDAV
+                               ? ( en ? "WebDAV will join multi-cloud backup. Your primary stays the same."
+                                      : "WebDAV 将加入多云备份，当前主云盘保持不变。" )
+                               : ( en ? "WebDAV will be your primary cloud." : "配对后将使用 WebDAV 作为主云盘。" );
+        draw_provider_icon_box ( mx + 22.0f, my + 18.0f, true, PROV_ICON_WEBDAV );
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_hero_title,
+            title,
+            mx + 74.0f,
+            my + 21.0f,
+            mw - 100.0f,
+            31.0f,
+            pal->text_primary,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_fill_round_rect ( &g_app.ren, mx + 22.0f, my + 70.0f, mw - 44.0f, 38.0f, 6.0f, pal->badge_bg );
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_body_bold,
+            g_app.modal.pair_address,
+            mx + 34.0f,
+            my + 70.0f,
+            mw - 68.0f,
+            38.0f,
+            pal->accent,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_body,
+            policy,
+            mx + 24.0f,
+            my + 118.0f,
+            mw - 48.0f,
+            26.0f,
+            pal->text_primary,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        const char* note = g_app.cfg.auto_sync_after_backup
+                             ? ( en ? "Auto-sync is on. Pair only with a server you trust."
+                                    : "已开启备份后自动同步，请确认这是你信任的服务器。" )
+                             : ( en ? "Check the server address. Pairing will not start a transfer."
+                                    : "请确认服务器地址，配对时不会立即传输存档。" );
+        ui_draw_text (
+            &g_app.ren,
+            g_app.ren.tf_caption,
+            note,
+            mx + 24.0f,
+            my + 144.0f,
+            mw - 48.0f,
+            25.0f,
+            pal->text_secondary,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        draw_button (
+            pal,
+            mx + mw - 246.0f,
+            my + mh - 47.0f,
+            86.0f,
+            32.0f,
+            sv_tr ( STR_MODAL_CANCEL ),
+            false,
+            false,
+            ACT_MODAL_CLOSE,
+            0,
+            nullptr
+        );
+        draw_button (
+            pal,
+            mx + mw - 150.0f,
+            my + mh - 47.0f,
+            128.0f,
+            32.0f,
+            en ? "Pair device" : "确认配对",
+            true,
+            false,
+            ACT_MODAL_CONFIRM,
+            0,
+            nullptr
+        );
+    }
     else
     {
         // Danger confirmation modals: Delete Backup Version, Disconnect Cloud, Clear Logs
@@ -12542,6 +12788,18 @@ static void execute_modal_confirm ( void )
             show_toast ( 0, "已解绑 OneDrive" );
         }
         close_modal_dialog ();
+    }
+    else if ( kind == MODAL_CONFIRM_WD_PAIR && g_app.modal.pair_link[ 0 ] && !g_app.pairing_webdav )
+    {
+        WorkerJob* job = (WorkerJob*) calloc ( 1, sizeof ( *job ) );
+        if ( !job )
+            return;
+        job->task = WTASK_PAIR_WD;
+        job->cfg  = g_app.cfg;
+        sv_strlcpy ( job->str_arg, g_app.modal.pair_link, sizeof ( job->str_arg ) );
+        close_modal_dialog ();
+        g_app.pairing_webdav =
+            spawn_worker_job ( job, sv_i18n_get_lang () == SV_LANG_EN ? "Verifying WebDAV…" : "正在验证 WebDAV 连接…" );
     }
     else if ( kind == MODAL_CONFIRM_CLEAR_LOGS )
     {
@@ -13739,6 +13997,25 @@ static void execute_hit ( const HitBox* hb )
         spawn_worker_job ( job, busy );
         break;
     }
+    case ACT_PAIR_WD:
+        paste_webdav_pair ();
+        break;
+    case ACT_WD_SERVER_PACKAGE:
+    {
+        char exe[ SV_MAX_PATH ], folder[ SV_MAX_PATH ];
+        sv_get_exe_dir ( exe, sizeof ( exe ) );
+        sv_path_join ( folder, sizeof ( folder ), exe, "server" );
+        wchar_t* path = sv_utf8_to_wide ( folder );
+        if ( !path || !sv_dir_exists ( folder )
+             || (INT_PTR) ShellExecuteW ( g_app.hwnd, L"open", path, nullptr, nullptr, SW_SHOWNORMAL ) <= 32 )
+            show_toast (
+                2,
+                sv_i18n_get_lang () == SV_LANG_EN ? "Server package missing. Extract all files or reinstall."
+                                                  : "未找到服务端安装包，请完整解压或重新安装。"
+            );
+        free ( path );
+        break;
+    }
     case ACT_TOGGLE_WD:
         set_cloud_provider_enabled ( SV_CLOUD_WEBDAV, !g_app.cfg.webdav.enabled );
         sv_config_save ( &g_app.cfg, nullptr );
@@ -14453,7 +14730,8 @@ void ui_app_on_key_down ( WPARAM vk )
         else if (
             vk == VK_RETURN
             && ( g_app.modal.kind == MODAL_CONFIRM_RESTORE || g_app.modal.kind == MODAL_CONFIRM_DELETE_VER
-                 || g_app.modal.kind == MODAL_CONFIRM_DISCONNECT || g_app.modal.kind == MODAL_CONFIRM_CLEAR_LOGS )
+                 || g_app.modal.kind == MODAL_CONFIRM_WD_PAIR || g_app.modal.kind == MODAL_CONFIRM_DISCONNECT
+                 || g_app.modal.kind == MODAL_CONFIRM_CLEAR_LOGS )
         )
         {
             execute_modal_confirm ();
@@ -14549,7 +14827,13 @@ void ui_app_on_key_down ( WPARAM vk )
                     GlobalUnlock ( h );
                     if ( u8 )
                     {
-                        append_utf8_to_focused ( u8 );
+                        if ( id >= EDIT_WD_URL && id <= EDIT_WD_PASS && strstr ( u8, "#gamesaver-pair" ) )
+                        {
+                            offer_webdav_pair ( u8 );
+                            SecureZeroMemory ( u8, strlen ( u8 ) );
+                        }
+                        else
+                            append_utf8_to_focused ( u8 );
                         free ( u8 );
                     }
                 }

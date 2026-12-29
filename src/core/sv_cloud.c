@@ -2714,6 +2714,172 @@ static SvStatus rclone_list_subdirs ( const SvRcloneConfig* rc, SvStrList* out_d
     return SV_ERR_NET;
 }
 
+#define PAIR_MARKER "#gamesaver-pair="
+
+static bool pair_chars ( const char* text, size_t size )
+{
+    if ( !text || strlen ( text ) != size )
+        return false;
+    for ( const unsigned char* p = (const unsigned char*) text; *p; ++p )
+        if ( !( ( *p >= 'A' && *p <= 'Z' ) || ( *p >= 'a' && *p <= 'z' ) || ( *p >= '0' && *p <= '9' ) || *p == '-'
+                 || *p == '_' ) )
+            return false;
+    return true;
+}
+
+// Never save a pasted invitation as an ordinary DAV URL. Validate the exact
+// endpoint before sending a secret, and derive the DAV endpoint locally.
+bool sv_webdav_pair_base ( const char* link, char* base, size_t cap )
+{
+    if ( !link || !base || !cap )
+        return false;
+    base[ 0 ]          = 0;
+    const char* marker = strstr ( link, PAIR_MARKER );
+    if ( !marker || !pair_chars ( marker + strlen ( PAIR_MARKER ), 43 ) )
+        return false;
+    size_t n = (size_t) ( marker - link );
+    if ( n < 10 || n > 481 || n >= cap || marker[ -1 ] != '/' )
+        return false;
+    bool local = strncmp ( link, "http://127.0.0.1:", 17 ) == 0;
+    if ( !local && strncmp ( link, "https://", 8 ) )
+        return false;
+    const char* host  = link + ( local ? 7 : 8 );
+    const char* p     = host;
+    size_t      label = 0;
+    for ( ; p < marker && *p != '/' && *p != ':'; ++p )
+    {
+        if ( *p == '.' )
+        {
+            if ( !label || p[ -1 ] == '-' )
+                return false;
+            label = 0;
+        }
+        else
+        {
+            if ( !( ( *p >= 'a' && *p <= 'z' ) || ( *p >= 'A' && *p <= 'Z' ) || ( *p >= '0' && *p <= '9' )
+                     || ( label && *p == '-' ) )
+                 || ++label > 63 )
+                return false;
+        }
+    }
+    if ( !label || p[ -1 ] == '-' || p - host > 253 )
+        return false;
+    if ( *p == ':' )
+    {
+        unsigned    port  = 0;
+        const char* first = ++p;
+        while ( p < marker && *p >= '0' && *p <= '9' )
+        {
+            if ( p - first >= 5 )
+                return false;
+            port = port * 10 + (unsigned) ( *p++ - '0' );
+        }
+        if ( !port || port > 65535 )
+            return false;
+    }
+    if ( *p != '/' )
+        return false;
+    for ( ++p; p < marker; ++p )
+        if ( !( ( *p >= 'a' && *p <= 'z' ) || ( *p >= 'A' && *p <= 'Z' ) || ( *p >= '0' && *p <= '9' ) || *p == '-'
+                 || *p == '_' || ( *p == '/' && p[ -1 ] != '/' ) ) )
+            return false;
+    memcpy ( base, link, n );
+    base[ n ] = 0;
+    return true;
+}
+
+SvStatus sv_webdav_pair ( const char* link, SvWebDavConfig* out, char* msg, size_t cap )
+{
+    char base[ 512 ], endpoint[ 560 ], body[ 80 ], auth[ 512 ] = "";
+    bool en = sv_i18n_get_lang () == SV_LANG_EN;
+    if ( !out || !sv_webdav_pair_base ( link, base, sizeof ( base ) ) )
+    {
+        if ( msg )
+            sv_strlcpy (
+                msg,
+                en ? "Copy a complete Game Saver pairing link." : "请复制完整的 Game Saver 配对链接。",
+                cap
+            );
+        return SV_ERR_INVALID;
+    }
+    SvStatus    status = SV_ERR_NET;
+    const char* reason =
+        en ? "Check the server address and HTTPS certificate." : "连接失败，请检查服务器地址和 HTTPS 证书。";
+    snprintf ( endpoint, sizeof ( endpoint ), "%sapi/v1/pair", base );
+    snprintf ( body, sizeof ( body ), "{\"code\":\"%s\"}", link + strlen ( base ) + strlen ( PAIR_MARKER ) );
+    SvHttpHeader   header = { "Content-Type", "application/json" };
+    SvHttpResponse resp   = { 0 };
+    bool           ok     = sv_http_fixed_request ( "POST", endpoint, &header, 1, body, strlen ( body ), &resp );
+    SecureZeroMemory ( body, sizeof ( body ) );
+    SvWebDavConfig candidate = { .enabled = true };
+    cJSON*         root      = nullptr;
+    if ( ok && resp.status_code == 200 && resp.body )
+    {
+        root               = cJSON_ParseWithOpts ( resp.body, nullptr, true );
+        const char* user   = cJSON_GetStringValue ( cJSON_GetObjectItemCaseSensitive ( root, "username" ) );
+        char*       secret = cJSON_GetStringValue ( cJSON_GetObjectItemCaseSensitive ( root, "password" ) );
+        if ( user && !strncmp ( user, "gs-", 3 ) && strlen ( user ) == 27
+             && strspn ( user + 3, "0123456789abcdef" ) == 24 && pair_chars ( secret, 43 ) )
+        {
+            sv_strlcpy ( candidate.url, base, sizeof ( candidate.url ) );
+            memcpy ( candidate.url + strlen ( base ), "dav/", 5 );
+            sv_strlcpy ( candidate.username, user, sizeof ( candidate.username ) );
+            sv_strlcpy ( candidate.password, secret, sizeof ( candidate.password ) );
+        }
+        if ( secret )
+            SecureZeroMemory ( secret, strlen ( secret ) );
+        cJSON_Delete ( root );
+        reason = en ? "Invalid server response. Request a new link." : "服务端返回无效，请重新生成配对链接。";
+    }
+    else if ( ok && ( resp.status_code == 403 || resp.status_code == 401 ) )
+    {
+        status = SV_ERR_AUTH;
+        reason = en ? "The link expired or was already used. Generate a new one."
+                    : "链接已失效或已使用，请在服务端生成新链接。";
+    }
+    if ( resp.body )
+        SecureZeroMemory ( resp.body, resp.body_len );
+    sv_http_response_free ( &resp );
+    if ( candidate.url[ 0 ] && build_basic_auth ( candidate.username, candidate.password, auth, sizeof ( auth ) ) )
+    {
+        SvHttpHeader headers[] = { { "Authorization", auth }, { "Depth", "0" } };
+        ok                     = sv_http_fixed_request ( "PROPFIND", candidate.url, headers, 2, nullptr, 0, &resp );
+        if ( ok && resp.status_code == 207 && resp.body && sv_strcasestr ( resp.body, "multistatus" ) )
+        {
+            *out   = candidate;
+            status = SV_OK;
+            reason = en ? "Paired. WebDAV connection verified." : "配对成功，WebDAV 连接已验证。";
+        }
+        else
+            reason = en ? "WebDAV verification failed. Check the proxy and generate a new link."
+                        : "WebDAV 验证失败，请检查反向代理并重新生成链接。";
+        sv_http_response_free ( &resp );
+    }
+    SecureZeroMemory ( auth, sizeof ( auth ) );
+    SecureZeroMemory ( &candidate, sizeof ( candidate ) );
+    if ( msg )
+        sv_strlcpy ( msg, reason, cap );
+    return status;
+}
+
+bool sv_webdav_save_pair ( SvConfig* cfg, const SvWebDavConfig* wd, const char* path_override )
+{
+    if ( !cfg || !wd || !wd->url[ 0 ] || !wd->username[ 0 ] || !wd->password[ 0 ] )
+        return false;
+    SvConfig next       = *cfg;
+    next.webdav         = *wd;
+    next.webdav.enabled = true;
+    if ( !next.redundant_cloud_backup )
+        next.onedrive.enabled = next.gdrive.enabled = next.rclone.enabled = false;
+    if ( !next.redundant_cloud_backup || next.active_cloud == SV_CLOUD_NONE )
+        next.active_cloud = SV_CLOUD_WEBDAV;
+    bool ok = sv_config_save ( &next, path_override );
+    if ( ok )
+        *cfg = next;
+    SecureZeroMemory ( &next, sizeof ( next ) );
+    return ok;
+}
+
 SvStatus sv_webdav_test ( const SvWebDavConfig* wd, char* msg_buf, size_t msg_cap )
 {
     if ( !wd || !wd->url[ 0 ] )

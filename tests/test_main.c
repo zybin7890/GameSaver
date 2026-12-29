@@ -5182,6 +5182,73 @@ static bool zip_is_progress_only ( const char* path )
     return ok && slots == 1 && metadata == 2;
 }
 
+static void test_server_pairing ( const char* root )
+{
+    printf ( "--- test_server_pairing ---\n" );
+    const char* token = "abcdefghijklmnop0123456789ABCDEFGHIJKLMNO_-";
+    char        raw[ 640 ], base[ 512 ], msg[ 256 ], path[ SV_MAX_PATH ];
+    snprintf ( raw, sizeof ( raw ), "https://saves.example.org:9443/game/#gamesaver-pair=%s", token );
+    CHECK (
+        sv_webdav_pair_base ( raw, base, sizeof ( base ) ) && !strcmp ( base, "https://saves.example.org:9443/game/" ),
+        "Pair confirmation never shows the single-use code"
+    );
+    const char* invalid[] = {
+        "http://saves.example.org/",
+        "http://127.0.0.1.example.org:90/",
+        "https://a@b/",
+        "https://host:0/",
+        "https://a/../b/",
+        "https://a/?key=1",
+        "https://a//p/",
+        "https://host\\name/",
+        "https://-invalid/",
+        "https://test/%2f/",
+        "https://a:65536/"
+    };
+    bool rejected = true;
+    for ( size_t i = 0; i < sizeof ( invalid ) / sizeof ( invalid[ 0 ] ); i++ )
+    {
+        snprintf ( raw, sizeof ( raw ), "%s#gamesaver-pair=%s", invalid[ i ], token );
+        rejected &= !sv_webdav_pair_base ( raw, base, sizeof ( base ) );
+    }
+    CHECK ( rejected, "Pair links reject unsafe address forms" );
+    SvWebDavConfig wd = { .enabled = true };
+    sv_strlcpy ( wd.url, "https://saves.example.org/game/dav/", sizeof ( wd.url ) );
+    sv_strlcpy ( wd.username, "test-device", sizeof ( wd.username ) );
+    sv_strlcpy ( wd.password, "test-secret-not-a-real-credential", sizeof ( wd.password ) );
+    SvWebDavConfig original = wd;
+    CHECK (
+        sv_webdav_pair ( "https://saves.example.org/#gamesaver-pair=short", &wd, msg, sizeof ( msg ) ) == SV_ERR_INVALID
+            && !memcmp ( &wd, &original, sizeof ( wd ) ),
+        "Invalid invitation leaves the current DAV account unchanged"
+    );
+    SvConfig cfg = { 0 }, saved = { 0 };
+    sv_config_defaults ( &cfg );
+    cfg.redundant_cloud_backup = true;
+    cfg.onedrive.enabled       = true;
+    cfg.active_cloud           = SV_CLOUD_ONEDRIVE;
+    cfg.auto_sync_after_backup = true;
+    sv_path_join ( path, sizeof ( path ), root, "paired.json" );
+    bool ok = sv_webdav_save_pair ( &cfg, &wd, path ) && sv_config_load_strict ( &saved, path );
+    CHECK (
+        ok && saved.webdav.enabled && saved.onedrive.enabled && saved.active_cloud == SV_CLOUD_ONEDRIVE
+            && saved.auto_sync_after_backup && !strcmp ( saved.webdav.password, wd.password ),
+        "Paired WebDAV joins multi-cloud without changing primary or automatic sync"
+    );
+    char* content = nullptr;
+    CHECK (
+        sv_read_entire_file ( path, &content, nullptr ) && content && strstr ( content, "password_dpapi" )
+            && !strstr ( content, wd.password ) && !strstr ( content, "#gamesaver-pair" ),
+        "Paired secret uses Windows DPAPI"
+    );
+    free ( content );
+    cfg.redundant_cloud_backup = false;
+    CHECK (
+        sv_webdav_save_pair ( &cfg, &wd, path ) && cfg.active_cloud == SV_CLOUD_WEBDAV && !cfg.onedrive.enabled,
+        "Single-cloud mode activates the paired WebDAV"
+    );
+}
+
 static void test_data_only_backup ( const char* root )
 {
     printf ( "--- test_data_only_backup ---\n" );
@@ -6105,6 +6172,7 @@ int main ( int argc, char** argv )
     test_v120_pure_saves_smart_discovery_and_exact_restore ( root );
     test_v130_download_only_and_bidir_newest_wins ( root );
     test_v131_progress_only ( root );
+    test_server_pairing ( root );
     test_data_only_backup ( root );
     test_gamedb_deduplicate_and_scan_dedup ( root );
 

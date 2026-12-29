@@ -101,7 +101,14 @@ static void http_transport_error ( char* out, size_t cap, DWORD code )
 }
 
 // The same complete-body check applies to JSON metadata and to downloaded ZIPs.
-static bool http_read_body ( HINTERNET request, HANDLE file, SvHttpResponse* resp, bool has_body, bool* retryable )
+static bool http_read_body (
+    HINTERNET       request,
+    HANDLE          file,
+    SvHttpResponse* resp,
+    bool            has_body,
+    bool*           retryable,
+    size_t          limit
+)
 {
     wchar_t  header[ 32 ];
     DWORD    bytes        = sizeof ( header );
@@ -146,6 +153,12 @@ static bool http_read_body ( HINTERNET request, HANDLE file, SvHttpResponse* res
         }
         else
         {
+            if ( total >= limit || got > limit - total )
+            {
+                free ( data );
+                sv_strlcpy ( resp->error_msg, "HTTP response too large", sizeof ( resp->error_msg ) );
+                return false;
+            }
             size_t needed = (size_t) total + got + 1;
             if ( needed > capacity )
             {
@@ -185,7 +198,7 @@ static bool http_read_body ( HINTERNET request, HANDLE file, SvHttpResponse* res
     return true;
 }
 
-static bool http_receive_body ( HINTERNET request, const char* method, SvHttpResponse* resp )
+static bool http_receive_body ( HINTERNET request, const char* method, SvHttpResponse* resp, size_t limit )
 {
     DWORD status = 0, size = sizeof ( status );
     if ( !WinHttpQueryHeaders (
@@ -232,11 +245,12 @@ static bool http_receive_body ( HINTERNET request, const char* method, SvHttpRes
         INVALID_HANDLE_VALUE,
         resp,
         strcmp ( method, "HEAD" ) && status != 204 && status != 304,
-        nullptr
+        nullptr,
+        limit
     );
 }
 
-bool sv_http_request_ex (
+static bool http_request_impl (
     const char*         method,
     const char*         url,
     const SvHttpHeader* headers,
@@ -245,7 +259,8 @@ bool sv_http_request_ex (
     size_t              body_len,
     DWORD               send_timeout_ms,
     DWORD               recv_timeout_ms,
-    SvHttpResponse*     out_resp
+    SvHttpResponse*     out_resp,
+    bool                fixed_endpoint
 )
 {
     if ( !method || !url || !out_resp )
@@ -341,19 +356,7 @@ bool sv_http_request_ex (
                 continue;
             // Drive uses 308 without Location to acknowledge a resumable PUT.
             if ( !strcmp ( method, "PUT" ) && !sv_strcasecmp ( headers[ i ].name, "Content-Range" ) )
-            {
-                range_put    = true;
-                DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-                if ( !WinHttpSetOption ( hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof ( policy ) ) )
-                {
-                    http_transport_error ( out_resp->error_msg, sizeof ( out_resp->error_msg ), GetLastError () );
-                    WinHttpCloseHandle ( hRequest );
-                    WinHttpCloseHandle ( hConnect );
-                    WinHttpCloseHandle ( hSession );
-                    free ( wmethod );
-                    return false;
-                }
-            }
+                range_put = true;
             size_t hlen  = strlen ( headers[ i ].name ) + strlen ( headers[ i ].value ) + 8;
             char*  hline = (char*) malloc ( hlen );
             if ( hline )
@@ -374,6 +377,19 @@ bool sv_http_request_ex (
             }
         }
 
+        if ( fixed_endpoint || range_put )
+        {
+            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if ( !WinHttpSetOption ( hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof ( policy ) ) )
+            {
+                http_transport_error ( out_resp->error_msg, sizeof ( out_resp->error_msg ), GetLastError () );
+                WinHttpCloseHandle ( hRequest );
+                WinHttpCloseHandle ( hConnect );
+                WinHttpCloseHandle ( hSession );
+                free ( wmethod );
+                return false;
+            }
+        }
         BOOL ok = WinHttpSendRequest (
             hRequest,
             WINHTTP_NO_ADDITIONAL_HEADERS,
@@ -403,7 +419,7 @@ bool sv_http_request_ex (
         }
 
         out_resp->error_msg[ 0 ] = 0;
-        bool received            = http_receive_body ( hRequest, method, out_resp );
+        bool received = http_receive_body ( hRequest, method, out_resp, fixed_endpoint ? 32768 : SIZE_MAX - 1 );
         WinHttpCloseHandle ( hRequest );
         WinHttpCloseHandle ( hConnect );
         WinHttpCloseHandle ( hSession );
@@ -414,6 +430,44 @@ bool sv_http_request_ex (
     return false;
 }
 
+bool sv_http_request_ex (
+    const char*         method,
+    const char*         url,
+    const SvHttpHeader* headers,
+    size_t              header_count,
+    const void*         body,
+    size_t              body_len,
+    DWORD               send_timeout_ms,
+    DWORD               recv_timeout_ms,
+    SvHttpResponse*     out_resp
+)
+{
+    return http_request_impl (
+        method,
+        url,
+        headers,
+        header_count,
+        body,
+        body_len,
+        send_timeout_ms,
+        recv_timeout_ms,
+        out_resp,
+        false
+    );
+}
+
+bool sv_http_fixed_request (
+    const char*         method,
+    const char*         url,
+    const SvHttpHeader* headers,
+    size_t              header_count,
+    const void*         body,
+    size_t              body_len,
+    SvHttpResponse*     out_resp
+)
+{
+    return http_request_impl ( method, url, headers, header_count, body, body_len, 15000, 20000, out_resp, true );
+}
 // Ordinary JSON/metadata requests keep the historical default timeouts; only the
 // resumable chunk PUT path needs the extended send window.
 bool sv_http_request (
@@ -637,7 +691,7 @@ bool sv_http_upload_file (
         }
 
         out_resp->error_msg[ 0 ] = 0;
-        bool received            = http_receive_body ( hRequest, method, out_resp );
+        bool received            = http_receive_body ( hRequest, method, out_resp, SIZE_MAX - 1 );
         WinHttpCloseHandle ( hRequest );
         WinHttpCloseHandle ( hConnect );
         WinHttpCloseHandle ( hSession );
@@ -828,7 +882,7 @@ bool sv_http_download_to_file_ex (
             if ( hf != INVALID_HANDLE_VALUE )
             {
                 SvHttpResponse result = { 0 };
-                ok                    = http_read_body ( hRequest, hf, &result, true, &retry_body );
+                ok                    = http_read_body ( hRequest, hf, &result, true, &retry_body, SIZE_MAX );
                 if ( !CloseHandle ( hf ) && ok )
                     ok = false;
                 if ( ok )
