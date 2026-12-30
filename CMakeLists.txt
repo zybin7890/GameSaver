@@ -43,13 +43,17 @@ target_link_libraries(sv_core PUBLIC
     winhttp crypt32 bcrypt ws2_32
 )
 
+# Keep C include paths out of windres, which can split paths containing spaces.
+add_library(gamesaver_ui_resources OBJECT src/ui/savevault.rc)
+add_library(gamesaver_agent_resources OBJECT src/agent/agent.rc)
+
 # 1. Main WinUI 3 Mica GUI
 add_executable(GameSaver WIN32
     src/ui/ui_render.c
     src/ui/ui_dialogs.c
     src/ui/ui_app.c
     src/ui/main.c
-    src/ui/savevault.rc
+    $<TARGET_OBJECTS:gamesaver_ui_resources>
 )
 target_include_directories(GameSaver PRIVATE src/ui src/core third_party)
 target_compile_options(GameSaver PRIVATE "$<$<COMPILE_LANGUAGE:C>:-O2>" "$<$<COMPILE_LANGUAGE:C>:-Wall>" "$<$<COMPILE_LANGUAGE:C>:-Wextra>" "$<$<COMPILE_LANGUAGE:C>:-municode>")
@@ -83,7 +87,7 @@ endif()
 # 2. Ultra-lightweight Background Auto-Backup Daemon (NO D3D/D2D/UI deps)
 add_executable(gamesaver_agent WIN32
     src/agent/agent_main.c
-    src/agent/agent.rc
+    $<TARGET_OBJECTS:gamesaver_agent_resources>
 )
 set_target_properties(gamesaver_agent PROPERTIES OUTPUT_NAME "gs")
 target_include_directories(gamesaver_agent PRIVATE src/core third_party)
