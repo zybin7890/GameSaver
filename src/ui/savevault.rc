@@ -21,7 +21,7 @@ BEGIN
             VALUE "FileDescription", "Game Saver - 游戏存档云端管家"
             VALUE "FileVersion", "1.5.2.0"
             VALUE "InternalName", "GameSaver"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Game Saver (MIT-NC)"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Game Saver (custom noncommercial license, see LICENSE)"
             VALUE "OriginalFilename", "GameSaver.exe"
             VALUE "ProductName", "Game Saver"
             VALUE "ProductVersion", "1.5.2"

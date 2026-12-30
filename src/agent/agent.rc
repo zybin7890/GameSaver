@@ -20,7 +20,7 @@ BEGIN
             VALUE "FileDescription", "GameSaver Background Service (gs)"
             VALUE "FileVersion", "1.5.2.0"
             VALUE "InternalName", "gs"
-            VALUE "LegalCopyright", "Copyright (C) 2026 GameSaver (MIT-NC)"
+            VALUE "LegalCopyright", "Copyright (C) 2026 GameSaver (custom noncommercial license, see LICENSE)"
             VALUE "OriginalFilename", "gs.exe"
             VALUE "ProductName", "GameSaver"
             VALUE "ProductVersion", "1.5.2"

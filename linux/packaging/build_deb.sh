@@ -77,7 +77,7 @@ Source: GameSaver v1.3.1 (Linux x86_64 C23 port)
 
 Files: *
 Copyright: 2026 GameSaver Contributors
-License: MIT-NC
+License: LicenseRef-AGPL-3.0-or-later-NC-NoRust-MITNC-1.0
  See /usr/share/doc/gamesaver/LICENSE for full license text.
 EOF
 chmod 0644 "$STAGE/usr/share/doc/gamesaver/copyright"
